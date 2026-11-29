@@ -1,0 +1,26 @@
+# Caddy terminates TLS for the licence server. The Rust process itself speaks
+# plain HTTP/1.1 and must never be exposed directly to the internet.
+#
+# Set LICENSE_DOMAIN (see docker-compose.yml / .env) to the public hostname.
+# Caddy obtains and renews the certificate automatically.
+
+{$LICENSE_DOMAIN:license.example.com} {
+	encode gzip
+
+	# Only /v1 and /healthz are reachable from outside; the admin API is
+	# included on purpose (it requires the bearer token) — restrict it further
+	# with a firewall or a Caddy `@admin` matcher if your operator tooling runs
+	# on a VPN.
+	reverse_proxy license:8080
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

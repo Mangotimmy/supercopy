@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Rust Check & Tests (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (all targets)
+        shell: pwsh
+        run: cargo check --all-targets
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --release --lib
+
+      - name: Run core integration tests
+        shell: pwsh
+        run: cargo test --release --test test_i18n --test test_settings_dialog_control_ids --test test_fluent_layout
+
+      - name: Build release binary & selftest
+        shell: pwsh
+        run: |
+          cargo build --release --bin supercopy
+          .\target\release\supercopy.exe --selftest

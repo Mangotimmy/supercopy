@@ -1,0 +1,7 @@
+// Resource script: embed the per-monitor-v2 / Win7-compatible application manifest.
+#pragma code_page(65001)
+
+#define RT_MANIFEST 24
+
+1 ICON "app.ico"
+1 RT_MANIFEST "app.manifest"

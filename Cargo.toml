@@ -1,0 +1,126 @@
+[package]
+name = "supercopy"
+version = "1.0.25"
+edition = "2021"
+authors = ["SuperCopy Authors"]
+description = "High-performance native Windows file copy and move tool (Rust port of the Win32 + Direct2D original)"
+license = "MIT"
+build = "build.rs"
+
+[features]
+default = []
+no-activation = []
+
+[lib]
+name = "supercopy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "supercopy"
+path = "src/main.rs"
+
+[[bin]]
+name = "keygen"
+path = "src/bin/keygen.rs"
+
+[[bin]]
+name = "setup"
+path = "src/bin/setup.rs"
+
+[[bin]]
+name = "uninstaller"
+path = "src/bin/uninstaller.rs"
+
+# The application is built around the raw Win32 binding surface. The share-code WAN path
+# additionally uses the support crates below for automatic NAT traversal (UPnP via igd-next,
+# PCP/NAT-PMP via crab_nat) and for the async multi-path connection race; they are statically
+# linked, so the shipped exe still has no installer/runtime dependency. JSON stays hand-written
+# (src/platform/settings.rs).
+[dependencies]
+
+# Required by `#[implement]` (the in-process MSAA provider in src/ui/accessibility.rs). It is the
+# runtime half of the already-vendored `windows` crate, not an extra third-party dependency.
+windows-core = "0.58"
+
+# Share-code NAT traversal + async connection race. Only `net_transfer::nat` / `async_rt` and the
+# TCP handshake race use tokio; the copy engine stays synchronous.
+tokio = { version = "1", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "sync",
+    "process",
+    "io-util",
+    "macros",
+] }
+tokio-util = { version = "0.7", features = ["rt"] }
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+crab_nat = "0.8"
+mdns-sd = "0.13"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Foundation_Numerics",
+    "implement",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Data_Xml_Dom",
+    "UI_Notifications",
+]
+
+# Static, self-contained release binary (DESIGN.md section 5): no extra runtime DLLs.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

@@ -1,0 +1,8738 @@
+//! Parallel copy/move engine ??port of `src/core/CopyEngine.cpp`.
+//!
+//! Threading contract (unchanged from the C++ implementation):
+//! - [`CopyEngine::start`] creates the bounded worker pool and returns; workers run until the
+//!   queue is drained, the run is cancelled, or every item is terminal.
+//! - [`CopyEngine::wait`]/[`CopyEngine::wait_for`] must be called from the owner (UI) thread and
+//!   never from inside a user callback; blocking the owner while a worker waits for a conflict
+//!   answer would deadlock.
+//! - Callbacks may run concurrently on several worker threads (and synchronously on the owner
+//!   thread for forced progress updates). The UI layer must marshal them with `PostMessage`.
+//! - Cancel is an atomic flag checked per chunk; pause is a manual-reset event. On cancel the
+//!   partial destination file is removed and the item is classified Cancelled (DESIGN.md 7.5).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    DuplicateHandle, GetLastError, BOOL, BOOLEAN, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
+    ERROR_CRC, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    ERROR_WRITE_FAULT, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::{
+    CopyFileExW, CreateFileW, DeleteFileW, FileDispositionInfo, FindFirstFileW, FindNextFileW,
+    FlushFileBuffers, GetDiskFreeSpaceW, GetDriveTypeW, GetFileAttributesW, GetFileSizeEx,
+    GetVolumePathNameW, MoveFileExW, ReadFile, RemoveDirectoryW, SetEndOfFile, SetFileAttributesW,
+    SetFileInformationByHandle, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_DISPOSITION_INFO,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    INVALID_FILE_ATTRIBUTES, LPPROGRESS_ROUTINE_CALLBACK_REASON, MOVEFILE_REPLACE_EXISTING,
+    MOVE_FILE_FLAGS, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, ResetEvent, SetEvent,
+    SetThreadPriority, Sleep, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    THREAD_PRIORITY_LOWEST, THREAD_TERMINATE,
+};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+};
+use windows::Win32::System::IO::{
+    CancelIoEx, CancelSynchronousIo, GetOverlappedResult, OVERLAPPED,
+};
+
+use crate::core::conflict::resolve_conflict_ext;
+use crate::core::handle::{format_error_message, last_error_code, ScopedFindHandle, ScopedHandle};
+use crate::core::metadata::{
+    clear_read_only, copy_attributes, copy_metadata_by_handles, copy_security_info,
+    copy_timestamps, get_attributes, get_timestamps, set_attributes, set_timestamp_1980,
+};
+use crate::core::path_utils::{
+    combine_path, create_link_copy, delete_link_only, describe_link_copy_error, directory_exists,
+    ensure_directory_exists, file_exists, from_wide, get_file_name, get_file_size,
+    get_parent_directory, is_remote_url, is_reparse_point, is_same_path, is_same_path_syntactic,
+    is_same_reparse_point, is_same_volume, probe_file_attributes_ex, strip_extended_prefix,
+    to_extended_path, to_wide, wide_ptr,
+};
+use crate::core::queue::JobQueue;
+use crate::core::remote::ssh::sftp::SftpClient;
+use crate::core::remote::{FtpClient, NfsClient, RemoteEndpoint};
+use crate::core::state_machine::{EngineState, StateChangeCallback, StateMachineHarness};
+use crate::core::types::{
+    ConflictCallback, ConflictResolution, CopyOptions, CopyProgress, ItemState, ItemStatusCallback,
+    JobItem, JobKind, ProgressCallback, SymlinkPolicy, TransferMode, VerifyErrorAction,
+};
+
+/// Failure details collected from the worker threads so the main UI can show *why* a run
+/// failed. Cleared by the UI at the start of every run and read when the run ends.
+static FAILURE_DETAILS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record_failure_detail(source: &str, message: &str) {
+    if let Ok(mut list) = FAILURE_DETAILS.lock() {
+        if list.len() < 200 {
+            let line = crate::core::remote::mask_url_password(&format!(
+                "{} \u{2014} {}",
+                get_file_name(source),
+                message.replace(['\r', '\n'], " ")
+            ));
+            if !list.contains(&line) {
+                list.push(line);
+            }
+        }
+    }
+}
+
+/// Clears the collected failure details (call before starting a run).
+pub fn clear_failure_details() {
+    if let Ok(mut list) = FAILURE_DETAILS.lock() {
+        list.clear();
+    }
+}
+
+/// Returns the collected failure details (one line per failed item).
+pub fn failure_details() -> Vec<String> {
+    FAILURE_DETAILS.lock().map(|l| l.clone()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct I/O (FILE_FLAG_NO_BUFFERING) support
+// ---------------------------------------------------------------------------------------------
+
+/// Smallest sector size the engine accepts from `GetDiskFreeSpaceW`; anything smaller is treated
+/// as "the volume cannot be queried" so the copy stays buffered instead of guessing.
+const MIN_DIRECT_IO_SECTOR_BYTES: u32 = 512;
+/// Largest sector size the engine accepts (`GetDiskFreeSpaceW` reports 512 or 4096 in practice;
+/// 64 KiB clusters exist for very large volumes).
+const MAX_DIRECT_IO_SECTOR_BYTES: u32 = 64 * 1024;
+
+/// Snapshot of the unbuffered (Direct I/O) path's latest activity.
+///
+/// The copy engine updates these counters only when [`CopyOptions::direct_io`] selects the
+/// unbuffered path, so a default run leaves them untouched. They let the diagnostic log and the
+/// integration tests prove that `FILE_FLAG_NO_BUFFERING` really reached `CreateFileW`, that the
+/// sector size came from the volume (`GetDiskFreeSpaceW`) rather than a hard-coded value, that
+/// buffers/offsets/lengths stayed sector-aligned, and how often the buffered fallback ran.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectIoStats {
+    /// Unbuffered copy attempts started.
+    pub attempts: u64,
+    /// Attempts that completed through the unbuffered path.
+    pub completions: u64,
+    /// Attempts that returned to the buffered path.
+    pub fallbacks: u64,
+    /// `CreateFileW` flags used for the last unbuffered source open.
+    pub source_flags: u32,
+    /// `CreateFileW` flags used for the last unbuffered destination open.
+    pub destination_flags: u32,
+    /// Sector size queried for the source volume (0 when unavailable).
+    pub source_sector_bytes: u32,
+    /// Sector size queried for the destination volume (0 when unavailable).
+    pub destination_sector_bytes: u32,
+    /// Alignment applied to buffers, file offsets and transfer lengths.
+    pub alignment_bytes: u32,
+    /// Unaligned buffer/offset/length operations observed on the unbuffered path.
+    pub misaligned_operations: u64,
+    /// Zero-padding bytes written for the final partial sector.
+    pub padding_bytes: u64,
+    /// Win32 error that triggered the last fallback.
+    pub last_fallback_error: u32,
+}
+
+struct DirectIoCounters {
+    attempts: AtomicU64,
+    completions: AtomicU64,
+    fallbacks: AtomicU64,
+    source_flags: AtomicU32,
+    destination_flags: AtomicU32,
+    source_sector_bytes: AtomicU32,
+    destination_sector_bytes: AtomicU32,
+    alignment_bytes: AtomicU32,
+    misaligned_operations: AtomicU64,
+    padding_bytes: AtomicU64,
+    last_fallback_error: AtomicU32,
+}
+
+impl DirectIoCounters {
+    const fn new() -> Self {
+        Self {
+            attempts: AtomicU64::new(0),
+            completions: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
+            source_flags: AtomicU32::new(0),
+            destination_flags: AtomicU32::new(0),
+            source_sector_bytes: AtomicU32::new(0),
+            destination_sector_bytes: AtomicU32::new(0),
+            alignment_bytes: AtomicU32::new(0),
+            misaligned_operations: AtomicU64::new(0),
+            padding_bytes: AtomicU64::new(0),
+            last_fallback_error: AtomicU32::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.attempts.store(0, Ordering::SeqCst);
+        self.completions.store(0, Ordering::SeqCst);
+        self.fallbacks.store(0, Ordering::SeqCst);
+        self.source_flags.store(0, Ordering::SeqCst);
+        self.destination_flags.store(0, Ordering::SeqCst);
+        self.source_sector_bytes.store(0, Ordering::SeqCst);
+        self.destination_sector_bytes.store(0, Ordering::SeqCst);
+        self.alignment_bytes.store(0, Ordering::SeqCst);
+        self.misaligned_operations.store(0, Ordering::SeqCst);
+        self.padding_bytes.store(0, Ordering::SeqCst);
+        self.last_fallback_error.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> DirectIoStats {
+        DirectIoStats {
+            attempts: self.attempts.load(Ordering::SeqCst),
+            completions: self.completions.load(Ordering::SeqCst),
+            fallbacks: self.fallbacks.load(Ordering::SeqCst),
+            source_flags: self.source_flags.load(Ordering::SeqCst),
+            destination_flags: self.destination_flags.load(Ordering::SeqCst),
+            source_sector_bytes: self.source_sector_bytes.load(Ordering::SeqCst),
+            destination_sector_bytes: self.destination_sector_bytes.load(Ordering::SeqCst),
+            alignment_bytes: self.alignment_bytes.load(Ordering::SeqCst),
+            misaligned_operations: self.misaligned_operations.load(Ordering::SeqCst),
+            padding_bytes: self.padding_bytes.load(Ordering::SeqCst),
+            last_fallback_error: self.last_fallback_error.load(Ordering::SeqCst),
+        }
+    }
+}
+
+static DIRECT_IO_COUNTERS: DirectIoCounters = DirectIoCounters::new();
+
+/// Returns the latest Direct I/O diagnostics snapshot (see [`DirectIoStats`]).
+pub fn direct_io_stats() -> DirectIoStats {
+    DIRECT_IO_COUNTERS.snapshot()
+}
+
+/// Clears the Direct I/O diagnostics counters (used by tests and before a diagnostic run).
+pub fn reset_direct_io_stats() {
+    DIRECT_IO_COUNTERS.reset();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overlapped I/O pipeline support (overlap_io_num)
+// ---------------------------------------------------------------------------------------------
+
+/// Snapshot of the OVERLAPPED (`FILE_FLAG_OVERLAPPED`) pipeline's activity.
+///
+/// The pipeline only runs when `overlap_io_num >= 2`; `N <= 1` keeps the historical synchronous
+/// path, so a default run leaves these counters untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlappedIoStats {
+    /// Pipeline attempts started.
+    pub attempts: u64,
+    /// Attempts that completed through the pipeline.
+    pub completions: u64,
+    /// Attempts that returned to the synchronous path (e.g. alignment or removable drive).
+    pub fallbacks: u64,
+    /// Highest number of operations simultaneously in flight.
+    pub max_in_flight: u32,
+    /// Operations in flight right now (must be 0 after the run).
+    pub outstanding_now: u32,
+    /// Completions processed while an older operation was still outstanding.
+    pub out_of_order_completions: u64,
+    /// Runs forced to the synchronous path because the destination is removable.
+    pub forced_synchronous_removable: u64,
+    /// Overlapped reads issued.
+    pub reads_issued: u64,
+    /// Overlapped writes issued.
+    pub writes_issued: u64,
+    /// Worker threads that received `THREAD_PRIORITY_LOWEST` for `low_io`.
+    pub low_io_threads: u64,
+    /// Worker threads the OS actually pinned for `cpu_affinity` (a refused mask is not counted).
+    pub affinity_threads: u64,
+    /// Last Win32 error observed by the pipeline (0 when none).
+    pub last_error: u32,
+    /// Outstanding operations whose completion event never fired before the drain timeout.
+    ///
+    /// Their `OVERLAPPED` block and buffer are intentionally leaked (the kernel still owns them);
+    /// a non-zero value means a driver was stuck, not a transfer failure.
+    pub abandoned_operations: u64,
+}
+
+struct OverlappedIoCounters {
+    attempts: AtomicU64,
+    completions: AtomicU64,
+    fallbacks: AtomicU64,
+    max_in_flight: AtomicU32,
+    outstanding_now: AtomicU32,
+    out_of_order_completions: AtomicU64,
+    forced_synchronous_removable: AtomicU64,
+    reads_issued: AtomicU64,
+    writes_issued: AtomicU64,
+    low_io_threads: AtomicU64,
+    affinity_threads: AtomicU64,
+    last_error: AtomicU32,
+    abandoned_operations: AtomicU64,
+}
+
+impl OverlappedIoCounters {
+    const fn new() -> Self {
+        Self {
+            attempts: AtomicU64::new(0),
+            completions: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
+            max_in_flight: AtomicU32::new(0),
+            outstanding_now: AtomicU32::new(0),
+            out_of_order_completions: AtomicU64::new(0),
+            forced_synchronous_removable: AtomicU64::new(0),
+            reads_issued: AtomicU64::new(0),
+            writes_issued: AtomicU64::new(0),
+            low_io_threads: AtomicU64::new(0),
+            affinity_threads: AtomicU64::new(0),
+            last_error: AtomicU32::new(0),
+            abandoned_operations: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.attempts.store(0, Ordering::SeqCst);
+        self.completions.store(0, Ordering::SeqCst);
+        self.fallbacks.store(0, Ordering::SeqCst);
+        self.max_in_flight.store(0, Ordering::SeqCst);
+        self.outstanding_now.store(0, Ordering::SeqCst);
+        self.out_of_order_completions.store(0, Ordering::SeqCst);
+        self.forced_synchronous_removable.store(0, Ordering::SeqCst);
+        self.reads_issued.store(0, Ordering::SeqCst);
+        self.writes_issued.store(0, Ordering::SeqCst);
+        self.low_io_threads.store(0, Ordering::SeqCst);
+        self.affinity_threads.store(0, Ordering::SeqCst);
+        self.last_error.store(0, Ordering::SeqCst);
+        self.abandoned_operations.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> OverlappedIoStats {
+        OverlappedIoStats {
+            attempts: self.attempts.load(Ordering::SeqCst),
+            completions: self.completions.load(Ordering::SeqCst),
+            fallbacks: self.fallbacks.load(Ordering::SeqCst),
+            max_in_flight: self.max_in_flight.load(Ordering::SeqCst),
+            outstanding_now: self.outstanding_now.load(Ordering::SeqCst),
+            out_of_order_completions: self.out_of_order_completions.load(Ordering::SeqCst),
+            forced_synchronous_removable: self.forced_synchronous_removable.load(Ordering::SeqCst),
+            reads_issued: self.reads_issued.load(Ordering::SeqCst),
+            writes_issued: self.writes_issued.load(Ordering::SeqCst),
+            low_io_threads: self.low_io_threads.load(Ordering::SeqCst),
+            affinity_threads: self.affinity_threads.load(Ordering::SeqCst),
+            last_error: self.last_error.load(Ordering::SeqCst),
+            abandoned_operations: self.abandoned_operations.load(Ordering::SeqCst),
+        }
+    }
+
+    fn operation_started(&self) {
+        let outstanding = self.outstanding_now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight
+            .fetch_max(outstanding, Ordering::SeqCst);
+    }
+
+    fn operation_finished(&self) {
+        // A saturating decrement keeps a buggy drain from wrapping the diagnostic gauge.
+        let _ = self
+            .outstanding_now
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                value.checked_sub(1)
+            });
+    }
+}
+
+static OVERLAPPED_IO_COUNTERS: OverlappedIoCounters = OverlappedIoCounters::new();
+
+/// Returns the latest OVERLAPPED-pipeline diagnostics snapshot.
+pub fn overlapped_io_stats() -> OverlappedIoStats {
+    OVERLAPPED_IO_COUNTERS.snapshot()
+}
+
+/// Clears the OVERLAPPED-pipeline diagnostics counters.
+pub fn reset_overlapped_io_stats() {
+    OVERLAPPED_IO_COUNTERS.reset();
+}
+
+/// 0 = query the real volume, 1 = pretend the destination is removable, 2 = pretend it is fixed.
+static INJECTED_DRIVE_REMOVABLE: AtomicU32 = AtomicU32::new(0);
+/// When set, ready completions are processed newest-issued first (out-of-order test seam).
+static FORCE_OUT_OF_ORDER_COMPLETIONS: AtomicBool = AtomicBool::new(false);
+
+static FTP_RESUME_UPLOADS: AtomicBool = AtomicBool::new(false);
+
+/// Enables resumable FTP uploads (SIZE + REST). The setting is off by default because resuming
+/// into an unrelated pre-existing remote file would append data.
+pub fn set_ftp_resume_uploads(enabled: bool) {
+    FTP_RESUME_UPLOADS.store(enabled, Ordering::Relaxed);
+}
+
+fn ftp_resume_uploads() -> bool {
+    FTP_RESUME_UPLOADS.load(Ordering::Relaxed)
+}
+
+/// Test seam: overrides the destination drive-type check used by `no_overlap_removable`.
+#[doc(hidden)]
+pub fn inject_removable_destination(removable: Option<bool>) {
+    INJECTED_DRIVE_REMOVABLE.store(
+        match removable {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Ordering::SeqCst,
+    );
+}
+
+/// Test seam: processes already-signalled completions newest-first, so completion order differs
+/// from issue order and the correctness of the pipeline is exercised.
+#[doc(hidden)]
+pub fn force_out_of_order_overlapped_completions(enabled: bool) {
+    FORCE_OUT_OF_ORDER_COMPLETIONS.store(enabled, Ordering::SeqCst);
+}
+
+/// Clears all OVERLAPPED-pipeline test injections.
+#[doc(hidden)]
+pub fn clear_overlapped_io_injections() {
+    INJECTED_DRIVE_REMOVABLE.store(0, Ordering::SeqCst);
+    FORCE_OUT_OF_ORDER_COMPLETIONS.store(false, Ordering::SeqCst);
+}
+
+/// Item id whose next streamed chunk should cancel the run (0 = off).
+///
+/// This is a deterministic integration-test seam: the worker cancels itself immediately after the
+/// first chunk of that item reaches the destination, so cancel/partial-cleanup tests never depend
+/// on wall-clock polling or machine load.
+static CANCEL_AFTER_FIRST_CHUNK_ITEM: AtomicU64 = AtomicU64::new(0);
+
+/// Arms a deterministic cancel after the next chunk of `item_id` is written (test seam).
+#[doc(hidden)]
+pub fn arm_cancel_after_first_chunk(item_id: u64) {
+    CANCEL_AFTER_FIRST_CHUNK_ITEM.store(item_id, Ordering::SeqCst);
+}
+
+/// Disarms [`arm_cancel_after_first_chunk`].
+#[doc(hidden)]
+pub fn clear_cancel_after_first_chunk() {
+    CANCEL_AFTER_FIRST_CHUNK_ITEM.store(0, Ordering::SeqCst);
+}
+
+/// Snapshot of how the `verify_perfect` option selected the verification strategy.
+///
+/// * `perfect_source_rechecks` — `verify_perfect = true`: source and destination are both re-read.
+/// * `streamed_hash_compares` — `verify_perfect = false`: the source hash recorded while copying is
+///   compared with the destination hash (the source is not re-read).
+/// * `full_verify_fallbacks` — non-perfect mode where no streaming hash was available (e.g. the
+///   `CopyFileEx` small-file path), so the full re-read verification ran instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifyModeStats {
+    pub perfect_source_rechecks: u64,
+    pub streamed_hash_compares: u64,
+    pub full_verify_fallbacks: u64,
+    pub source_hashes_recorded: u64,
+}
+
+struct VerifyModeCounters {
+    perfect_source_rechecks: AtomicU64,
+    streamed_hash_compares: AtomicU64,
+    full_verify_fallbacks: AtomicU64,
+    source_hashes_recorded: AtomicU64,
+}
+
+impl VerifyModeCounters {
+    const fn new() -> Self {
+        Self {
+            perfect_source_rechecks: AtomicU64::new(0),
+            streamed_hash_compares: AtomicU64::new(0),
+            full_verify_fallbacks: AtomicU64::new(0),
+            source_hashes_recorded: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.perfect_source_rechecks.store(0, Ordering::SeqCst);
+        self.streamed_hash_compares.store(0, Ordering::SeqCst);
+        self.full_verify_fallbacks.store(0, Ordering::SeqCst);
+        self.source_hashes_recorded.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> VerifyModeStats {
+        VerifyModeStats {
+            perfect_source_rechecks: self.perfect_source_rechecks.load(Ordering::SeqCst),
+            streamed_hash_compares: self.streamed_hash_compares.load(Ordering::SeqCst),
+            full_verify_fallbacks: self.full_verify_fallbacks.load(Ordering::SeqCst),
+            source_hashes_recorded: self.source_hashes_recorded.load(Ordering::SeqCst),
+        }
+    }
+}
+
+static VERIFY_MODE_COUNTERS: VerifyModeCounters = VerifyModeCounters::new();
+
+/// Returns the verification-strategy diagnostics snapshot (see [`VerifyModeStats`]).
+pub fn verify_mode_stats() -> VerifyModeStats {
+    VERIFY_MODE_COUNTERS.snapshot()
+}
+
+/// Clears the verification-strategy diagnostics counters.
+pub fn reset_verify_mode_stats() {
+    VERIFY_MODE_COUNTERS.reset();
+}
+
+/// `DRIVE_REMOVABLE` from `winbase.h` (the binding for the constant needs an extra feature).
+const DRIVE_REMOVABLE_TYPE: u32 = 2;
+
+/// True when the destination path lives on a removable drive (SD card, USB stick).
+fn destination_is_removable(destination: &str) -> bool {
+    match INJECTED_DRIVE_REMOVABLE.load(Ordering::SeqCst) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let root = crate::core::fs_extra::volume_root(destination);
+    if root.is_empty() {
+        return false;
+    }
+    let wide = to_wide(&root);
+    // SAFETY: the root path is NUL-terminated.
+    unsafe { GetDriveTypeW(wide_ptr(&wide)) == DRIVE_REMOVABLE_TYPE }
+}
+
+/// Stage of the unbuffered copy at which [`inject_direct_io_failure`] synthesizes a Win32 error.
+///
+/// Public only so integration tests can prove the buffered fallback without needing a real
+/// alignment-broken volume; production code never calls the injection helpers.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DirectIoFailureStage {
+    /// The source `CreateFileW` with `FILE_FLAG_NO_BUFFERING`.
+    SourceOpen = 1,
+    /// The destination `CreateFileW` with `FILE_FLAG_NO_BUFFERING`.
+    DestinationOpen = 2,
+    /// The first unbuffered read.
+    FirstRead = 3,
+    /// The first unbuffered write.
+    FirstWrite = 4,
+    /// The second (or later) unbuffered read.
+    SecondRead = 5,
+    /// The second (or later) unbuffered write.
+    SecondWrite = 6,
+}
+
+static INJECTED_DIRECT_IO_STAGE: AtomicU32 = AtomicU32::new(0);
+static INJECTED_DIRECT_IO_CODE: AtomicU32 = AtomicU32::new(0);
+
+/// Makes the next unbuffered copy fail once at `stage` with `error_code`
+/// (a one-shot fault injection for integration tests; see [`DirectIoFailureStage`]).
+#[doc(hidden)]
+pub fn inject_direct_io_failure(stage: DirectIoFailureStage, error_code: u32) {
+    INJECTED_DIRECT_IO_CODE.store(error_code, Ordering::SeqCst);
+    INJECTED_DIRECT_IO_STAGE.store(stage as u32, Ordering::SeqCst);
+}
+
+/// Removes any pending [`inject_direct_io_failure`] fault.
+#[doc(hidden)]
+pub fn clear_direct_io_failure_injection() {
+    INJECTED_DIRECT_IO_STAGE.store(0, Ordering::SeqCst);
+    INJECTED_DIRECT_IO_CODE.store(0, Ordering::SeqCst);
+}
+
+fn take_injected_direct_io_failure(stage: DirectIoFailureStage) -> Option<u32> {
+    if INJECTED_DIRECT_IO_STAGE.load(Ordering::SeqCst) == stage as u32 {
+        let code = INJECTED_DIRECT_IO_CODE.load(Ordering::SeqCst);
+        INJECTED_DIRECT_IO_STAGE.store(0, Ordering::SeqCst);
+        return Some(code);
+    }
+    None
+}
+
+/// True when `error_code` means "this volume/driver cannot honour the requested unbuffered
+/// alignment", which is the only condition that silently falls back to the buffered path.
+fn is_direct_io_alignment_error(error_code: u32) -> bool {
+    error_code == ERROR_INVALID_PARAMETER.0
+        || error_code == ERROR_NOT_SUPPORTED.0
+        || error_code == ERROR_INVALID_FUNCTION.0
+}
+
+fn is_valid_sector_size(bytes_per_sector: u32) -> bool {
+    (MIN_DIRECT_IO_SECTOR_BYTES..=MAX_DIRECT_IO_SECTOR_BYTES).contains(&bytes_per_sector)
+        && bytes_per_sector.is_power_of_two()
+}
+
+/// Rounds `value` up to the next multiple of `alignment` (a power of two).
+fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
+    if alignment == 0 {
+        return None;
+    }
+    let mask = alignment - 1;
+    value.checked_add(mask).map(|rounded| rounded & !mask)
+}
+
+/// `usize` variant of [`align_up_u64`].
+fn align_up_usize(value: usize, alignment: usize) -> Option<usize> {
+    if alignment == 0 {
+        return None;
+    }
+    let mask = alignment - 1;
+    value.checked_add(mask).map(|rounded| rounded & !mask)
+}
+
+/// Alignment/length plan for one unbuffered copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectIoPlan {
+    /// Alignment (bytes) for the buffer address, file offsets and transfer lengths.
+    alignment: usize,
+    /// Aligned read/write unit (always a multiple of `alignment`).
+    chunk_bytes: usize,
+    source_sector_bytes: u32,
+    destination_sector_bytes: u32,
+}
+
+/// Result of one unbuffered copy attempt.
+enum DirectIoOutcome {
+    /// The item is terminal (success or a failure that has already been classified).
+    Finished(bool),
+    /// The volume could not honour unbuffered alignment; the buffered path must copy the item.
+    Fallback,
+}
+
+/// Phase of one slot in the OVERLAPPED pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlappedSlotPhase {
+    Idle,
+    Reading,
+    Writing,
+}
+
+/// One in-flight slot: its own buffer, event and `OVERLAPPED` block.
+///
+/// Stored behind `Box<OverlappedSlot>` inside `Vec<Option<Box<OverlappedSlot>>>` so the address of
+/// `overlapped` (and `raw`) stays pinned for the kernel even if the slot must be abandoned via
+/// `std::mem::forget` on a stuck driver timeout.
+struct OverlappedSlot {
+    /// Raw allocation; the aligned window starts at `aligned_start` (Direct I/O alignment).
+    raw: Vec<u8>,
+    aligned_start: usize,
+    event: ScopedHandle,
+    overlapped: OVERLAPPED,
+    phase: OverlappedSlotPhase,
+    offset: u64,
+    /// Length requested from the source (a multiple of the direct alignment for the final block).
+    request_len: usize,
+    /// Real source bytes in this block (padding excluded).
+    actual: usize,
+    /// Bytes written for this block (identical to `actual` on the buffered path).
+    padded: usize,
+    /// Monotonic issue order, used for the out-of-order diagnostics.
+    issue_seq: u64,
+}
+
+/// Starts one overlapped read. `ERROR_IO_PENDING` means "in flight", not failure.
+fn start_overlapped_read(
+    source: HANDLE,
+    slot: &mut OverlappedSlot,
+    offset: u64,
+    request_len: usize,
+) -> Result<(), u32> {
+    // SAFETY: resetting the event and zeroing the OVERLAPPED status fields before reuse is the
+    // documented contract for reusing an OVERLAPPED structure.
+    unsafe {
+        let _ = ResetEvent(slot.event.get());
+    }
+    slot.overlapped.Internal = 0;
+    slot.overlapped.InternalHigh = 0;
+    // Writing the Offset/OffsetHigh union member is the documented way to set a file offset for
+    // an overlapped operation (only reads from a union need `unsafe`).
+    slot.overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    slot.overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    slot.overlapped.hEvent = slot.event.get();
+    slot.offset = offset;
+    slot.request_len = request_len;
+    let buffer = &mut slot.raw[slot.aligned_start..slot.aligned_start + request_len];
+    // SAFETY: the buffer and OVERLAPPED block live in a heap-pinned Box<OverlappedSlot> until
+    // completion (or deliberate leak on timeout). Passing `None` for lpNumberOfBytesRead avoids
+    // handing a stack pointer to an asynchronous ERROR_IO_PENDING operation; the transferred byte
+    // count is read from GetOverlappedResult.
+    match unsafe { ReadFile(source, Some(buffer), None, Some(&mut slot.overlapped)) } {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let error = last_error_code();
+            if error == ERROR_IO_PENDING.0 {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Starts the overlapped write for a slot whose read completed (`padded` bytes from the window).
+fn start_overlapped_write(destination: HANDLE, slot: &mut OverlappedSlot) -> Result<(), u32> {
+    // SAFETY: see `start_overlapped_read`; the same OVERLAPPED block is reused for the write.
+    unsafe {
+        let _ = ResetEvent(slot.event.get());
+    }
+    slot.overlapped.Internal = 0;
+    slot.overlapped.InternalHigh = 0;
+    // Writing the Offset/OffsetHigh union member is safe; only reading a union field is unsafe.
+    slot.overlapped.Anonymous.Anonymous.Offset = slot.offset as u32;
+    slot.overlapped.Anonymous.Anonymous.OffsetHigh = (slot.offset >> 32) as u32;
+    slot.overlapped.hEvent = slot.event.get();
+    let buffer = &slot.raw[slot.aligned_start..slot.aligned_start + slot.padded];
+    // SAFETY: buffer and OVERLAPPED stay alive in the heap-pinned Box<OverlappedSlot> until
+    // completion. Pass `None` for lpNumberOfBytesWritten so no stack pointer escapes on
+    // ERROR_IO_PENDING; GetOverlappedResult returns the actual count.
+    match unsafe { WriteFile(destination, Some(buffer), None, Some(&mut slot.overlapped)) } {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let error = last_error_code();
+            if error == ERROR_IO_PENDING.0 {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Builds the Direct I/O plan for a file of `available_size` bytes using a `buffer_bytes`-sized
+/// worker buffer. Returns `None` when the volume sector sizes are unusable (the caller then keeps
+/// the buffered path).
+fn plan_direct_io(
+    buffer_bytes: usize,
+    available_size: u64,
+    source_sector_bytes: u32,
+    destination_sector_bytes: u32,
+) -> Option<DirectIoPlan> {
+    if available_size == 0
+        || !is_valid_sector_size(source_sector_bytes)
+        || !is_valid_sector_size(destination_sector_bytes)
+    {
+        return None;
+    }
+    // Reads must satisfy the source sector, writes the destination sector. Both are powers of two,
+    // so the larger value satisfies both.
+    let alignment = source_sector_bytes.max(destination_sector_bytes) as usize;
+    let chunk_bytes = align_up_usize(buffer_bytes.max(alignment), alignment)?;
+    Some(DirectIoPlan {
+        alignment,
+        chunk_bytes,
+        source_sector_bytes,
+        destination_sector_bytes,
+    })
+}
+
+/// Strips the `\\?\` / `\\?\UNC\` prefix so the root path can be handed to `GetDiskFreeSpaceW`.
+fn plain_volume_root(volume_root: &str) -> String {
+    if let Some(rest) = volume_root.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = volume_root.strip_prefix("\\\\?\\") {
+        rest.to_owned()
+    } else {
+        volume_root.to_owned()
+    }
+}
+
+/// Derives a plain volume root (`C:\` or `\\server\share\`) from an absolute path without touching
+/// the filesystem; used only when `GetVolumePathNameW` cannot resolve the path.
+fn volume_root_hint(extended_path: &str) -> Option<String> {
+    if let Some(rest) = extended_path.strip_prefix("\\\\?\\UNC\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(format!("\\\\{server}\\{share}\\"));
+    }
+    if let Some(rest) = extended_path.strip_prefix("\\\\?\\") {
+        let mut chars = rest.chars();
+        let drive = chars.next()?;
+        let colon = chars.next()?;
+        if colon == ':' {
+            return Some(format!("{drive}:\\"));
+        }
+        return None;
+    }
+    if let Some(rest) = extended_path.strip_prefix("\\\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some(format!("\\\\{server}\\{share}\\"));
+    }
+    let mut chars = extended_path.chars();
+    let drive = chars.next()?;
+    let colon = chars.next()?;
+    if colon == ':' {
+        return Some(format!("{drive}:\\"));
+    }
+    None
+}
+
+/// Returns the sector size of the volume that contains `path`, queried through
+/// `GetVolumePathNameW` + `GetDiskFreeSpaceW`; `0` means "unknown" (the copy then stays buffered).
+pub fn volume_sector_size_for_path(path: &str) -> u32 {
+    if path.is_empty() {
+        return 0;
+    }
+    let extended = to_extended_path(path);
+    let wide = to_wide(&extended);
+    let mut volume_buffer = [0u16; 261];
+    // SAFETY: `wide` is NUL-terminated and `volume_buffer` is a valid mutable buffer.
+    let volume_root = if unsafe { GetVolumePathNameW(wide_ptr(&wide), &mut volume_buffer) }.is_ok() {
+        plain_volume_root(&from_wide(&volume_buffer))
+    } else {
+        String::new()
+    };
+    // The destination file may not exist yet; only then derive the root syntactically.
+    let volume_root = if volume_root.is_empty() {
+        volume_root_hint(&extended).unwrap_or_default()
+    } else {
+        volume_root
+    };
+    if volume_root.is_empty() {
+        return 0;
+    }
+
+    let root_wide = to_wide(&volume_root);
+    let mut sectors_per_cluster = 0u32;
+    let mut bytes_per_sector = 0u32;
+    let mut free_clusters = 0u32;
+    let mut total_clusters = 0u32;
+    // SAFETY: `root_wide` is NUL-terminated and every out-pointer is valid.
+    let queried = unsafe {
+        GetDiskFreeSpaceW(
+            wide_ptr(&root_wide),
+            Some(&mut sectors_per_cluster),
+            Some(&mut bytes_per_sector),
+            Some(&mut free_clusters),
+            Some(&mut total_clusters),
+        )
+    }
+    .is_ok();
+    if !queried || !is_valid_sector_size(bytes_per_sector) {
+        return 0;
+    }
+    bytes_per_sector
+}
+
+/// `PROGRESS_CONTINUE` from `winbase.h` (the binding module needs a feature that is not enabled).
+const PROGRESS_CONTINUE: u32 = 0;
+/// `PROGRESS_CANCEL` from `winbase.h`.
+const PROGRESS_CANCEL: u32 = 1;
+
+/// DESIGN.md §7.6: post progress at most every 50 ms (~20 Hz).
+const PROGRESS_THROTTLE_NS: i64 = 50 * 1_000_000;
+
+/// Process-wide staging-name counter (unique per process, per copy).
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Callback state shared with the worker threads.
+#[derive(Default)]
+struct Callbacks {
+    progress: Option<ProgressCallback>,
+    item_status: Option<ItemStatusCallback>,
+    conflict: Option<ConflictCallback>,
+}
+
+struct SpeedSample {
+    time: Instant,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+enum HardlinkState {
+    InProgress,
+    Ready(String),
+    Failed,
+}
+
+/// RAII publisher for `Shared::hardlink_map`: guarantees waiters on `hardlink_cv` are always woken
+/// even on early return, error, or cancel, and publishes `Ready(destination)` only after the
+/// canonical copy succeeds.
+struct HardlinkPublisher<'a> {
+    shared: &'a Shared,
+    key: (u32, u64),
+    published: bool,
+}
+
+impl<'a> HardlinkPublisher<'a> {
+    fn mark_ready(&mut self, destination: String) {
+        let mut map = self
+            .shared
+            .hardlink_map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(self.key, HardlinkState::Ready(destination));
+        self.published = true;
+        drop(map);
+        self.shared.hardlink_cv.notify_all();
+    }
+}
+
+impl Drop for HardlinkPublisher<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let mut map = self
+                .shared
+                .hardlink_map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(map.get(&self.key), Some(HardlinkState::InProgress)) {
+                map.insert(self.key, HardlinkState::Failed);
+            }
+            drop(map);
+            self.shared.hardlink_cv.notify_all();
+        }
+    }
+}
+
+/// All state a worker thread needs. The owner (`CopyEngine`) keeps the joiner handles separate.
+struct Shared {
+    queue: JobQueue,
+    state_machine: StateMachineHarness,
+    pause_event: ScopedHandle,
+    start_gate_event: ScopedHandle,
+    start_gate_open: AtomicBool,
+    cancel_requested: AtomicBool,
+    /// Monotonic run counter so a detached cancel-sweep thread from a prior run can never cancel
+    /// workers belonging to a subsequent run on the same `CopyEngine`.
+    run_generation: AtomicU64,
+    /// `CopyOptions::non_stop` for this run (continue vs stop-on-error).
+    non_stop_mode: AtomicBool,
+    /// Set when a failed item stopped scheduling in non-NonStop mode.
+    stop_on_error: AtomicBool,
+    is_paused: AtomicBool,
+    is_running: AtomicBool,
+    completion_committed: AtomicBool,
+    cancel_sweep_active: AtomicBool,
+    active_workers: AtomicI32,
+    completion_pending: AtomicI32,
+    total_files: AtomicU64,
+    completed_files: AtomicU64,
+    failed_files: AtomicU64,
+    skipped_files: AtomicU64,
+    total_bytes: AtomicU64,
+    completed_bytes: AtomicU64,
+    options: Mutex<CopyOptions>,
+    worker_handles: Mutex<Vec<ScopedHandle>>,
+    completion_mutex: Mutex<()>,
+    completion_cv: Condvar,
+    directory_moves: Mutex<Vec<JobItem>>,
+    sync_items: Mutex<Vec<JobItem>>,
+    leaf_directory_ids: Mutex<HashSet<u64>>,
+    known_directories: Mutex<HashSet<String>>,
+    speed_samples: Mutex<VecDeque<SpeedSample>>,
+    callbacks: Mutex<Callbacks>,
+    reporting_progress: AtomicBool,
+    last_progress_report_ns: AtomicI64,
+    clock_origin: Instant,
+    hardlink_map: Mutex<std::collections::HashMap<(u32, u64), HardlinkState>>,
+    hardlink_cv: Condvar,
+    /// Source hashes accumulated while copying for the non-perfect verify mode.
+    streamed_hashes: Mutex<HashMap<u64, Vec<u8>>>,
+    /// Per-run file log writer (UI-free; see `core::transfer_log`).
+    transfer_log: Mutex<Option<crate::core::transfer_log::TransferLog>>,
+    /// Optional crash-safe resume journal (Feature #1).
+    resume_journal: Mutex<Option<crate::core::journal::ResumeJournal>>,
+    /// Optional undo/rollback transaction log (Feature #5).
+    undo_log: Mutex<Option<crate::core::undo::UndoLog>>,
+    /// Dynamic shared token-bucket rate limiter (`0` = unlimited).
+    rate_limiter: Arc<crate::core::rate_limiter::TokenBucketRateLimiter>,
+    /// Per-drive/mount serialization locks when `disk_aware_queue` is enabled.
+    drive_queue_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    test_pause_on_next_progress: AtomicBool,
+    #[cfg(test)]
+    test_cancel_on_next_progress: AtomicBool,
+}
+
+/// Computes the physical drive/mount serialization key for disk-aware queueing.
+pub(crate) fn disk_queue_key(destination: &str) -> String {
+    match RemoteEndpoint::parse(destination) {
+        RemoteEndpoint::Ftp { host, port, .. } => {
+            format!("ftp:{}:{}", host.to_ascii_lowercase(), port)
+        }
+        RemoteEndpoint::WebDav { host, port, .. } => {
+            format!("webdav:{}:{}", host.to_ascii_lowercase(), port)
+        }
+        RemoteEndpoint::Sftp { host, port, .. } => {
+            format!("sftp:{}:{}", host.to_ascii_lowercase(), port)
+        }
+        RemoteEndpoint::Nfs3 {
+            host, port, export, ..
+        } => {
+            format!(
+                "nfs3:{}:{}:{}",
+                host.to_ascii_lowercase(),
+                port,
+                export.to_ascii_lowercase()
+            )
+        }
+        RemoteEndpoint::Local(_) | RemoteEndpoint::Nfs(_) => {
+            if let Some(drive) = crate::platform::topology::extract_drive_letter(destination) {
+                if let Some(disk_num) = crate::platform::topology::get_drive_device_number(drive) {
+                    return format!("disk:{disk_num}");
+                }
+                return format!("drive:{}", drive.to_ascii_uppercase());
+            }
+            let trimmed = destination.trim();
+            let unc_rest = trimmed
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+                .or_else(|| {
+                    if !trimmed.starts_with(r"\\?\") {
+                        trimmed.strip_prefix(r"\\")
+                    } else {
+                        None
+                    }
+                });
+            if let Some(rest) = unc_rest {
+                let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+                if let Some(server) = parts.next() {
+                    if let Some(share) = parts.next() {
+                        return format!(
+                            "unc:{}:{}",
+                            server.to_ascii_lowercase(),
+                            share.to_ascii_lowercase()
+                        );
+                    }
+                    return format!("unc:{}", server.to_ascii_lowercase());
+                }
+            }
+            "local:default".to_owned()
+        }
+    }
+}
+
+/// Returns true when destination exists with identical byte size and equal/newer mtime.
+fn should_skip_older_or_diff(source: &str, destination: &str) -> bool {
+    if is_remote_url(source) || is_remote_url(destination) {
+        return false;
+    }
+    let (Ok(src_meta), Ok(dst_meta)) = (
+        std::fs::metadata(to_extended_path(source)),
+        std::fs::metadata(to_extended_path(destination)),
+    ) else {
+        return false;
+    };
+    if src_meta.len() != dst_meta.len() {
+        return false;
+    }
+    match (src_meta.modified(), dst_meta.modified()) {
+        (Ok(src_mtime), Ok(dst_mtime)) => src_mtime <= dst_mtime,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod phase3_engine_tests {
+    use super::*;
+    use crate::core::hash::HashAlgo;
+    use crate::core::types::{ConflictPolicy, ItemState, JobItem, JobKind, TransferMode};
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[test]
+    fn disk_queue_key_groups_same_drive_unc_and_remote_endpoints() {
+        assert_eq!(
+            disk_queue_key(r"C:\alpha\one.bin"),
+            disk_queue_key(r"c:/beta/two.bin")
+        );
+        assert_ne!(
+            disk_queue_key(r"\\nas01\Media\a.mkv"),
+            disk_queue_key(r"\\nas01\Backups\b.mkv")
+        );
+        assert_eq!(
+            disk_queue_key(r"\\?\UNC\NAS01\Media\a.mkv"),
+            disk_queue_key(r"\\nas01\media\other.mkv")
+        );
+        assert_eq!(
+            disk_queue_key("ftp://user:pass@files.example.com:21/dir/a.bin"),
+            disk_queue_key("ftp://other@FILES.EXAMPLE.COM:21/other/b.bin")
+        );
+        assert_ne!(
+            disk_queue_key("ftp://files.example.com:21/a.bin"),
+            disk_queue_key("sftp://files.example.com:22/a.bin")
+        );
+    }
+
+    #[test]
+    fn copy_engine_older_or_diff_and_blake3_verify_sets_verified_flag() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("integration-tmp")
+            .join(format!(
+                "sc_phase3_engine_{}_{}",
+                std::process::id(),
+                crate::core::hash::HashAlgo::Blake3.key()
+            ));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        std::fs::create_dir_all(&dst_dir).expect("create dst dir");
+
+        let skip_src = src_dir.join("unchanged.txt");
+        let skip_dst = dst_dir.join("unchanged.txt");
+        std::fs::write(&skip_src, b"same-content").expect("write skip_src");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&skip_dst, b"same-content").expect("write newer skip_dst");
+
+        let ov_src = src_dir.join("updated.txt");
+        let ov_dst = dst_dir.join("updated.txt");
+        std::fs::write(&ov_dst, b"old").expect("write ov_dst");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&ov_src)
+                .expect("open ov_src");
+            f.write_all(b"new-blake3-verified-payload").expect("write ov_src");
+            let _ = f.sync_all();
+        }
+        let ov_size = File::open(&ov_src).unwrap().metadata().unwrap().len();
+
+        let statuses: Arc<StdMutex<Vec<(String, ItemState, bool)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let statuses_cb = Arc::clone(&statuses);
+
+        let mut engine = CopyEngine::new();
+        engine.set_item_status_callback(Some(Arc::new(move |item| {
+            statuses_cb.lock().unwrap().push((
+                item.source.clone(),
+                item.state,
+                item.verified,
+            ));
+        })));
+
+        let items = vec![
+            JobItem {
+                id: 1,
+                kind: JobKind::Copy,
+                source: skip_src.to_string_lossy().into_owned(),
+                destination: skip_dst.to_string_lossy().into_owned(),
+                size: 12,
+                ..JobItem::default()
+            },
+            JobItem {
+                id: 2,
+                kind: JobKind::Copy,
+                source: ov_src.to_string_lossy().into_owned(),
+                destination: ov_dst.to_string_lossy().into_owned(),
+                size: ov_size,
+                ..JobItem::default()
+            },
+        ];
+
+        let mut options = CopyOptions::default();
+        options.transfer_mode = TransferMode::CopyOverwrite;
+        options.conflict = ConflictPolicy::OverwriteIfOlderOrDiff;
+        options.verify = true;
+        options.hash_algo = HashAlgo::Blake3;
+        options.disk_aware_queue = true;
+        options.workers = 2;
+
+        assert!(engine.start(&items, &options));
+        engine.wait();
+
+        assert_eq!(
+            std::fs::read(&ov_dst).expect("read ov_dst"),
+            b"new-blake3-verified-payload"
+        );
+        let recorded = statuses.lock().unwrap();
+        let skip_str = skip_src.to_string_lossy().into_owned();
+        let ov_str = ov_src.to_string_lossy().into_owned();
+        assert!(recorded
+            .iter()
+            .any(|(s, st, v)| s == &skip_str && *st == ItemState::Skipped && !v));
+        assert!(recorded
+            .iter()
+            .any(|(s, st, v)| s == &ov_str && *st == ItemState::Done && *v));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+impl Shared {
+    fn drive_queue_mutex(&self, destination: &str) -> Arc<Mutex<()>> {
+        let key = disk_queue_key(destination);
+        let mut locks = self
+            .drive_queue_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn finalize_remote_upload_verify(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        bytes: u64,
+    ) -> bool {
+        if let Err(error) = self.verify_remote_upload(item, options, bytes) {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                item.state = ItemState::Cancelled;
+                item.error_message = "Transfer cancelled".to_string();
+            } else {
+                item.state = ItemState::Failed;
+                item.error_message = error;
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+            }
+            self.notify_item_status(item);
+            return false;
+        }
+        if options.verify {
+            item.verified = true;
+        }
+        true
+    }
+
+    fn lock_callbacks(&self) -> MutexGuard<'_, Callbacks> {
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn options_snapshot(&self) -> CopyOptions {
+        self.options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn abort_in_flight_io(&self) {
+        let handles = self
+            .worker_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in handles.iter() {
+            // SAFETY: the handle is an open thread handle owned by the engine.
+            let _ = unsafe { CancelSynchronousIo(handle.get()) };
+        }
+    }
+
+    fn cancel(&self) {
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        let first_request = !self.cancel_requested.swap(true, Ordering::SeqCst);
+        // Always sweep: I/O that started after an earlier sweep must be aborted too (P2-23).
+        self.abort_in_flight_io();
+        if !first_request {
+            return;
+        }
+        self.is_paused.store(false, Ordering::SeqCst);
+        if self.pause_event.is_valid() {
+            let _ = unsafe { SetEvent(self.pause_event.get()) };
+        }
+        self.queue.shutdown();
+        // When workers are running, `commit_completion()` transitions to `EngineState::Cancelled`
+        // once the workers finish aborting and draining the queue so the UI thread never blocks
+        // inside `engine.wait()` while SMB handles are still closing.
+        if !self.is_running.load(Ordering::SeqCst) {
+            self.state_machine.transition_to(EngineState::Cancelled);
+        }
+    }
+
+    /// Spawns a background cancel-sweep thread when a running engine is cancelled so in-flight
+    /// synchronous I/O (`ReadFile`, `WriteFile`, `CreateFileW`, `DeleteFileW`, `RemoveDirectoryW`)
+    /// is continuously aborted every 25 ms even while the UI message loop stays responsive.
+    fn spawn_cancel_sweep(self: &Arc<Self>) {
+        if !self.is_running.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.cancel_sweep_active.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let my_gen = self.run_generation.load(Ordering::SeqCst);
+        let shared = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("supercopy-cancel-sweep".to_owned())
+            .spawn(move || {
+                while shared.cancel_requested.load(Ordering::SeqCst)
+                    && shared.run_generation.load(Ordering::SeqCst) == my_gen
+                    && (shared.active_workers.load(Ordering::SeqCst) > 0
+                        || shared.completion_pending.load(Ordering::SeqCst) > 0)
+                {
+                    let guard = shared
+                        .completion_mutex
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _ = shared
+                        .completion_cv
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if shared.cancel_requested.load(Ordering::SeqCst)
+                        && shared.run_generation.load(Ordering::SeqCst) == my_gen
+                        && (shared.active_workers.load(Ordering::SeqCst) > 0
+                            || shared.completion_pending.load(Ordering::SeqCst) > 0)
+                    {
+                        shared.abort_in_flight_io();
+                    }
+                }
+                shared.cancel_sweep_active.store(false, Ordering::SeqCst);
+            });
+    }
+
+    /// Ensures `dir_path` exists, caching verified directories per run so thousands of files in
+    /// the same folder do not repeatedly issue `GetFileAttributesW`/`CreateDirectoryW` over SMB.
+    fn ensure_directory_cached(&self, dir_path: &str) -> bool {
+        let key = canonical_path_key(dir_path);
+        if key.is_empty() {
+            return true;
+        }
+        {
+            let known = self
+                .known_directories
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if known.contains(&key) {
+                return true;
+            }
+        }
+        if ensure_directory_exists(dir_path) {
+            self.known_directories
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pause_internal(&self) {
+        if !self.is_running.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.pause_event.is_valid() {
+            let _ = unsafe { ResetEvent(self.pause_event.get()) };
+        }
+        self.is_paused.store(true, Ordering::SeqCst);
+        self.state_machine.transition_to(EngineState::Paused);
+    }
+
+    fn resume_internal(&self) {
+        if !self.is_paused.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.pause_event.is_valid() {
+            let _ = unsafe { SetEvent(self.pause_event.get()) };
+        }
+        self.is_paused.store(false, Ordering::SeqCst);
+        self.state_machine.transition_to(EngineState::Copying);
+    }
+
+    /// Test-only deterministic pause/cancel barrier (see the engine unit tests).
+    #[cfg(test)]
+    fn run_test_barriers(&self) {
+        if self
+            .test_pause_on_next_progress
+            .swap(false, Ordering::SeqCst)
+        {
+            self.pause_internal();
+        }
+        if self
+            .test_cancel_on_next_progress
+            .swap(false, Ordering::SeqCst)
+        {
+            self.cancel();
+        }
+    }
+
+    /// Integration-test seam: cancel the run right after this item's next chunk is written.
+    ///
+    /// Unlike the wall-clock polling in older tests this is worker-driven and load-independent;
+    /// it is gated by item id so other concurrently running copies are never affected.
+    fn maybe_cancel_after_first_chunk(&self, item_id: u64) {
+        if CANCEL_AFTER_FIRST_CHUNK_ITEM.load(Ordering::SeqCst) == item_id
+            && CANCEL_AFTER_FIRST_CHUNK_ITEM
+                .compare_exchange(item_id, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            self.cancel();
+        }
+    }
+
+    fn classify_failure(&self, item: &mut JobItem, error_code: u32, message: &str) -> bool {
+        if self.cancel_requested.load(Ordering::SeqCst) || error_code == ERROR_OPERATION_ABORTED.0 {
+            item.state = ItemState::Cancelled;
+            item.error_code = error_code;
+            item.error_message = "Operation cancelled".to_owned();
+            return true;
+        }
+        item.state = ItemState::Failed;
+        item.error_code = error_code;
+        item.error_message = message.to_owned();
+        self.failed_files.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    /// Classifies a transport success that completed after a cancel landed.
+    ///
+    /// Every transport (FTP/FTPS, WebDAV/WebDAVS, SFTP, NFSv3) and the relay now report the same
+    /// thing: the bytes reached the destination, but the run was cancelled, so the item is
+    /// `Cancelled` (not `Done`) and a Move must never delete the source. Returns `true` when the
+    /// caller must stop processing this item.
+    fn transport_result_after_cancel(&self, item: &mut JobItem, bytes: u64) -> bool {
+        if !self.cancel_requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        item.bytes_transferred = bytes;
+        item.state = ItemState::Cancelled;
+        item.error_message = "Operation cancelled".to_owned();
+        self.notify_item_status(item);
+        true
+    }
+
+    /// Records a non-fatal post-transfer warning on the item and in the run log.
+    ///
+    /// A remote `Move` whose source cannot be deleted still delivered every byte, so the item
+    /// stays `Done`; the failed source delete is reported instead of being swallowed.
+    fn warn_item(&self, item: &mut JobItem, message: String) {
+        if let Ok(mut guard) = self.transfer_log.lock() {
+            if let Some(log) = guard.as_mut() {
+                log.record_warning(&item.source, &message);
+            }
+        }
+        if item.error_message.is_empty() {
+            item.error_message = format!("Warning: {message}");
+        } else {
+            item.error_message.push_str(&format!("; warning: {message}"));
+        }
+    }
+
+    fn notify_item_status(&self, item: &JobItem) {
+        // NonStop off (the FastCopy default) stops scheduling new items after the first failure;
+        // NonStop on keeps processing the remaining queue. The flag is per-item gated through the
+        // item state so success notifications are unaffected.
+        if item.state == ItemState::Failed
+            && !self.non_stop_mode.load(Ordering::SeqCst)
+            && !self.stop_on_error.swap(true, Ordering::SeqCst)
+        {
+            self.queue.shutdown();
+        }
+        if item.state == ItemState::Failed && !item.error_message.is_empty() {
+            record_failure_detail(&item.source, &item.error_message);
+        }
+        // Per-item file log (UI-free). Done/Failed are terminal states, so each item is logged once.
+        // Compute any requested file hash OUTSIDE the transfer_log mutex so hashing a large file
+        // never stalls other worker threads (and falls back to destination for completed Moves).
+        if matches!(item.state, ItemState::Done | ItemState::Failed) {
+            let hash_request = if item.state == ItemState::Done {
+                self.transfer_log.lock().ok().and_then(|guard| {
+                    let log = guard.as_ref()?;
+                    let cfg = log.config();
+                    if cfg.verbosity > 0 && (cfg.log_src_hash || cfg.verbosity >= 2) {
+                        Some(cfg.hash_algo)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let precomputed_hash = hash_request.and_then(|algo| {
+                let candidate = if !is_remote_url(&item.source) && file_exists(&item.source) {
+                    Some(item.source.as_str())
+                } else if !is_remote_url(&item.destination) && file_exists(&item.destination) {
+                    Some(item.destination.as_str())
+                } else {
+                    None
+                };
+                candidate.and_then(|path| hash_file(path, algo).ok())
+            });
+            if let Ok(mut guard) = self.transfer_log.lock() {
+                if let Some(log) = guard.as_mut() {
+                    match item.state {
+                        ItemState::Done => log.record_success_with_hash(
+                            &item.source,
+                            &item.destination,
+                            item.bytes_transferred,
+                            precomputed_hash.as_deref(),
+                        ),
+                        ItemState::Failed => {
+                            log.record_failure(&item.source, &item.error_message)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Crash-safe resume journal checkpoint + undo transaction log (Features #1 & #5).
+        if item.state == ItemState::Done {
+            if let Ok(mut guard) = self.resume_journal.lock() {
+                if let Some(journal) = guard.as_mut() {
+                    let _ = journal.record_completed(item);
+                }
+            }
+            if !is_remote_url(&item.source) && !is_remote_url(&item.destination) {
+                let opts = self.options_snapshot();
+                if !opts.dry_run
+                    && !opts.transfer_mode.is_verify()
+                    && !opts.transfer_mode.is_delete()
+                {
+                    if let Ok(mut guard) = self.undo_log.lock() {
+                        if let Some(undo) = guard.as_mut() {
+                            let action = if item.is_directory {
+                                crate::core::undo::UndoAction::CreatedDir {
+                                    dest: item.destination.clone(),
+                                }
+                            } else if item.kind == JobKind::Move {
+                                crate::core::undo::UndoAction::MovedFile {
+                                    from: item.source.clone(),
+                                    to: item.destination.clone(),
+                                }
+                            } else {
+                                crate::core::undo::UndoAction::CreatedFile {
+                                    dest: item.destination.clone(),
+                                }
+                            };
+                            let _ = undo.record(&action);
+                        }
+                    }
+                }
+            }
+        }
+        let callback = self.lock_callbacks().item_status.clone();
+        if let Some(callback) = callback {
+            let _ = catch_unwind(AssertUnwindSafe(|| callback(item)));
+        }
+    }
+
+    /// Writes an ACL copy diagnostic to the per-run file log (`log_acl_errors`).
+    fn log_acl_error(&self, source: &str, error: &str) {
+        if let Ok(mut guard) = self.transfer_log.lock() {
+            if let Some(log) = guard.as_mut() {
+                log.record_acl_error(source, error);
+            }
+        }
+    }
+
+    /// Writes an alternate-stream diagnostic to the per-run file log (`log_ads_errors`).
+    fn log_ads_error(&self, source: &str, error: &str) {
+        if let Ok(mut guard) = self.transfer_log.lock() {
+            if let Some(log) = guard.as_mut() {
+                log.record_ads_error(source, error);
+            }
+        }
+    }
+
+    fn throttle_stream_delta(&self, last_bytes: &mut u64, bytes_now: u64) {
+        let delta = bytes_now.saturating_sub(*last_bytes);
+        *last_bytes = bytes_now;
+        if delta > 0 {
+            self.rate_limiter.acquire(delta, &self.cancel_requested);
+            self.completed_bytes.fetch_add(delta, Ordering::SeqCst);
+            self.record_speed_sample(delta);
+        }
+    }
+
+    fn rollback_streamed_bytes(&self, streamed: u64) {
+        if streamed > 0 {
+            let _ = self.completed_bytes.try_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |cur| Some(cur.saturating_sub(streamed)),
+            );
+        }
+    }
+
+    fn record_speed_sample(&self, bytes_transferred: u64) {
+        let now = Instant::now();
+        let mut samples = self
+            .speed_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        samples.push_back(SpeedSample {
+            time: now,
+            bytes: bytes_transferred,
+        });
+        while let Some(front) = samples.front() {
+            if now.duration_since(front.time) > Duration::from_millis(1000) {
+                samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn calculate_speed_and_eta(&self) -> (f64, f64) {
+        let mut speed_bps = 0.0f64;
+        let mut eta_seconds = -1.0f64;
+        let (oldest, total_bytes_in_window) = {
+            let samples = self
+                .speed_samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match samples.front() {
+                Some(front) => (
+                    front.time,
+                    samples.iter().map(|sample| sample.bytes).sum::<u64>(),
+                ),
+                None => return (speed_bps, eta_seconds),
+            }
+        };
+
+        let mut elapsed_ms = Instant::now().duration_since(oldest).as_millis() as i64;
+        if elapsed_ms < 100 {
+            elapsed_ms = 100; // avoid division by zero or huge spikes
+        }
+        speed_bps = total_bytes_in_window as f64 * 1000.0 / elapsed_ms as f64;
+
+        let total = self.total_bytes.load(Ordering::SeqCst);
+        let completed = self.completed_bytes.load(Ordering::SeqCst);
+        if total > completed && speed_bps > 1.0 {
+            eta_seconds = (total - completed) as f64 / speed_bps;
+        }
+        (speed_bps, eta_seconds)
+    }
+
+    fn progress(&self) -> CopyProgress {
+        let (speed, eta) = self.calculate_speed_and_eta();
+        CopyProgress {
+            total_files: self.total_files.load(Ordering::SeqCst),
+            completed_files: self.completed_files.load(Ordering::SeqCst),
+            failed_files: self.failed_files.load(Ordering::SeqCst),
+            skipped_files: self.skipped_files.load(Ordering::SeqCst),
+            total_bytes: self.total_bytes.load(Ordering::SeqCst),
+            completed_bytes: self.completed_bytes.load(Ordering::SeqCst),
+            current_speed_bps: speed,
+            eta_seconds: eta,
+            ..CopyProgress::default()
+        }
+    }
+
+    fn trigger_progress(
+        &self,
+        force: bool,
+        current_file_id: u64,
+        current_file_name: &str,
+        current_file_bytes: u64,
+        current_file_size: u64,
+    ) {
+        if !force {
+            let now_ns = self.clock_origin.elapsed().as_nanos() as i64;
+            let last_ns = self.last_progress_report_ns.load(Ordering::Relaxed);
+            if now_ns - last_ns < PROGRESS_THROTTLE_NS {
+                return;
+            }
+            if self
+                .reporting_progress
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            self.last_progress_report_ns
+                .store(now_ns, Ordering::Relaxed);
+        }
+
+        let (speed, eta) = self.calculate_speed_and_eta();
+        let progress = CopyProgress {
+            total_files: self.total_files.load(Ordering::SeqCst),
+            completed_files: self.completed_files.load(Ordering::SeqCst),
+            failed_files: self.failed_files.load(Ordering::SeqCst),
+            skipped_files: self.skipped_files.load(Ordering::SeqCst),
+            total_bytes: self.total_bytes.load(Ordering::SeqCst),
+            completed_bytes: self.completed_bytes.load(Ordering::SeqCst),
+            current_speed_bps: speed,
+            eta_seconds: eta,
+            current_file_id,
+            current_file_name: current_file_name.to_owned(),
+            current_file_bytes,
+            current_file_size,
+        };
+
+        let callback = self.lock_callbacks().progress.clone();
+        if let Some(callback) = callback {
+            // A faulty progress callback must not break the transfer (P2-3).
+            let _ = catch_unwind(AssertUnwindSafe(|| callback(&progress)));
+        }
+
+        // Deterministic pause/cancel barriers for unit tests (mirrors the C++ test harness's
+        // progress callback, which requests Pause/Cancel from inside the callback).
+        #[cfg(test)]
+        if self.completed_bytes.load(Ordering::SeqCst) > 0 {
+            self.run_test_barriers();
+        }
+
+        if !force {
+            self.reporting_progress.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_if_paused(&self, item: &mut JobItem, paused_notified: &mut bool) {
+        loop {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                return;
+            }
+
+            if self.is_paused.load(Ordering::SeqCst) {
+                if !*paused_notified {
+                    item.state = ItemState::Paused;
+                    self.notify_item_status(item);
+                    *paused_notified = true;
+                }
+            } else if *paused_notified {
+                item.state = ItemState::Copying;
+                self.notify_item_status(item);
+                *paused_notified = false;
+            }
+
+            if !self.pause_event.is_valid() {
+                // Emergency fallback: never busy-spin when the pause event is unusable (P2-14).
+                unsafe { Sleep(10) };
+                continue;
+            }
+
+            // SAFETY: the event handle is valid.
+            let wait_result = unsafe { WaitForSingleObject(self.pause_event.get(), 50) };
+            if wait_result == WAIT_OBJECT_0 {
+                if *paused_notified {
+                    item.state = ItemState::Copying;
+                    self.notify_item_status(item);
+                    *paused_notified = false;
+                }
+                return;
+            }
+            if wait_result == WAIT_FAILED {
+                unsafe { Sleep(10) };
+            }
+            // WAIT_TIMEOUT: loop, re-checking pause/cancel every 50 ms.
+        }
+    }
+
+    fn process_item(&self, mut item: JobItem, buffer: &mut [u8], options: &CopyOptions) {
+        // Per-item Queued state before work starts (P2-13).
+        item.state = ItemState::Queued;
+        self.notify_item_status(&item);
+
+        // Remote→remote (FTP/FTPS ↔ WebDAV/WebDAVS): relay through a local staging file. Handled
+        // first, before any local file API (including the symlink probe), so an
+        // `ftp://`/`webdav://` URL is never handed to std::fs or a Win32 file function. Directory
+        // items keep the existing directory path.
+        if !item.is_directory {
+            let source_endpoint = RemoteEndpoint::parse(&item.source);
+            let destination_endpoint = RemoteEndpoint::parse(&item.destination);
+            if source_endpoint.is_remote() && destination_endpoint.is_remote() {
+                self.execute_remote_relay_transfer(
+                    &mut item,
+                    &source_endpoint,
+                    &destination_endpoint,
+                    options,
+                );
+                return;
+            }
+        }
+
+        // SymlinkPolicy::CopyAsLink: recreate the link itself instead of copying target bytes.
+        // The scanner emits one item per link for this policy; the source is re-checked here so a
+        // link that appeared/changed after the scan still follows the configured policy. Remote
+        // URLs are excluded because probing them would hand the URL to a local file API.
+        if options.symlink_policy == SymlinkPolicy::CopyAsLink
+            && !is_remote_url(&item.source)
+            && is_reparse_point(&item.source)
+        {
+            self.process_link_item(item, options);
+            return;
+        }
+
+        if item.is_directory {
+            self.process_directory_item(item, options);
+        } else {
+            self.process_file_item(item, buffer, options);
+        }
+    }
+
+    /// Handles one symbolic link / junction item for [`SymlinkPolicy::CopyAsLink`].
+    ///
+    /// The destination is recreated as a link (no target bytes are read or written, so the item
+    /// transfers 0 bytes). A missing `SeCreateSymbolicLinkPrivilege` is reported through
+    /// [`describe_link_copy_error`] instead of failing with a raw Win32 code. On a Move only the
+    /// source link is removed; the link target is never touched.
+    fn process_link_item(&self, mut item: JobItem, options: &CopyOptions) {
+        item.state = ItemState::Copying;
+        self.notify_item_status(&item);
+
+        if options.dry_run {
+            item.bytes_transferred = 0;
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if options.transfer_mode.is_delete() {
+            match delete_link_only(&item.source) {
+                Ok(()) => {
+                    item.state = ItemState::Done;
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    self.classify_failure(
+                        &mut item,
+                        error,
+                        &format!(
+                            "Could not delete the link itself: {}",
+                            format_error_message(error)
+                        ),
+                    );
+                }
+            }
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if options.transfer_mode.is_verify() {
+            // A link has no content of its own to hash; recreating/verifying it is a no-op.
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if is_same_reparse_point(&item.source, &item.destination) {
+            item.state = ItemState::Failed;
+            item.error_code = ERROR_SHARING_VIOLATION.0;
+            item.error_message = "Source and destination refer to the same link".to_owned();
+            self.failed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        let mut destination = item.destination.clone();
+        let destination_exists = is_reparse_point(&destination)
+            || file_exists(&destination)
+            || directory_exists(&destination);
+        if destination_exists {
+            let effective_conflict = if options.conflict == crate::core::types::ConflictPolicy::Ask
+            {
+                crate::core::types::ConflictPolicy::Overwrite
+            } else {
+                options.conflict
+            };
+            let no_overwrite = matches!(
+                options.transfer_mode,
+                TransferMode::DiffNoOverwrite | TransferMode::MoveNoOverwrite
+            );
+            if no_overwrite || effective_conflict == crate::core::types::ConflictPolicy::Skip {
+                item.state = ItemState::Skipped;
+                self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                return;
+            }
+            match effective_conflict {
+                crate::core::types::ConflictPolicy::Skip => unreachable!(),
+                crate::core::types::ConflictPolicy::Rename => {
+                    let parent = get_parent_directory(&destination);
+                    destination = crate::core::rename::generate_unique_renamed_path(
+                        &item.source,
+                        &parent,
+                        &options.rename_template,
+                        item.size,
+                    );
+                    item.destination = destination.clone();
+                }
+                _ => {
+                    // Overwrite: remove the existing file/link/empty directory first so the link
+                    // can be created. Never recurse into an existing directory.
+                    if let Err(error) = delete_link_only(&destination) {
+                        self.classify_failure(
+                            &mut item,
+                            error,
+                            &format!(
+                                "Could not replace the existing destination with a link: {}",
+                                format_error_message(error)
+                            ),
+                        );
+                        self.notify_item_status(&item);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !ensure_directory_exists(&get_parent_directory(&destination)) {
+            let error = last_error_code();
+            self.classify_failure(
+                &mut item,
+                error,
+                &format!(
+                    "Could not create the destination folder for the link: {}",
+                    format_error_message(error)
+                ),
+            );
+            self.notify_item_status(&item);
+            return;
+        }
+
+        match create_link_copy(&item.source, &destination) {
+            Ok(()) => {
+                if item.kind == JobKind::Move {
+                    if let Err(error) = delete_link_only(&item.source) {
+                        item.state = ItemState::Failed;
+                        item.error_code = error;
+                        item.error_message = format!(
+                            "The link was recreated, but the source link could not be removed: {}",
+                            format_error_message(error)
+                        );
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                        return;
+                    }
+                }
+                item.bytes_transferred = 0;
+                item.state = ItemState::Done;
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                self.trigger_progress(
+                    false,
+                    item.id,
+                    &get_file_name(&item.source),
+                    0,
+                    item.size,
+                );
+            }
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_code = error;
+                item.error_message = format!(
+                    "{} (destination: '{}')",
+                    describe_link_copy_error(error),
+                    destination
+                );
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+            }
+        }
+    }
+
+    fn process_directory_item(&self, mut item: JobItem, options: &CopyOptions) {
+        item.state = ItemState::Copying;
+        self.notify_item_status(&item);
+
+        // Dry Run / Listing Mode: zero disk or remote mutation (never create, move, or queue
+        // directories for deletion).
+        if options.dry_run {
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        // Remote directory items never touch local file APIs: SFTP/FTP/WebDAV URLs are handled
+        // by their transport clients (creation, removal) and `Move` sources are queued for the
+        // remote-aware finaliser.
+        let source_endpoint = RemoteEndpoint::parse(&item.source);
+        let destination_endpoint = RemoteEndpoint::parse(&item.destination);
+        if source_endpoint.is_remote() || destination_endpoint.is_remote() {
+            self.process_remote_directory_item(&mut item, options);
+            return;
+        }
+
+        if options.transfer_mode.is_delete() {
+            self.directory_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(item.clone());
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if options.transfer_mode.is_verify() {
+            if !item.destination.is_empty() && !directory_exists(&item.destination) {
+                self.classify_failure(
+                    &mut item,
+                    ERROR_PATH_NOT_FOUND.0,
+                    "Destination directory does not exist",
+                );
+                self.notify_item_status(&item);
+                return;
+            }
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        let source_extended = to_extended_path(&item.source);
+        let destination_extended = to_extended_path(&item.destination);
+
+        if options.skip_empty_dirs && is_directory_empty(&item.source) {
+            item.state = ItemState::Skipped;
+            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        let is_leaf = self
+            .leaf_directory_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&item.id);
+
+        // Same-volume Move of an empty leaf directory: a single rename (DESIGN 7.4).
+        if item.kind == JobKind::Move
+            && is_leaf
+            && is_same_volume(&item.source, &item.destination)
+            && !directory_exists(&item.destination)
+            && is_directory_empty(&item.source)
+        {
+            let source_wide = to_wide(&source_extended);
+            let destination_wide = to_wide(&destination_extended);
+            // SAFETY: both paths are NUL-terminated.
+            if unsafe {
+                MoveFileExW(
+                    wide_ptr(&source_wide),
+                    wide_ptr(&destination_wide),
+                    MOVE_FILE_FLAGS(0),
+                )
+            }
+            .is_ok()
+            {
+                item.state = ItemState::Done;
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                return;
+            }
+            // Fall through: copy the directory and delete the source via finalize.
+        }
+
+        if item.destination.starts_with("ftp://") || item.destination.starts_with("ftps://") {
+            let endpoint = RemoteEndpoint::parse(&item.destination);
+            if let RemoteEndpoint::Ftp { host, port, user, pass, path, use_ssl } = endpoint {
+                if let Ok(client) = FtpClient::new() {
+                    if let Ok(session) = client.connect_with_options(&host, port, user.as_deref(), pass.as_deref(), use_ssl, crate::core::remote::site_connect_options(&host, port, user.as_deref())) {
+                        let _ = session.create_directory_all(&path);
+                    }
+                }
+            }
+            if item.kind == JobKind::Move && !crate::core::path_utils::is_remote_url(&item.source) {
+                self.directory_moves
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(item.clone());
+            }
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if let RemoteEndpoint::WebDav { host, port, user, pass, path, use_ssl } =
+            RemoteEndpoint::parse(&item.destination)
+        {
+            let (_, accept_untrusted) =
+                crate::core::remote::site_connect_flags(&host, port, user.as_deref());
+            let created = crate::core::remote::webdav::WebDavSession::connect(
+                &host,
+                port,
+                use_ssl,
+                user.as_deref(),
+                pass.as_deref(),
+                accept_untrusted,
+                "/",
+                60,
+            )
+            .and_then(|session| session.create_directory_all(&path));
+
+            match created {
+                Ok(()) => {
+                    if item.kind == JobKind::Move
+                        && !crate::core::path_utils::is_remote_url(&item.source)
+                    {
+                        self.directory_moves
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(item.clone());
+                    }
+                    item.state = ItemState::Done;
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    item.state = ItemState::Failed;
+                    item.error_message = format!("WebDAV: cannot create '{}': {}", path, e);
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            self.notify_item_status(&item);
+            return;
+        }
+
+        if !self.ensure_directory_cached(&item.destination) {
+            let create_error = last_error_code();
+            item.state = ItemState::Failed;
+            item.error_code = create_error;
+            item.error_message = format!(
+                "Could not create destination directory: {}",
+                format_error_message(create_error)
+            );
+            self.failed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        // Record the source directory only after the destination exists (P2-28).
+        if item.kind == JobKind::Move {
+            self.directory_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(item.clone());
+        }
+
+        if options.preserve_timestamps {
+            copy_timestamps(&item.source, &item.destination);
+        }
+        if options.preserve_attributes {
+            copy_attributes(&item.source, &item.destination);
+        }
+
+        item.state = ItemState::Done;
+        self.completed_files.fetch_add(1, Ordering::SeqCst);
+        self.notify_item_status(&item);
+    }
+
+    fn filetime_to_u64(ft: &windows::Win32::Foundation::FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    fn compare_file_mtime_and_size(
+        source: &str,
+        destination: &str,
+        source_size: u64,
+        tolerance_ms: u32,
+        dst_grace: bool,
+        dest_meta: Option<&WIN32_FILE_ATTRIBUTE_DATA>,
+    ) -> (bool, bool) {
+        let (dest_size, dst_ts_opt) = if let Some(meta) = dest_meta {
+            let sz = ((meta.nFileSizeHigh as u64) << 32) | meta.nFileSizeLow as u64;
+            (sz, Some(Self::filetime_to_u64(&meta.ftLastWriteTime)))
+        } else {
+            (
+                get_file_size(destination),
+                get_timestamps(destination).map(|d| Self::filetime_to_u64(&d.last_write)),
+            )
+        };
+        let src_ts = get_timestamps(source);
+        let (src_mtime, dst_mtime) = match (src_ts, dst_ts_opt) {
+            (Some(s), Some(d_mtime)) => (Self::filetime_to_u64(&s.last_write), d_mtime),
+            _ => return (false, false),
+        };
+        // FILETIME ticks are 100 ns: 2 s base (FAT granularity) + user tolerance.
+        let tolerance = 20_000_000i64 + tolerance_ms as i64 * 10_000;
+        let diff = src_mtime as i64 - dst_mtime as i64;
+        const ONE_HOUR: i64 = 36_000_000_000;
+        let within = |d: i64| d.abs() <= tolerance;
+        let same_time = within(diff)
+            || (dst_grace && (within(diff - ONE_HOUR) || within(diff + ONE_HOUR)));
+        let same_size_and_mtime = (source_size == dest_size) && same_time;
+        let source_is_newer = diff > tolerance && !(dst_grace && within(diff - ONE_HOUR));
+        (same_size_and_mtime, source_is_newer)
+    }
+
+    fn process_file_item(&self, mut item: JobItem, buffer: &mut [u8], options: &CopyOptions) {
+        item.state = ItemState::Copying;
+        self.notify_item_status(&item);
+
+        if options.transfer_mode.is_delete() {
+            if options.dry_run {
+                let actual_size = item.size;
+                item.bytes_transferred = actual_size;
+                item.state = ItemState::Done;
+                self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                return;
+            }
+
+            let source_endpoint = RemoteEndpoint::parse(&item.source);
+            if source_endpoint.is_remote() {
+                // Remote delete: only the transport client sees the URL; no local file API does.
+                match self.remove_remote_file_path(&source_endpoint) {
+                    Ok(()) => {
+                        let actual_size = item.size;
+                        item.bytes_transferred = actual_size;
+                        item.state = ItemState::Done;
+                        self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                        self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                    }
+                    Err(error) => {
+                        item.state = ItemState::Failed;
+                        item.error_message = format!("Could not delete the remote file: {}", error);
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                    }
+                }
+                return;
+            }
+
+            let source_extended = to_extended_path(&item.source);
+            let delete_error = match secure_delete_file(&source_extended, options.wipe_and_delete, options.nsa_wipe) {
+                Ok(()) => 0,
+                Err(err) => err,
+            };
+
+            if delete_error == 0 || delete_error == ERROR_FILE_NOT_FOUND.0 {
+                let actual_size = item.size;
+                item.bytes_transferred = actual_size;
+                item.state = ItemState::Done;
+                self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+            } else {
+                self.classify_failure(
+                    &mut item,
+                    delete_error,
+                    &format!(
+                        "Could not delete source file: {}",
+                        format_error_message(delete_error)
+                    ),
+                );
+                self.notify_item_status(&item);
+            }
+            return;
+        }
+
+        // Any remote endpoint (FTP/FTPS, WebDAV/WebDAVS, SFTP) is handled before local file APIs
+        // so an `sftp://` URL can never reach `file_exists`, `is_same_path` or any Win32 call.
+        let source_endpoint = RemoteEndpoint::parse(&item.source);
+        let destination_endpoint = RemoteEndpoint::parse(&item.destination);
+        if source_endpoint.is_remote() || destination_endpoint.is_remote() {
+            if options.transfer_mode.is_verify() {
+                item.state = ItemState::Failed;
+                item.error_message = "Verify mode is not supported directly against a remote endpoint; download the file first".to_string();
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                return;
+            }
+            if options.dry_run {
+                let actual_size = item.size;
+                item.bytes_transferred = actual_size;
+                item.state = ItemState::Done;
+                self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                return;
+            }
+            self.execute_ftp_transfer(&mut item, options);
+            return;
+        }
+
+        if options.transfer_mode.is_verify() {
+            if !file_exists(&item.source) {
+                self.classify_failure(
+                    &mut item,
+                    ERROR_FILE_NOT_FOUND.0,
+                    "Source file not found",
+                );
+                self.notify_item_status(&item);
+                return;
+            }
+
+            if item.destination.is_empty() {
+                // Verify source file alone
+                match hash_file(&item.source, options.hash_algo) {
+                    Ok(_hash) => {
+                        let actual_size = item.size;
+                        item.bytes_transferred = actual_size;
+                        item.state = ItemState::Done;
+                        self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                        self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                    }
+                    Err(err) => {
+                        self.classify_failure(
+                            &mut item,
+                            err,
+                            &format!("Source file verification failed: {}", format_error_message(err)),
+                        );
+                        self.notify_item_status(&item);
+                    }
+                }
+                return;
+            }
+
+            if !file_exists(&item.destination) {
+                self.classify_failure(
+                    &mut item,
+                    ERROR_FILE_NOT_FOUND.0,
+                    "Destination file does not exist",
+                );
+                self.notify_item_status(&item);
+                return;
+            }
+
+            let dest_size = get_file_size(&item.destination);
+            let src_size = item.size;
+            if src_size != dest_size {
+                self.classify_failure(
+                    &mut item,
+                    ERROR_CRC.0,
+                    &format!("Size mismatch: source is {} bytes, destination is {} bytes", src_size, dest_size),
+                );
+                self.notify_item_status(&item);
+                return;
+            }
+
+            match verify_file_checksum(&item.source, &item.destination, options.hash_algo) {
+                Ok(hash) => {
+                    item.verified = true;
+                    if options.add_verify_info {
+                        let hex_hash: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+                        crate::core::fs_extra::write_verify_info(&item.destination, &format!("algo={};hash={}", options.hash_algo.key(), hex_hash));
+                    }
+                    let actual_size = item.size;
+                    item.bytes_transferred = actual_size;
+                    item.state = ItemState::Done;
+                    self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                    self.notify_item_status(&item);
+                    self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                }
+                Err(err) => {
+                    self.classify_failure(
+                        &mut item,
+                        err,
+                        "Checksum mismatch: source and destination differ",
+                    );
+                    let destination_extended = to_extended_path(&item.destination);
+                    match options.at_verify_error {
+                        VerifyErrorAction::RenameErrorFile => {
+                            let err_path = format!("{}.sc_verify_err", destination_extended);
+                            let old_w = to_wide(&destination_extended);
+                            let new_w = to_wide(&err_path);
+                            let _ = unsafe { MoveFileExW(wide_ptr(&old_w), wide_ptr(&new_w), MOVEFILE_REPLACE_EXISTING) };
+                        }
+                        VerifyErrorAction::DeleteDestFile => {
+                            let _ = self.remove_partial_destination(&destination_extended);
+                        }
+                        VerifyErrorAction::Timestamp1980 => {
+                            set_timestamp_1980(&item.destination);
+                        }
+                        VerifyErrorAction::NoAction => {}
+                    }
+                    self.notify_item_status(&item);
+                }
+            }
+            return;
+        }
+
+        // Probe destination metadata once (`GetFileAttributesExW`) to avoid repeated SMB
+        // round-trips for existence, size, timestamps and attributes across this function.
+        let mut dest_meta = probe_file_attributes_ex(&item.destination);
+        let mut dest_exists = dest_meta
+            .as_ref()
+            .map(|d| (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0)
+            .unwrap_or(false);
+
+        // 1. Same-file check: when the destination does not exist yet, it cannot share a physical
+        // file identity with the source, so only the syntactic path comparison is needed.
+        let same_file = if dest_exists {
+            is_same_path(&item.source, &item.destination)
+        } else {
+            is_same_path_syntactic(&item.source, &item.destination)
+        };
+        if same_file {
+            if options.modified_name_same_dir {
+                let parent = get_parent_directory(&item.destination);
+                item.destination = crate::core::rename::generate_unique_renamed_path(
+                    &item.source,
+                    &parent,
+                    &options.rename_template,
+                    item.size,
+                );
+                dest_meta = probe_file_attributes_ex(&item.destination);
+                dest_exists = dest_meta
+                    .as_ref()
+                    .map(|d| (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0)
+                    .unwrap_or(false);
+            } else {
+                item.state = ItemState::Failed;
+                item.error_code = ERROR_SHARING_VIOLATION.0;
+                item.error_message = "Source and destination refer to the same file".to_owned();
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                return;
+            }
+        }
+
+        // Mode: Exist (Size/Date) or Exist (Newer) - Skip if destination does NOT exist!
+        if !dest_exists && matches!(options.transfer_mode, TransferMode::ExistSizeDate | TransferMode::ExistNewer) {
+            item.state = ItemState::Skipped;
+            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            return;
+        }
+
+        // Mode-specific existence filtering when destination DOES exist:
+        if dest_exists {
+            if matches!(
+                options.transfer_mode,
+                TransferMode::DiffNoOverwrite | TransferMode::MoveNoOverwrite
+            ) {
+                item.state = ItemState::Skipped;
+                self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                return;
+            }
+
+            let needs_mtime_size_compare = (options.move_size_date
+                && options.transfer_mode == TransferMode::MoveOverwrite)
+                || matches!(
+                    options.transfer_mode,
+                    TransferMode::DiffSizeDate
+                        | TransferMode::ExistSizeDate
+                        | TransferMode::SyncSizeDate
+                        | TransferMode::DiffNewer
+                        | TransferMode::ExistNewer
+                        | TransferMode::SyncNewer
+                );
+
+            if needs_mtime_size_compare {
+                let dst_grace = options.dst_grace
+                    || match options.dst_mode {
+                        1 => crate::core::fs_extra::is_fat_volume(&item.destination),
+                        2 => true,
+                        _ => false,
+                    };
+                let (same_size_and_mtime, source_is_newer) = Self::compare_file_mtime_and_size(
+                    &item.source,
+                    &item.destination,
+                    item.size,
+                    options.timestamp_tolerance_ms,
+                    dst_grace,
+                    dest_meta.as_ref(),
+                );
+
+                if options.move_size_date
+                    && options.transfer_mode == TransferMode::MoveOverwrite
+                    && same_size_and_mtime
+                {
+                    if options.dry_run {
+                        item.state = ItemState::Done;
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                        return;
+                    }
+                    let must_verify = options.verify || options.move_verify;
+                    let hashes_match = if must_verify {
+                        verify_file_checksum_cancellable(
+                            &item.source,
+                            &item.destination,
+                            options.hash_algo,
+                            &self.cancel_requested,
+                        )
+                        .is_ok()
+                    } else {
+                        true
+                    };
+                    if self.cancel_requested.load(Ordering::SeqCst) {
+                        item.state = ItemState::Cancelled;
+                        item.error_code = ERROR_OPERATION_ABORTED.0;
+                        item.error_message = format_error_message(ERROR_OPERATION_ABORTED.0);
+                        self.notify_item_status(&item);
+                        return;
+                    }
+                    if hashes_match {
+                        let source_extended = to_extended_path(&item.source);
+                        if let Err(delete_error) = secure_delete_file(
+                            &source_extended,
+                            options.wipe_and_delete,
+                            options.nsa_wipe,
+                        ) {
+                            self.classify_failure(
+                                &mut item,
+                                delete_error,
+                                &format!(
+                                    "Destination matched, but the source could not be deleted: {}",
+                                    format_error_message(delete_error)
+                                ),
+                            );
+                            self.notify_item_status(&item);
+                            return;
+                        }
+                        if must_verify {
+                            item.verified = true;
+                        }
+                        item.state = ItemState::Done;
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(&item);
+                        return;
+                    }
+                }
+
+                match options.transfer_mode {
+                    TransferMode::DiffSizeDate
+                    | TransferMode::ExistSizeDate
+                    | TransferMode::SyncSizeDate => {
+                        if same_size_and_mtime {
+                            item.state = ItemState::Skipped;
+                            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                            self.notify_item_status(&item);
+                            return;
+                        }
+                    }
+                    TransferMode::DiffNewer
+                    | TransferMode::ExistNewer
+                    | TransferMode::SyncNewer => {
+                        if !source_is_newer {
+                            item.state = ItemState::Skipped;
+                            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                            self.notify_item_status(&item);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Conflict resolution.
+        if dest_exists {
+            let conflict_callback = self.lock_callbacks().conflict.clone();
+            if conflict_callback.is_some() {
+                self.state_machine.transition_to(EngineState::ConflictWait);
+            }
+
+            let safe_callback: Option<ConflictCallback> =
+                conflict_callback.clone().map(|callback| {
+                    Arc::new(move |item: &JobItem, destination: &str| {
+                        // A throwing conflict callback resolves to Skip, never Overwrite (P2-3).
+                        catch_unwind(AssertUnwindSafe(|| callback(item, destination)))
+                            .unwrap_or(ConflictResolution::Skip)
+                    }) as ConflictCallback
+                });
+
+            let effective_conflict = if options.conflict == crate::core::types::ConflictPolicy::Ask
+                && conflict_callback.is_none()
+                && matches!(
+                    options.transfer_mode,
+                    TransferMode::CopyOverwrite
+                        | TransferMode::MoveOverwrite
+                        | TransferMode::ExistSizeDate
+                        | TransferMode::ExistNewer
+                        | TransferMode::SyncSizeDate
+                        | TransferMode::SyncNewer
+                ) {
+                crate::core::types::ConflictPolicy::Overwrite
+            } else {
+                options.conflict
+            };
+
+            let prev_dest = item.destination.clone();
+            let resolution = resolve_conflict_ext(
+                &mut item,
+                effective_conflict,
+                safe_callback.as_ref(),
+                &options.rename_template,
+            );
+            if item.destination != prev_dest {
+                dest_meta = probe_file_attributes_ex(&item.destination);
+                dest_exists = dest_meta
+                    .as_ref()
+                    .map(|d| (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0)
+                    .unwrap_or(false);
+            }
+
+            if conflict_callback.is_some() {
+                let next_state = if self.is_paused.load(Ordering::SeqCst) {
+                    EngineState::Paused
+                } else {
+                    EngineState::Copying
+                };
+                self.state_machine.transition_to(next_state);
+            }
+
+            match resolution {
+                ConflictResolution::Skip => {
+                    item.state = ItemState::Skipped;
+                    self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                    self.notify_item_status(&item);
+                    return;
+                }
+                ConflictResolution::Cancel => {
+                    self.cancel();
+                    item.state = ItemState::Cancelled;
+                    self.notify_item_status(&item);
+                    return;
+                }
+                _ => {}
+            }
+            // No ClearReadOnly here: only right before an operation that actually writes (P2-26).
+        }
+
+        if options.resume_1980
+            && !options.dry_run
+            && dest_exists
+            && crate::core::fs_extra::is_dated_1980(&item.destination)
+        {
+            let dst_sz = dest_meta
+                .as_ref()
+                .map(|d| ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64)
+                .unwrap_or_else(|| get_file_size(&item.destination));
+            if dst_sz == item.size && options.verify {
+                if options.verify_perfect {
+                    VERIFY_MODE_COUNTERS
+                        .perfect_source_rechecks
+                        .fetch_add(1, Ordering::SeqCst);
+                } else {
+                    VERIFY_MODE_COUNTERS
+                        .full_verify_fallbacks
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                let probe = verify_file_checksum_cancellable(
+                    &item.source,
+                    &item.destination,
+                    options.hash_algo,
+                    &self.cancel_requested,
+                );
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    item.state = ItemState::Cancelled;
+                    item.error_code = ERROR_OPERATION_ABORTED.0;
+                    item.error_message = format_error_message(ERROR_OPERATION_ABORTED.0);
+                    self.notify_item_status(&item);
+                    return;
+                }
+                if probe.is_ok() {
+                    item.verified = true;
+                    if options.rate_includes_verify {
+                        self.record_speed_sample(item.size);
+                    }
+                    if options.preserve_timestamps {
+                        copy_timestamps(&item.source, &item.destination);
+                    } else if options.timestamp_1980_until_verified {
+                        // Clear the "unverified" 1980 marker now that verification succeeded.
+                        crate::core::metadata::set_timestamp_now(&item.destination);
+                    }
+                    if item.kind == JobKind::Move {
+                        let source_extended = to_extended_path(&item.source);
+                        if let Err(delete_error) = secure_delete_file(
+                            &source_extended,
+                            options.wipe_and_delete,
+                            options.nsa_wipe,
+                        ) {
+                            self.classify_failure(
+                                &mut item,
+                                delete_error,
+                                &format!(
+                                    "Verified, but the source could not be deleted: {}",
+                                    format_error_message(delete_error)
+                                ),
+                            );
+                            self.notify_item_status(&item);
+                            return;
+                        }
+                    }
+                    item.state = ItemState::Done;
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                    self.notify_item_status(&item);
+                    return;
+                }
+            }
+        }
+
+        // Dry Run / Listing Mode (Simulation): zero disk mutation
+        if options.dry_run {
+            let actual_size = item.size;
+            item.bytes_transferred = actual_size;
+            item.state = ItemState::Done;
+            self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+            self.trigger_progress(
+                false,
+                item.id,
+                &get_file_name(&item.source),
+                actual_size,
+                actual_size,
+            );
+            return;
+        }
+
+        // Ensure the target folder exists (cached per run so SMB folders are not re-probed per file).
+        self.ensure_directory_cached(&get_parent_directory(&item.destination));
+
+        // Hardlink reproduction: coordinate across workers so sibling links wait until the first
+        // canonical copy finishes on disk (never linking to a non-existent or half-written file,
+        // and never holding the mutex across disk I/O or callbacks).
+        let mut hardlink_pub: Option<HardlinkPublisher<'_>> = None;
+        if options.reproduce_hardlink {
+            if let Some((vol, idx, links)) = crate::core::fs_extra::file_identity(&item.source) {
+                if links > 1 {
+                    let key = (vol, idx);
+                    let mut ready_target: Option<String> = None;
+                    {
+                        let mut map = self
+                            .hardlink_map
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            if self.cancel_requested.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            match map.get(&key).cloned() {
+                                Some(HardlinkState::Ready(target)) => {
+                                    ready_target = Some(target);
+                                    break;
+                                }
+                                Some(HardlinkState::InProgress) => {
+                                    let (guard, _) = self
+                                        .hardlink_cv
+                                        .wait_timeout(map, Duration::from_millis(25))
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    map = guard;
+                                }
+                                Some(HardlinkState::Failed) | None => {
+                                    map.insert(key, HardlinkState::InProgress);
+                                    hardlink_pub = Some(HardlinkPublisher {
+                                        shared: self,
+                                        key,
+                                        published: false,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(target) = ready_target {
+                        if dest_exists {
+                            let dest_ext = to_extended_path(&item.destination);
+                            if options.force_overwrite_readonly {
+                                clear_read_only(&item.destination);
+                            }
+                            let _ = remove_file_with_readonly_retry(&dest_ext);
+                        }
+                        if crate::core::fs_extra::create_hard_link(&item.destination, &target) {
+                            if item.kind == JobKind::Move {
+                                let source_extended = to_extended_path(&item.source);
+                                if let Err(delete_error) = secure_delete_file(
+                                    &source_extended,
+                                    options.wipe_and_delete,
+                                    options.nsa_wipe,
+                                ) {
+                                    self.classify_failure(
+                                        &mut item,
+                                        delete_error,
+                                        &format!(
+                                            "Linked, but the source could not be deleted: {}",
+                                            format_error_message(delete_error)
+                                        ),
+                                    );
+                                    self.notify_item_status(&item);
+                                    return;
+                                }
+                            }
+                            item.state = ItemState::Done;
+                            item.bytes_transferred = item.size;
+                            self.completed_files.fetch_add(1, Ordering::SeqCst);
+                            self.completed_bytes.fetch_add(item.size, Ordering::SeqCst);
+                            self.notify_item_status(&item);
+                            self.trigger_progress(
+                                false,
+                                item.id,
+                                &get_file_name(&item.source),
+                                item.size,
+                                item.size,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let source_extended = to_extended_path(&item.source);
+        let destination_extended = to_extended_path(&item.destination);
+
+        // 3. Move optimization: same-volume fast rename.
+        if item.kind == JobKind::Move && is_same_volume(&item.source, &item.destination) {
+            let destination_existed = dest_exists;
+            let mut destination_attributes = INVALID_FILE_ATTRIBUTES;
+            if destination_existed {
+                destination_attributes = dest_meta
+                    .as_ref()
+                    .map(|d| d.dwFileAttributes)
+                    .unwrap_or_else(|| get_attributes(&item.destination));
+                if options.force_overwrite_readonly
+                    && (destination_attributes & FILE_ATTRIBUTE_READONLY.0) != 0
+                {
+                    let _ = set_attributes(
+                        &item.destination,
+                        destination_attributes & !FILE_ATTRIBUTE_READONLY.0,
+                    );
+                }
+            }
+            let source_wide = to_wide(&source_extended);
+            let destination_wide = to_wide(&destination_extended);
+            // SAFETY: both paths are NUL-terminated.
+            if unsafe {
+                MoveFileExW(
+                    wide_ptr(&source_wide),
+                    wide_ptr(&destination_wide),
+                    MOVEFILE_REPLACE_EXISTING,
+                )
+            }
+            .is_ok()
+            {
+                let actual_size = if item.size > 0 {
+                    item.size
+                } else {
+                    get_file_size(&item.destination)
+                };
+                if let Some(ref mut guard) = hardlink_pub {
+                    guard.mark_ready(item.destination.clone());
+                }
+                item.bytes_transferred = actual_size;
+                item.state = ItemState::Done;
+                self.completed_bytes
+                    .fetch_add(actual_size, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(&item);
+                self.trigger_progress(
+                    false,
+                    item.id,
+                    &get_file_name(&item.source),
+                    actual_size,
+                    actual_size,
+                );
+                return;
+            }
+            // Restore the old attributes before the streaming fallback (P2-37).
+            if destination_existed && destination_attributes != INVALID_FILE_ATTRIBUTES {
+                set_attributes(&item.destination, destination_attributes);
+            }
+        }
+
+        // 3.5. ReFS / Dev Drive Copy-on-Write Block Cloning (instantaneous cluster duplication).
+        if options.enable_block_cloning
+            && item.kind == JobKind::Copy
+            && !options.dry_run
+            && !options.verify
+            && item.size > 0
+            && crate::platform::block_clone::volume_supports_block_cloning(&item.source)
+            && crate::platform::block_clone::volume_supports_block_cloning(&item.destination)
+        {
+            if crate::platform::block_clone::try_block_clone_paths(
+                &source_extended,
+                &destination_extended,
+                item.size,
+            ) {
+                if options.preserve_timestamps {
+                    copy_timestamps(&item.source, &item.destination);
+                }
+                if options.preserve_attributes {
+                    copy_attributes(&item.source, &item.destination);
+                }
+                if options.preserve_acl {
+                    copy_security_info(
+                        &item.source,
+                        &item.destination,
+                        true,
+                        options.preserve_owner,
+                    );
+                }
+                if let Some(ref mut guard) = hardlink_pub {
+                    guard.mark_ready(item.destination.clone());
+                }
+                item.bytes_transferred = item.size;
+                item.state = ItemState::Done;
+                self.completed_bytes.fetch_add(item.size, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.record_speed_sample(item.size);
+                self.notify_item_status(&item);
+                self.trigger_progress(
+                    false,
+                    item.id,
+                    &get_file_name(&item.source),
+                    item.size,
+                    item.size,
+                );
+                return;
+            }
+        }
+
+        // 4. Small-file fast path. Direct I/O wins over it: the user explicitly asked for the
+        // unbuffered path for every file at or above the threshold (which may be 0).
+        // Skip staging+rename on SMB/UNC destinations where direct streaming avoids ~8 extra
+        // network round-trips per small file.
+        if item.size <= options.small_file_bytes as u64
+            && item.kind == JobKind::Copy
+            && !options.verify
+            && !Self::direct_io_eligible(&item, options)
+            && !crate::core::fs_extra::is_network_drive_or_unc(&item.destination)
+        {
+            if self.execute_small_file_copy(
+                &mut item,
+                &source_extended,
+                &destination_extended,
+                options,
+            ) {
+                if item.state == ItemState::Done {
+                    if let Some(ref mut guard) = hardlink_pub {
+                        guard.mark_ready(item.destination.clone());
+                    }
+                }
+                return;
+            }
+        }
+
+        // 5. Streaming copy.
+        self.execute_streaming_copy(
+            &mut item,
+            &source_extended,
+            &destination_extended,
+            buffer,
+            options,
+        );
+        if item.state == ItemState::Done {
+            if let Some(ref mut guard) = hardlink_pub {
+                guard.mark_ready(item.destination.clone());
+            }
+        }
+    }
+
+    fn execute_small_file_copy(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        options: &CopyOptions,
+    ) -> bool {
+        // Copy into a sibling staging file and only replace the destination afterwards (P1-1).
+        let staging_extended = make_staging_path(destination_extended);
+        let destination_existed = file_exists(&item.destination);
+        let mut destination_attributes = INVALID_FILE_ATTRIBUTES;
+        if destination_existed {
+            destination_attributes = get_attributes(&item.destination);
+        }
+
+        let mut cancel = BOOL(0);
+        let cancel_flag = &self.cancel_requested as *const AtomicBool as *const core::ffi::c_void;
+        let source_wide = to_wide(source_extended);
+        let staging_wide = to_wide(&staging_extended);
+        // SAFETY: all buffers are NUL-terminated and the callback data pointer outlives the call.
+        let mut ok = unsafe {
+            CopyFileExW(
+                wide_ptr(&source_wide),
+                wide_ptr(&staging_wide),
+                Some(copy_progress_stub),
+                Some(cancel_flag),
+                Some(&mut cancel),
+                0,
+            )
+        }
+        .is_ok();
+        let mut copy_error = if ok {
+            ERROR_SUCCESS.0
+        } else {
+            last_error_code()
+        };
+
+        // P2-25(a): if the destination directory denies creating the staging file but the
+        // existing destination itself is writable, fall back to the direct overwrite.
+        let mut direct_done = false;
+        if !ok && copy_error == ERROR_ACCESS_DENIED.0 && destination_existed {
+            self.remove_staging_file(&staging_extended);
+            if options.force_overwrite_readonly {
+                clear_read_only(&item.destination);
+            }
+            let destination_wide = to_wide(destination_extended);
+            // SAFETY: both paths are NUL-terminated.
+            ok = unsafe {
+                CopyFileExW(
+                    wide_ptr(&source_wide),
+                    wide_ptr(&destination_wide),
+                    Some(copy_progress_stub),
+                    Some(cancel_flag),
+                    Some(&mut cancel),
+                    0,
+                )
+            }
+            .is_ok();
+            copy_error = if ok {
+                ERROR_SUCCESS.0
+            } else {
+                last_error_code()
+            };
+            direct_done = ok;
+        }
+
+        if !ok {
+            let staging_removed = self.remove_staging_file(&staging_extended);
+            self.classify_failure(item, copy_error, &format_error_message(copy_error));
+            if !staging_removed {
+                item.error_message.push_str(&format!(
+                    " [staging file could not be removed: {staging_extended}]"
+                ));
+            }
+            if destination_existed {
+                set_attributes(&item.destination, destination_attributes);
+            }
+            self.notify_item_status(item);
+            return true;
+        }
+
+        // Clear read-only only now, immediately before the successful replace (P2-26).
+        if destination_existed && options.force_overwrite_readonly {
+            clear_read_only(&item.destination);
+        }
+
+        let staging_wide = to_wide(&staging_extended);
+        let destination_wide = to_wide(destination_extended);
+        // SAFETY: both paths are NUL-terminated.
+        let mut replaced = direct_done || unsafe {
+            MoveFileExW(
+                wide_ptr(&staging_wide),
+                wide_ptr(&destination_wide),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        }
+        .is_ok();
+        let mut replace_error = if replaced {
+            ERROR_SUCCESS.0
+        } else {
+            last_error_code()
+        };
+
+        if !replaced
+            && (replace_error == ERROR_SHARING_VIOLATION.0
+                || replace_error == ERROR_ACCESS_DENIED.0)
+            && destination_existed
+        {
+            // P2-25(b): a destination opened without FILE_SHARE_DELETE cannot be replaced by
+            // rename, but a direct overwrite from the completed staging file can still succeed.
+            let mut fallback_cancel = BOOL(0);
+            let staging_wide = to_wide(&staging_extended);
+            let destination_wide = to_wide(destination_extended);
+            // SAFETY: both paths are NUL-terminated.
+            replaced = unsafe {
+                CopyFileExW(
+                    wide_ptr(&staging_wide),
+                    wide_ptr(&destination_wide),
+                    None,
+                    None,
+                    Some(&mut fallback_cancel),
+                    0,
+                )
+            }
+            .is_ok();
+            if !replaced {
+                replace_error = last_error_code();
+            }
+        }
+
+        if !replaced {
+            let staging_removed = self.remove_staging_file(&staging_extended);
+            self.classify_failure(item, replace_error, &format_error_message(replace_error));
+            if !staging_removed {
+                item.error_message.push_str(&format!(
+                    " [staging file could not be removed: {staging_extended}]"
+                ));
+            }
+            if destination_existed {
+                set_attributes(&item.destination, destination_attributes);
+            }
+            self.notify_item_status(item);
+            return true;
+        }
+
+        if !self.remove_staging_file(&staging_extended) {
+            item.error_message =
+                format!("Copied, but a staging file could not be removed: {staging_extended}");
+        }
+
+        // P2-25(c) known limitation: replacing via rename does not carry destination-only
+        // extended state (EFS compression/sparse/pinned attributes). Source metadata is restored.
+        if options.preserve_timestamps {
+            copy_timestamps(&item.source, &item.destination);
+        }
+        if options.preserve_attributes {
+            copy_attributes(&item.source, &item.destination);
+        }
+        if options.preserve_acl {
+            let acl_ok = copy_security_info(
+                &item.source,
+                &item.destination,
+                true,
+                options.preserve_owner,
+            );
+            if !acl_ok && options.log_acl_errors {
+                self.log_acl_error(&item.source, "ACL/owner copy failed");
+            }
+        }
+
+        let actual_size = get_file_size(&item.destination);
+        item.bytes_transferred = actual_size;
+        item.state = ItemState::Done;
+        self.completed_bytes
+            .fetch_add(actual_size, Ordering::SeqCst);
+        self.completed_files.fetch_add(1, Ordering::SeqCst);
+        self.record_speed_sample(actual_size);
+
+        self.notify_item_status(item);
+        self.trigger_progress(
+            false,
+            item.id,
+            &get_file_name(&item.source),
+            actual_size,
+            actual_size,
+        );
+        true
+    }
+
+    /// Streaming entry point. When `settings.direct_io_enabled` selects a file at or above
+    /// `direct_io_threshold_bytes`, the unbuffered (`FILE_FLAG_NO_BUFFERING`) path runs first; if
+    /// the volume rejects unbuffered alignment, the buffered loop copies the whole item instead.
+    fn execute_streaming_copy(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+    ) -> bool {
+        // `overlap_io_num >= 2` selects the real OVERLAPPED pipeline; `0`/`1` keeps the historical
+        // synchronous path byte-for-byte.
+        let overlap = Self::effective_overlap_count(item, options);
+        if overlap >= 2 {
+            return self.execute_overlapped_streaming_copy(
+                item,
+                source_extended,
+                destination_extended,
+                buffer,
+                options,
+                overlap,
+            );
+        }
+        if Self::direct_io_eligible(item, options) {
+            match self.execute_direct_io_copy(
+                item,
+                source_extended,
+                destination_extended,
+                buffer,
+                options,
+            ) {
+                DirectIoOutcome::Finished(result) => return result,
+                DirectIoOutcome::Fallback => {
+                    // State and progress were restored inside the attempt; continue buffered.
+                }
+            }
+        }
+        self.execute_buffered_streaming_copy(
+            item,
+            source_extended,
+            destination_extended,
+            buffer,
+            options,
+        )
+    }
+
+    /// Number of simultaneous I/O operations to keep in flight for this item.
+    ///
+    /// `overlap_io_num <= 1` returns 1 (synchronous path). `no_overlap_removable` forces the
+    /// synchronous path when the destination volume is `DRIVE_REMOVABLE` (SD cards can misbehave
+    /// with deep queues). Everything else is clamped to 32 so a hand-edited setting cannot
+    /// allocate unbounded memory.
+    fn effective_overlap_count(item: &JobItem, options: &CopyOptions) -> usize {
+        let requested = options.overlap_io_num as usize;
+        if requested <= 1 {
+            return 1;
+        }
+        if options.no_overlap_removable
+            && (destination_is_removable(&item.destination)
+                || crate::core::fs_extra::is_removable_drive(&item.source))
+        {
+            OVERLAPPED_IO_COUNTERS
+                .forced_synchronous_removable
+                .fetch_add(1, Ordering::SeqCst);
+            return 1;
+        }
+        requested.min(32)
+    }
+
+    /// `direct_io_enabled` selects the unbuffered path for files at or above the threshold.
+    fn direct_io_eligible(item: &JobItem, options: &CopyOptions) -> bool {
+        options.direct_io && item.size > 0 && item.size >= options.direct_io_threshold_bytes
+    }
+
+    /// Opens the source with retries for transient locks. Returns the Win32 error code on failure;
+    /// alignment errors abort immediately because retrying cannot make a volume support them.
+    fn open_streaming_source(
+        &self,
+        source_extended: &str,
+        source_flags: FILE_FLAGS_AND_ATTRIBUTES,
+        options: &CopyOptions,
+        inject_stage: Option<DirectIoFailureStage>,
+    ) -> Result<ScopedHandle, u32> {
+        let mut last_error = ERROR_READ_FAULT.0;
+        let max_retries = options.retry_count.max(0);
+        let mut retry = 0i32;
+        while retry <= max_retries {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                return Err(ERROR_OPERATION_ABORTED.0);
+            }
+            if let Some(stage) = inject_stage {
+                if let Some(code) = take_injected_direct_io_failure(stage) {
+                    return Err(code);
+                }
+            }
+            let source_wide = to_wide(source_extended);
+            // SAFETY: the path is NUL-terminated.
+            let result = unsafe {
+                CreateFileW(
+                    wide_ptr(&source_wide),
+                    GENERIC_READ.0,
+                    FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    source_flags,
+                    HANDLE(std::ptr::null_mut()),
+                )
+            };
+            match result {
+                Ok(handle) => return Ok(ScopedHandle::new(handle)),
+                Err(_) => {
+                    last_error = last_error_code();
+                    if is_direct_io_alignment_error(last_error) {
+                        return Err(last_error);
+                    }
+                    if retry < max_retries {
+                        let mut remaining_ms = options.retry_delay_ms;
+                        while remaining_ms > 0 {
+                            if self.cancel_requested.load(Ordering::SeqCst) {
+                                return Err(ERROR_OPERATION_ABORTED.0);
+                            }
+                            let slice = remaining_ms.min(25);
+                            unsafe { Sleep(slice) };
+                            remaining_ms -= slice;
+                        }
+                    }
+                }
+            }
+            retry += 1;
+        }
+        Err(last_error)
+    }
+
+    /// Opens the destination in place for streaming, clearing a read-only attribute right before
+    /// the write and restoring it again if the open fails (P2-26/P2-37).
+    fn open_streaming_destination(
+        &self,
+        item: &mut JobItem,
+        destination_extended: &str,
+        destination_flags: FILE_FLAGS_AND_ATTRIBUTES,
+        options: &CopyOptions,
+        inject_stage: Option<DirectIoFailureStage>,
+    ) -> Result<ScopedHandle, u32> {
+        if let Some(code) = inject_stage.and_then(take_injected_direct_io_failure) {
+            return Err(code);
+        }
+
+        let share_mode = if options.shared_open_dest {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_MODE(0)
+        };
+        let destination_wide = to_wide(destination_extended);
+        let try_create = |access: u32| -> Result<ScopedHandle, u32> {
+            // SAFETY: the path is NUL-terminated.
+            let created = unsafe {
+                CreateFileW(
+                    wide_ptr(&destination_wide),
+                    access,
+                    share_mode,
+                    None,
+                    CREATE_ALWAYS,
+                    destination_flags,
+                    HANDLE(std::ptr::null_mut()),
+                )
+            };
+            created.map(ScopedHandle::new).map_err(|_| last_error_code())
+        };
+
+        // Request `DELETE` access alongside `GENERIC_WRITE` so a cancelled/failed transfer can
+        // mark the partial file delete-on-close (`FileDispositionInfo`) before `CloseHandle`
+        // without an extra SMB `DeleteFileW` round-trip.
+        let second_error = match try_create(GENERIC_WRITE.0 | DELETE.0) {
+            Ok(handle) => return Ok(handle),
+            Err(error) if error == ERROR_ACCESS_DENIED.0 || error == ERROR_INVALID_PARAMETER.0 => {
+                match try_create(GENERIC_WRITE.0) {
+                    Ok(handle) => return Ok(handle),
+                    Err(err) => err,
+                }
+            }
+            Err(error) => return Err(error),
+        };
+
+        if second_error != ERROR_ACCESS_DENIED.0 {
+            return Err(second_error);
+        }
+
+        // Only probe and clear read-only when `CreateFileW` actually failed with access denied.
+        let mut destination_attributes = INVALID_FILE_ATTRIBUTES;
+        if options.force_overwrite_readonly {
+            let attrs = get_attributes(&item.destination);
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                destination_attributes = attrs;
+                let _ = set_attributes(&item.destination, attrs & !FILE_ATTRIBUTE_READONLY.0);
+            }
+        }
+        if destination_attributes == INVALID_FILE_ATTRIBUTES {
+            return Err(second_error);
+        }
+
+        match try_create(GENERIC_WRITE.0 | DELETE.0).or_else(|_| try_create(GENERIC_WRITE.0)) {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                set_attributes(&item.destination, destination_attributes);
+                Err(error)
+            }
+        }
+    }
+
+    /// Pre-allocates when the snapshot size is known and enabled; on a non-disk-full failure
+    /// continues without pre-allocation instead of leaving the pointer at EOF (P2-1). Returns
+    /// `false` when the item was already classified as failed.
+    fn preallocate_destination_space(
+        &self,
+        item: &mut JobItem,
+        destination_extended: &str,
+        destination_handle: &mut ScopedHandle,
+        preallocate_bytes: u64,
+        options: &CopyOptions,
+    ) -> bool {
+        if !options.preallocate_space || preallocate_bytes == 0 {
+            return true;
+        }
+        let preallocated = unsafe {
+            SetFilePointerEx(
+                destination_handle.get(),
+                preallocate_bytes as i64,
+                None,
+                FILE_BEGIN,
+            )
+        }
+        .is_ok()
+            && unsafe { SetEndOfFile(destination_handle.get()) }.is_ok();
+        if !preallocated {
+            let error = last_error_code();
+            if error == ERROR_DISK_FULL.0 {
+                destination_handle.reset(INVALID_HANDLE_VALUE);
+                let destination_removed = self.remove_partial_destination(destination_extended);
+                self.classify_failure(item, error, "Disk is full");
+                if !destination_removed {
+                    item.error_message.push_str(&format!(
+                        " [partial destination could not be removed: {destination_extended}]"
+                    ));
+                }
+                self.notify_item_status(item);
+                return false;
+            }
+        }
+        // The data must always be written from offset 0.
+        if unsafe { SetFilePointerEx(destination_handle.get(), 0, None, FILE_BEGIN) }.is_err() {
+            let error = last_error_code();
+            destination_handle.reset(INVALID_HANDLE_VALUE);
+            let destination_removed = self.remove_partial_destination(destination_extended);
+            self.classify_failure(item, error, &format_error_message(error));
+            if !destination_removed {
+                item.error_message.push_str(&format!(
+                    " [partial destination could not be removed: {destination_extended}]"
+                ));
+            }
+            self.notify_item_status(item);
+            return false;
+        }
+        true
+    }
+
+    /// Buffered streaming copy (the behaviour before Direct I/O existed).
+    fn execute_buffered_streaming_copy(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+    ) -> bool {
+        let mut source_handle = match self.open_streaming_source(
+            source_extended,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            options,
+            None,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return false;
+            }
+        };
+
+        let mut destination_flags = FILE_FLAG_SEQUENTIAL_SCAN;
+        if options.write_through {
+            destination_flags |= windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+        }
+        let mut destination_handle = match self.open_streaming_destination(
+            item,
+            destination_extended,
+            destination_flags,
+            options,
+            None,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                source_handle.reset(INVALID_HANDLE_VALUE);
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return false;
+            }
+        };
+
+        if !self.preallocate_destination_space(
+            item,
+            destination_extended,
+            &mut destination_handle,
+            item.size,
+            options,
+        ) {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            return false;
+        }
+
+        let mut success = true;
+        let mut transfer_error = 0u32;
+        let mut paused_notified = false;
+        let mut bytes_copied = 0u64;
+        // Non-perfect verify hashes the source while copying; perfect verify re-reads it later.
+        let mut streamed_hasher = if options.verify && !options.verify_perfect {
+            Some(crate::core::hash::StreamHasher::new(options.hash_algo))
+        } else {
+            None
+        };
+
+        loop {
+            self.wait_if_paused(item, &mut paused_notified);
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                success = false;
+                break;
+            }
+
+            let mut bytes_read = 0u32;
+            // SAFETY: the source handle is valid and `buffer` is a valid mutable slice.
+            let read_result = unsafe {
+                ReadFile(
+                    source_handle.get(),
+                    Some(buffer),
+                    Some(&mut bytes_read),
+                    None,
+                )
+            };
+            if read_result.is_err() {
+                transfer_error = last_error_code();
+                success = false;
+                break;
+            }
+            if bytes_read == 0 {
+                break; // EOF
+            }
+            if let Some(hasher) = streamed_hasher.as_mut() {
+                hasher.update(&buffer[..bytes_read as usize]);
+            }
+
+            let mut bytes_written = 0u32;
+            // SAFETY: the destination handle is valid and the source bytes are initialized.
+            let write_result = unsafe {
+                WriteFile(
+                    destination_handle.get(),
+                    Some(&buffer[..bytes_read as usize]),
+                    Some(&mut bytes_written),
+                    None,
+                )
+            };
+            if write_result.is_err() || bytes_written != bytes_read {
+                transfer_error = last_error_code();
+                success = false;
+                break;
+            }
+
+            bytes_copied += bytes_written as u64;
+            item.bytes_transferred += bytes_written as u64;
+            self.completed_bytes
+                .fetch_add(bytes_written as u64, Ordering::SeqCst);
+            self.record_speed_sample(bytes_written as u64);
+            self.trigger_progress(
+                false,
+                item.id,
+                &get_file_name(&item.source),
+                item.bytes_transferred,
+                item.size,
+            );
+
+            self.maybe_cancel_after_first_chunk(item.id);
+
+            self.rate_limiter
+                .acquire(bytes_written as u64, &self.cancel_requested);
+
+            // Deterministic test barrier: after the first chunk (unconditional, unlike the
+            // 50 ms-throttled progress callback) so pause/cancel tests never race completion.
+            #[cfg(test)]
+            self.run_test_barriers();
+        }
+
+        if success {
+            if let Some(hasher) = streamed_hasher {
+                if let Ok(mut hashes) = self.streamed_hashes.lock() {
+                    hashes.insert(item.id, hasher.finish());
+                    VERIFY_MODE_COUNTERS
+                        .source_hashes_recorded
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        self.finish_streaming_transfer(
+            item,
+            source_extended,
+            destination_extended,
+            options,
+            bytes_copied,
+            success,
+            transfer_error,
+            &mut source_handle,
+            &mut destination_handle,
+        )
+    }
+
+    /// Shared tail for the buffered and unbuffered streaming loops.
+    ///
+    /// Truncates the destination to the copied byte count (the unbuffered path zero-pads the final
+    /// partial sector, so this is what restores the exact source length), then keeps the existing
+    /// failure classification, verification, metadata and Move behaviour (P0-3, P2-7, P2-38/P2-43).
+    fn finish_streaming_transfer(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        options: &CopyOptions,
+        bytes_copied: u64,
+        mut success: bool,
+        mut transfer_error: u32,
+        source_handle: &mut ScopedHandle,
+        destination_handle: &mut ScopedHandle,
+    ) -> bool {
+        // Truncate to the bytes actually written when pre-allocation set a larger initial EOF
+        // and the source shrank while copying (P0-3). On normal buffered `CREATE_ALWAYS` writes
+        // without pre-allocation, EOF is already at `bytes_transferred`, so skipping the redundant
+        // `SetEndOfFile` avoids an extra synchronous `SMB2_SET_INFO` round-trip per file.
+        if success
+            && destination_handle.is_valid()
+            && options.preallocate_space
+            && item.bytes_transferred != item.size
+        {
+            let final_size = item.bytes_transferred as i64;
+            let truncated =
+                unsafe { SetFilePointerEx(destination_handle.get(), final_size, None, FILE_BEGIN) }
+                    .is_ok()
+                    && unsafe { SetEndOfFile(destination_handle.get()) }.is_ok();
+            if !truncated {
+                transfer_error = last_error_code();
+                success = false;
+            }
+        }
+
+        let effective_verify = options.verify || (item.kind == JobKind::Move && options.move_verify);
+
+        // Fast handle-based metadata preservation before closing the source and destination
+        // handles: avoids 4 extra `CreateFileW`/`CloseHandle`/`SetFileAttributesW` round-trips per
+        // file over SMB when neither verification nor alternate streams will touch the file after
+        // close.
+        let (mut timestamps_applied, mut attributes_applied) = (false, false);
+        if success
+            && !effective_verify
+            && !options.preserve_ads
+            && source_handle.is_valid()
+            && destination_handle.is_valid()
+            && (options.preserve_timestamps || options.preserve_attributes)
+        {
+            let (ts_ok, attr_ok) = copy_metadata_by_handles(
+                source_handle.get(),
+                destination_handle.get(),
+                options.preserve_timestamps,
+                options.preserve_attributes,
+            );
+            timestamps_applied = ts_ok;
+            attributes_applied = attr_ok;
+        }
+
+        // On cancel or failure, truncate the open destination handle to 0 bytes and mark it
+        // delete-on-close before `CloseHandle`. Over SMB (`mrxsmb`), `SetEndOfFile(0)` purges dirty
+        // cache pages in RAM (`CcPurgeCacheSection`) so `CloseHandle` returns immediately instead
+        // of flushing megabytes of partial data over the slow network before `DeleteFileW`.
+        let mut deleted_on_close = false;
+        if !success && destination_handle.is_valid() {
+            if unsafe { SetFilePointerEx(destination_handle.get(), 0, None, FILE_BEGIN) }.is_ok() {
+                let _ = unsafe { SetEndOfFile(destination_handle.get()) };
+            }
+            let disposition = FILE_DISPOSITION_INFO {
+                DeleteFile: BOOLEAN(1),
+            };
+            deleted_on_close = unsafe {
+                SetFileInformationByHandle(
+                    destination_handle.get(),
+                    FileDispositionInfo,
+                    &disposition as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                    core::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            }
+            .is_ok();
+        }
+
+        // Close handles before fallback metadata or deletion.
+        source_handle.reset(INVALID_HANDLE_VALUE);
+        destination_handle.reset(INVALID_HANDLE_VALUE);
+
+        if !success {
+            // Bytes written into a partial file that is about to be deleted must not count (P2-7).
+            if bytes_copied > 0 {
+                self.completed_bytes
+                    .fetch_sub(bytes_copied, Ordering::SeqCst);
+            }
+            let destination_removed =
+                deleted_on_close || self.remove_partial_destination(destination_extended);
+            self.classify_failure(item, transfer_error, &format_error_message(transfer_error));
+            if !destination_removed {
+                item.error_message.push_str(&format!(
+                    " [partial destination could not be removed: {destination_extended}]"
+                ));
+            }
+            self.notify_item_status(item);
+            return false;
+        }
+
+        // Verification (P2-38/P2-43).
+        if effective_verify {
+            let source_path = item.source.clone();
+            let destination_path = item.destination.clone();
+            if options.timestamp_1980_until_verified {
+                set_timestamp_1980(&item.destination);
+            }
+            if !self.verify_copied_file(item, &source_path, &destination_path, options.hash_algo, options.rate_includes_verify, options.verify_perfect) {
+                if bytes_copied > 0 {
+                    self.completed_bytes
+                        .fetch_sub(bytes_copied, Ordering::SeqCst);
+                }
+                if !self.cancel_requested.load(Ordering::SeqCst) {
+                    match options.at_verify_error {
+                        VerifyErrorAction::RenameErrorFile => {
+                            let err_path = format!("{}.sc_verify_err", destination_extended);
+                            let old_w = to_wide(destination_extended);
+                            let new_w = to_wide(&err_path);
+                            let _ = unsafe { MoveFileExW(wide_ptr(&old_w), wide_ptr(&new_w), MOVEFILE_REPLACE_EXISTING) };
+                        }
+                        VerifyErrorAction::DeleteDestFile => {
+                            let destination_removed = self.remove_partial_destination(destination_extended);
+                            if !destination_removed {
+                                item.error_message.push_str(&format!(
+                                    " [partial destination could not be removed: {destination_extended}]"
+                                ));
+                            }
+                        }
+                        VerifyErrorAction::Timestamp1980 => {
+                            set_timestamp_1980(&item.destination);
+                        }
+                        VerifyErrorAction::NoAction => {}
+                    }
+                } else {
+                    let _ = self.remove_partial_destination(destination_extended);
+                }
+                self.notify_item_status(item);
+                return false;
+            } else if options.add_verify_info {
+                if let Ok(hash) = hash_file(&destination_path, options.hash_algo) {
+                    let hex_hash: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+                    crate::core::fs_extra::write_verify_info(&destination_path, &format!("algo={};hash={}", options.hash_algo.key(), hex_hash));
+                }
+            }
+            // The 1980 marker means "not verified yet": a successful verification must clear it.
+            // Time preservation below restores the real source times; without it the marker is
+            // replaced by the current time so a later `resume_1980` run cannot mistake a verified
+            // file for an unfinished one.
+            if options.timestamp_1980_until_verified && !options.preserve_timestamps {
+                crate::core::metadata::set_timestamp_now(&item.destination);
+            }
+        }
+
+        // Copy alternate data streams BEFORE restoring timestamps and read-only attributes so
+        // writing a stream neither fails with ACCESS_DENIED nor clobbers the preserved mtime.
+        if options.preserve_ads {
+            if let Err(error) = crate::core::fs_extra::copy_alternate_streams(&item.source, &item.destination) {
+                if options.log_ads_errors {
+                    self.log_ads_error(
+                        &item.source,
+                        &format!("alternate-stream copy failed (code {error})"),
+                    );
+                }
+            }
+        }
+
+        // Metadata preservation (fallback when not already applied on the open handles).
+        if options.preserve_timestamps && !timestamps_applied {
+            copy_timestamps(&item.source, &item.destination);
+        }
+        if options.preserve_attributes && !attributes_applied {
+            copy_attributes(&item.source, &item.destination);
+        }
+        if options.preserve_acl {
+            let acl_ok = copy_security_info(
+                &item.source,
+                &item.destination,
+                true,
+                options.preserve_owner,
+            );
+            if !acl_ok && options.log_acl_errors {
+                self.log_acl_error(&item.source, "ACL/owner copy failed");
+            }
+        }
+
+        // Cross-volume / fallback Move: never delete the source if cancellation was requested.
+        if item.kind == JobKind::Move {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                if bytes_copied > 0 {
+                    self.completed_bytes
+                        .fetch_sub(bytes_copied, Ordering::SeqCst);
+                }
+                let _ = self.remove_partial_destination(destination_extended);
+                self.classify_failure(
+                    item,
+                    ERROR_OPERATION_ABORTED.0,
+                    &format_error_message(ERROR_OPERATION_ABORTED.0),
+                );
+                self.notify_item_status(item);
+                return false;
+            }
+            let delete_res = secure_delete_file(source_extended, options.wipe_and_delete, options.nsa_wipe);
+            if let Err(delete_error) = delete_res {
+                self.classify_failure(
+                    item,
+                    delete_error,
+                    &format!(
+                        "Copied, but the source could not be deleted: {}",
+                        format_error_message(delete_error)
+                    ),
+                );
+                self.notify_item_status(item);
+                return false;
+            }
+            if options.serial_move {
+                let parent = get_parent_directory(&item.source);
+                if !parent.is_empty() && is_directory_empty(&parent) {
+                    let parent_key = canonical_path_key(&parent);
+                    let in_job = {
+                        let moves = self
+                            .directory_moves
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        moves
+                            .iter()
+                            .any(|d| canonical_path_key(&d.source) == parent_key)
+                    };
+                    if in_job {
+                        let parent_ext = to_extended_path(&parent);
+                        let parent_w = to_wide(&parent_ext);
+                        if unsafe { RemoveDirectoryW(wide_ptr(&parent_w)) }.is_ok() {
+                            let mut moves = self
+                                .directory_moves
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            moves.retain(|d| canonical_path_key(&d.source) != parent_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        item.state = ItemState::Done;
+        self.completed_files.fetch_add(1, Ordering::SeqCst);
+        self.notify_item_status(item);
+        self.trigger_progress(
+            false,
+            item.id,
+            &get_file_name(&item.source),
+            item.bytes_transferred,
+            item.size,
+        );
+        true
+    }
+
+    /// Unbuffered (`FILE_FLAG_NO_BUFFERING`) copy of one item.
+    ///
+    /// Buffers, file offsets and transfer lengths are aligned to the larger of the two volume
+    /// sector sizes (queried with `GetVolumePathNameW` + `GetDiskFreeSpaceW`, never assumed). The
+    /// final partial sector is zero-padded on write and the shared tail truncates the destination
+    /// back to the exact source length. Any alignment error during open/read/write removes the
+    /// partial destination and returns [`DirectIoOutcome::Fallback`] (the buffered loop then copies
+    /// the whole item); every other error behaves exactly like the buffered path.
+    fn execute_direct_io_copy(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        buffer: &[u8],
+        options: &CopyOptions,
+    ) -> DirectIoOutcome {
+        let source_sector_bytes = volume_sector_size_for_path(source_extended);
+        let destination_sector_bytes = volume_sector_size_for_path(destination_extended);
+        DIRECT_IO_COUNTERS.attempts.fetch_add(1, Ordering::SeqCst);
+        let Some(plan) = plan_direct_io(
+            buffer.len(),
+            item.size,
+            source_sector_bytes,
+            destination_sector_bytes,
+        ) else {
+            // Unusable sector size: stay honest and keep the buffered path.
+            self.record_direct_io_fallback(ERROR_NOT_SUPPORTED.0);
+            return DirectIoOutcome::Fallback;
+        };
+        DIRECT_IO_COUNTERS
+            .source_sector_bytes
+            .store(plan.source_sector_bytes, Ordering::SeqCst);
+        DIRECT_IO_COUNTERS
+            .destination_sector_bytes
+            .store(plan.destination_sector_bytes, Ordering::SeqCst);
+        DIRECT_IO_COUNTERS
+            .alignment_bytes
+            .store(plan.alignment as u32, Ordering::SeqCst);
+
+        let source_flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_NO_BUFFERING;
+        DIRECT_IO_COUNTERS
+            .source_flags
+            .store(source_flags.0, Ordering::SeqCst);
+        let mut source_handle = match self.open_streaming_source(
+            source_extended,
+            source_flags,
+            options,
+            Some(DirectIoFailureStage::SourceOpen),
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if is_direct_io_alignment_error(error) {
+                    self.record_direct_io_fallback(error);
+                    return DirectIoOutcome::Fallback;
+                }
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return DirectIoOutcome::Finished(false);
+            }
+        };
+
+        // Use the real file size instead of the scan snapshot so a file that changed size is still
+        // copied completely (the buffered loop reads until EOF).
+        let mut file_size = 0i64;
+        // SAFETY: the source handle is valid and `file_size` is a valid out-pointer.
+        let actual_size = if unsafe { GetFileSizeEx(source_handle.get(), &mut file_size) }.is_ok()
+            && file_size > 0
+        {
+            file_size as u64
+        } else {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            self.record_direct_io_fallback(ERROR_NOT_SUPPORTED.0);
+            return DirectIoOutcome::Fallback;
+        };
+
+        let mut destination_flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_NO_BUFFERING;
+        if options.write_through {
+            destination_flags |= windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+        }
+        DIRECT_IO_COUNTERS
+            .destination_flags
+            .store(destination_flags.0, Ordering::SeqCst);
+        let mut destination_handle = match self.open_streaming_destination(
+            item,
+            destination_extended,
+            destination_flags,
+            options,
+            Some(DirectIoFailureStage::DestinationOpen),
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                source_handle.reset(INVALID_HANDLE_VALUE);
+                if is_direct_io_alignment_error(error) {
+                    self.record_direct_io_fallback(error);
+                    return DirectIoOutcome::Fallback;
+                }
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return DirectIoOutcome::Finished(false);
+            }
+        };
+
+        // Unbuffered handles reject an unaligned length, so pre-allocate the sector-rounded size.
+        let preallocate_bytes =
+            align_up_u64(item.size, plan.alignment as u64).unwrap_or(item.size);
+        if !self.preallocate_destination_space(
+            item,
+            destination_extended,
+            &mut destination_handle,
+            preallocate_bytes,
+            options,
+        ) {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            return DirectIoOutcome::Finished(false);
+        }
+
+        // The worker buffer was allocated for buffered I/O and is not guaranteed to be
+        // sector-aligned. Reserve `alignment` extra bytes and use the aligned window inside it.
+        let alignment = plan.alignment;
+        let chunk_bytes = plan.chunk_bytes;
+        let mut raw_buffer = vec![0u8; chunk_bytes + alignment];
+        let alignment_offset = {
+            let base = raw_buffer.as_ptr() as usize;
+            (alignment - (base % alignment)) % alignment
+        };
+        let aligned = &mut raw_buffer[alignment_offset..alignment_offset + chunk_bytes];
+
+        let mut success = true;
+        let mut transfer_error = 0u32;
+        let mut paused_notified = false;
+        let mut bytes_copied = 0u64;
+        let mut offset = 0u64;
+        let mut iteration = 0u64;
+        // Non-perfect verify hashes the source while copying (perfect verify re-reads it later).
+        let mut streamed_hasher = if options.verify && !options.verify_perfect {
+            Some(crate::core::hash::StreamHasher::new(options.hash_algo))
+        } else {
+            None
+        };
+
+        loop {
+            self.wait_if_paused(item, &mut paused_notified);
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                success = false;
+                break;
+            }
+
+            let remaining = actual_size.saturating_sub(offset);
+            if remaining == 0 {
+                break;
+            }
+            // Never read past the end by more than the final (partial) sector.
+            let request = if remaining < chunk_bytes as u64 {
+                let Some(rounded) = align_up_u64(remaining, alignment as u64) else {
+                    transfer_error = ERROR_INVALID_PARAMETER.0;
+                    success = false;
+                    break;
+                };
+                rounded.min(chunk_bytes as u64) as usize
+            } else {
+                chunk_bytes
+            };
+
+            let read_stage = if iteration == 0 {
+                DirectIoFailureStage::FirstRead
+            } else {
+                DirectIoFailureStage::SecondRead
+            };
+            let mut bytes_read = 0u32;
+            let read_error = if let Some(code) = take_injected_direct_io_failure(read_stage) {
+                Some(code)
+            } else if unsafe {
+                SetFilePointerEx(source_handle.get(), offset as i64, None, FILE_BEGIN)
+            }
+            .is_err()
+            {
+                Some(last_error_code())
+            } else if unsafe {
+                ReadFile(
+                    source_handle.get(),
+                    Some(&mut aligned[..request]),
+                    Some(&mut bytes_read),
+                    None,
+                )
+            }
+            .is_err()
+            {
+                Some(last_error_code())
+            } else {
+                None
+            };
+            if let Some(code) = read_error {
+                transfer_error = code;
+                success = false;
+                break;
+            }
+            if bytes_read == 0 {
+                break;
+            }
+
+            // Unbuffered reads may return a short/zero-padded tail; only real file bytes count as
+            // progress, and the padding written below is never added to the byte counters.
+            let actual = (bytes_read as u64).min(remaining) as usize;
+            if actual == 0 {
+                break;
+            }
+            let Some(padded_bytes) = align_up_usize(actual, alignment) else {
+                transfer_error = ERROR_INVALID_PARAMETER.0;
+                success = false;
+                break;
+            };
+            if let Some(hasher) = streamed_hasher.as_mut() {
+                hasher.update(&aligned[..actual]);
+            }
+            aligned[actual..padded_bytes].fill(0);
+            if (aligned.as_ptr() as usize) % alignment != 0
+                || offset % alignment as u64 != 0
+                || padded_bytes % alignment != 0
+            {
+                DIRECT_IO_COUNTERS
+                    .misaligned_operations
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+
+            let write_stage = if iteration == 0 {
+                DirectIoFailureStage::FirstWrite
+            } else {
+                DirectIoFailureStage::SecondWrite
+            };
+            let mut bytes_written = 0u32;
+            let write_error = if let Some(code) = take_injected_direct_io_failure(write_stage) {
+                Some(code)
+            } else if unsafe {
+                SetFilePointerEx(destination_handle.get(), offset as i64, None, FILE_BEGIN)
+            }
+            .is_err()
+            {
+                Some(last_error_code())
+            } else if unsafe {
+                WriteFile(
+                    destination_handle.get(),
+                    Some(&aligned[..padded_bytes]),
+                    Some(&mut bytes_written),
+                    None,
+                )
+            }
+            .is_err()
+                || bytes_written as usize != padded_bytes
+            {
+                Some(last_error_code())
+            } else {
+                None
+            };
+            if let Some(code) = write_error {
+                transfer_error = code;
+                success = false;
+                break;
+            }
+            DIRECT_IO_COUNTERS
+                .padding_bytes
+                .fetch_add((padded_bytes - actual) as u64, Ordering::SeqCst);
+
+            bytes_copied += actual as u64;
+            item.bytes_transferred += actual as u64;
+            self.completed_bytes.fetch_add(actual as u64, Ordering::SeqCst);
+            self.record_speed_sample(actual as u64);
+            self.trigger_progress(
+                false,
+                item.id,
+                &get_file_name(&item.source),
+                item.bytes_transferred,
+                item.size,
+            );
+
+            self.maybe_cancel_after_first_chunk(item.id);
+
+            self.rate_limiter
+                .acquire(actual as u64, &self.cancel_requested);
+
+            // Deterministic test barrier (same placement as the buffered loop).
+            #[cfg(test)]
+            self.run_test_barriers();
+
+            offset += actual as u64;
+            iteration += 1;
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                success = false;
+                transfer_error = ERROR_OPERATION_ABORTED.0;
+                break;
+            }
+            if actual as u64 == remaining {
+                // Reached the final sector (or a source that shrank): nothing can follow.
+                break;
+            }
+            if (bytes_read as usize) < request {
+                // A short read with file data still expected cannot be continued from an unaligned
+                // offset; abandon the unbuffered attempt and let the buffered loop copy the item.
+                success = false;
+                transfer_error = ERROR_NOT_SUPPORTED.0;
+                break;
+            }
+        }
+
+        if !success && is_direct_io_alignment_error(transfer_error) {
+            // The volume refused the alignment derived from its sector size. Undo this item's
+            // progress accounting, drop the partial destination and let the buffered path copy
+            // the whole item (no failed item, no partial destination left behind).
+            if bytes_copied > 0 {
+                self.completed_bytes
+                    .fetch_sub(bytes_copied, Ordering::SeqCst);
+            }
+            item.bytes_transferred = 0;
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            destination_handle.reset(INVALID_HANDLE_VALUE);
+            let _ = self.remove_partial_destination(destination_extended);
+            self.record_direct_io_fallback(transfer_error);
+            return DirectIoOutcome::Fallback;
+        }
+
+        if success {
+            // `SetFilePointerEx` on a FILE_FLAG_NO_BUFFERING handle rejects the (usually unaligned)
+            // final file length with ERROR_INVALID_PARAMETER, so close the unbuffered destination
+            // and trim the zero-padded final sector through a buffered handle.
+            destination_handle.reset(INVALID_HANDLE_VALUE);
+            if let Err(error) =
+                self.truncate_destination_file(destination_extended, item.bytes_transferred)
+            {
+                transfer_error = error;
+                success = false;
+            }
+        }
+        if success {
+            if let Some(hasher) = streamed_hasher {
+                if let Ok(mut hashes) = self.streamed_hashes.lock() {
+                    hashes.insert(item.id, hasher.finish());
+                    VERIFY_MODE_COUNTERS
+                        .source_hashes_recorded
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let finished = self.finish_streaming_transfer(
+            item,
+            source_extended,
+            destination_extended,
+            options,
+            bytes_copied,
+            success,
+            transfer_error,
+            &mut source_handle,
+            &mut destination_handle,
+        );
+        if finished {
+            DIRECT_IO_COUNTERS.completions.fetch_add(1, Ordering::SeqCst);
+        }
+        DirectIoOutcome::Finished(finished)
+    }
+
+    /// Real OVERLAPPED (`FILE_FLAG_OVERLAPPED`) read/write pipeline for `overlap_io_num >= 2`.
+    ///
+    /// Up to `overlap` operations are kept in flight; each slot reads one block and then writes the
+    /// same block back at its own file offset, so out-of-order completions cannot corrupt the
+    /// destination (blocks never overlap and the final length is set once at the end). When Direct
+    /// I/O is also eligible the handles keep `FILE_FLAG_NO_BUFFERING`, the per-slot buffers and
+    /// offsets are sector-aligned and the final partial sector is zero-padded and truncated away,
+    /// exactly like the synchronous Direct I/O path. Pause stops issuing new operations, cancel
+    /// calls `CancelIoEx` and drains every outstanding slot before the partial destination is
+    /// removed by the shared tail.
+    fn execute_overlapped_streaming_copy(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+        overlap: usize,
+    ) -> bool {
+        let direct = Self::direct_io_eligible(item, options);
+        let mut alignment = 1usize;
+        let mut chunk_len = buffer.len().max(1);
+        let mut plan: Option<DirectIoPlan> = None;
+
+        if direct {
+            DIRECT_IO_COUNTERS.attempts.fetch_add(1, Ordering::SeqCst);
+            let source_sector_bytes = volume_sector_size_for_path(source_extended);
+            let destination_sector_bytes = volume_sector_size_for_path(destination_extended);
+            match plan_direct_io(
+                buffer.len(),
+                item.size,
+                source_sector_bytes,
+                destination_sector_bytes,
+            ) {
+                Some(direct_plan) => {
+                    DIRECT_IO_COUNTERS
+                        .source_sector_bytes
+                        .store(direct_plan.source_sector_bytes, Ordering::SeqCst);
+                    DIRECT_IO_COUNTERS
+                        .destination_sector_bytes
+                        .store(direct_plan.destination_sector_bytes, Ordering::SeqCst);
+                    DIRECT_IO_COUNTERS
+                        .alignment_bytes
+                        .store(direct_plan.alignment as u32, Ordering::SeqCst);
+                    alignment = direct_plan.alignment;
+                    chunk_len = direct_plan.chunk_bytes;
+                    plan = Some(direct_plan);
+                }
+                None => {
+                    self.record_direct_io_fallback(ERROR_NOT_SUPPORTED.0);
+                    OVERLAPPED_IO_COUNTERS
+                        .fallbacks
+                        .fetch_add(1, Ordering::SeqCst);
+                    return self.execute_buffered_streaming_copy(
+                        item,
+                        source_extended,
+                        destination_extended,
+                        buffer,
+                        options,
+                    );
+                }
+            }
+        }
+
+        let mut source_flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED;
+        if direct {
+            source_flags |= FILE_FLAG_NO_BUFFERING;
+        }
+        if direct {
+            DIRECT_IO_COUNTERS
+                .source_flags
+                .store(source_flags.0, Ordering::SeqCst);
+            DIRECT_IO_COUNTERS
+                .alignment_bytes
+                .store(alignment as u32, Ordering::SeqCst);
+        }
+        let mut source_handle = match self.open_streaming_source(
+            source_extended,
+            source_flags,
+            options,
+            if direct {
+                Some(DirectIoFailureStage::SourceOpen)
+            } else {
+                None
+            },
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if direct && is_direct_io_alignment_error(error) {
+                    self.record_direct_io_fallback(error);
+                    OVERLAPPED_IO_COUNTERS
+                        .fallbacks
+                        .fetch_add(1, Ordering::SeqCst);
+                    return self.execute_buffered_streaming_copy(
+                        item,
+                        source_extended,
+                        destination_extended,
+                        buffer,
+                        options,
+                    );
+                }
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return false;
+            }
+        };
+
+        let mut file_size = 0i64;
+        // SAFETY: the source handle is valid and `file_size` is a valid out-pointer.
+        let size_ok =
+            unsafe { GetFileSizeEx(source_handle.get(), &mut file_size) }.is_ok() && file_size > 0;
+        if !size_ok {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            if direct {
+                self.record_direct_io_fallback(ERROR_NOT_SUPPORTED.0);
+                OVERLAPPED_IO_COUNTERS
+                    .fallbacks
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            return self.execute_buffered_streaming_copy(
+                item,
+                source_extended,
+                destination_extended,
+                buffer,
+                options,
+            );
+        }
+        let mut actual_size = file_size as u64;
+
+        let mut destination_flags = FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED;
+        if options.write_through {
+            destination_flags |= windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+        }
+        if direct {
+            destination_flags |= FILE_FLAG_NO_BUFFERING;
+            DIRECT_IO_COUNTERS
+                .destination_flags
+                .store(destination_flags.0, Ordering::SeqCst);
+        }
+        let mut destination_handle = match self.open_streaming_destination(
+            item,
+            destination_extended,
+            destination_flags,
+            options,
+            if direct {
+                Some(DirectIoFailureStage::DestinationOpen)
+            } else {
+                None
+            },
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                source_handle.reset(INVALID_HANDLE_VALUE);
+                if direct && is_direct_io_alignment_error(error) {
+                    self.record_direct_io_fallback(error);
+                    OVERLAPPED_IO_COUNTERS
+                        .fallbacks
+                        .fetch_add(1, Ordering::SeqCst);
+                    return self.execute_buffered_streaming_copy(
+                        item,
+                        source_extended,
+                        destination_extended,
+                        buffer,
+                        options,
+                    );
+                }
+                self.classify_failure(item, error, &format_error_message(error));
+                self.notify_item_status(item);
+                return false;
+            }
+        };
+
+        let preallocate_bytes = if direct {
+            align_up_u64(item.size, alignment as u64).unwrap_or(item.size)
+        } else {
+            item.size
+        };
+        if !self.preallocate_destination_space(
+            item,
+            destination_extended,
+            &mut destination_handle,
+            preallocate_bytes,
+            options,
+        ) {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            return false;
+        }
+
+        let chunk_count = ((actual_size + chunk_len as u64 - 1) / chunk_len as u64).max(1) as usize;
+        let slot_count = overlap.min(chunk_count).max(1);
+        let slot_extra = if direct { alignment } else { 0 };
+        let mut slots: Vec<Option<Box<OverlappedSlot>>> = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            // SAFETY: creating a manual-reset event has no preconditions.
+            let event = match unsafe { CreateEventW(None, BOOL(1), BOOL(0), PCWSTR::null()) } {
+                Ok(event) => ScopedHandle::new(event),
+                Err(_) => {
+                    let error = last_error_code();
+                    source_handle.reset(INVALID_HANDLE_VALUE);
+                    destination_handle.reset(INVALID_HANDLE_VALUE);
+                    let _ = self.remove_partial_destination(destination_extended);
+                    self.classify_failure(item, error, &format_error_message(error));
+                    self.notify_item_status(item);
+                    return false;
+                }
+            };
+            let raw = vec![0u8; chunk_len + slot_extra];
+            let aligned_start = if direct {
+                let base = raw.as_ptr() as usize;
+                (alignment - (base % alignment)) % alignment
+            } else {
+                0
+            };
+            slots.push(Some(Box::new(OverlappedSlot {
+                raw,
+                aligned_start,
+                event,
+                overlapped: OVERLAPPED::default(),
+                phase: OverlappedSlotPhase::Idle,
+                offset: 0,
+                request_len: 0,
+                actual: 0,
+                padded: 0,
+                issue_seq: 0,
+            })));
+        }
+
+        OVERLAPPED_IO_COUNTERS.attempts.fetch_add(1, Ordering::SeqCst);
+        let mut success = true;
+        let mut transfer_error = 0u32;
+        let mut paused_notified = false;
+        let mut bytes_copied = 0u64;
+        let mut next_offset = 0u64;
+        let mut issue_seq = 0u64;
+        let mut eof = false;
+        // Non-perfect verify hashes the source while copying only when blocks are guaranteed to
+        // arrive strictly in file order (`slot_count == 1`); with multiple in-flight slots,
+        // completions may arrive out of order, so `verify_copied_file` uses sequential hashing.
+        let mut streamed_hasher = if options.verify && !options.verify_perfect && slot_count == 1 {
+            Some(crate::core::hash::StreamHasher::new(options.hash_algo))
+        } else {
+            None
+        };
+
+        loop {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                success = false;
+                transfer_error = ERROR_OPERATION_ABORTED.0;
+                break;
+            }
+
+            // Fill free slots while the file has data and the run is not paused.
+            if !eof && !self.is_paused.load(Ordering::SeqCst) {
+                loop {
+                    let Some(index) = slots.iter().position(|slot| {
+                        slot.as_deref()
+                            .is_some_and(|s| s.phase == OverlappedSlotPhase::Idle)
+                    }) else {
+                        break;
+                    };
+                    if next_offset >= actual_size {
+                        break;
+                    }
+                    let remaining = actual_size - next_offset;
+                    let request_len = if direct {
+                        match align_up_u64(remaining, alignment as u64) {
+                            Some(rounded) => rounded.min(chunk_len as u64) as usize,
+                            None => {
+                                success = false;
+                                transfer_error = ERROR_INVALID_PARAMETER.0;
+                                break;
+                            }
+                        }
+                    } else {
+                        remaining.min(chunk_len as u64) as usize
+                    };
+                    if request_len == 0 {
+                        break;
+                    }
+                    let Some(slot) = slots[index].as_deref_mut() else {
+                        break;
+                    };
+                    match start_overlapped_read(
+                        source_handle.get(),
+                        slot,
+                        next_offset,
+                        request_len,
+                    ) {
+                        Ok(()) => {
+                            slot.phase = OverlappedSlotPhase::Reading;
+                            slot.issue_seq = issue_seq;
+                            issue_seq += 1;
+                            OVERLAPPED_IO_COUNTERS
+                                .reads_issued
+                                .fetch_add(1, Ordering::SeqCst);
+                            OVERLAPPED_IO_COUNTERS.operation_started();
+                            next_offset += request_len as u64;
+                        }
+                        Err(error) => {
+                            success = false;
+                            transfer_error = error;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !success {
+                break;
+            }
+
+            let active: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| {
+                    slot.as_deref()
+                        .is_some_and(|s| s.phase != OverlappedSlotPhase::Idle)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if active.is_empty() {
+                if eof || next_offset >= actual_size {
+                    break;
+                }
+                if self.is_paused.load(Ordering::SeqCst) {
+                    self.wait_if_paused(item, &mut paused_notified);
+                    continue;
+                }
+                // No data can be issued and nothing is in flight: the copy is complete.
+                break;
+            }
+
+            let handles: Vec<HANDLE> = active
+                .iter()
+                .filter_map(|index| slots[*index].as_deref().map(|s| s.event.get()))
+                .collect();
+            // SAFETY: every handle is a live event owned by the slots.
+            let wait = unsafe { WaitForMultipleObjects(&handles, BOOL(0), 50) };
+            if wait == WAIT_TIMEOUT {
+                continue;
+            }
+            if wait == WAIT_FAILED {
+                success = false;
+                transfer_error = last_error_code();
+                break;
+            }
+            let mut chosen = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if chosen >= active.len() {
+                success = false;
+                transfer_error = last_error_code();
+                break;
+            }
+            if FORCE_OUT_OF_ORDER_COMPLETIONS.load(Ordering::SeqCst) {
+                // Pick the newest-issued ready completion instead of the signaled index, so the
+                // pipeline processes completions in an order different from the issue order.
+                for candidate in (0..active.len()).rev() {
+                    // SAFETY: the event handle is live.
+                    if unsafe { WaitForSingleObject(handles[candidate], 0) } == WAIT_OBJECT_0 {
+                        chosen = candidate;
+                        break;
+                    }
+                }
+            }
+            let slot_index = active[chosen];
+            let chosen_issue_seq = slots[slot_index]
+                .as_deref()
+                .map(|s| s.issue_seq)
+                .unwrap_or(0);
+            if active.iter().any(|existing| {
+                *existing != slot_index
+                    && slots[*existing].as_deref().is_some_and(|s| {
+                        s.phase != OverlappedSlotPhase::Idle && s.issue_seq < chosen_issue_seq
+                    })
+            }) {
+                OVERLAPPED_IO_COUNTERS
+                    .out_of_order_completions
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+
+            let phase = match slots[slot_index].as_deref() {
+                Some(s) => s.phase,
+                None => continue,
+            };
+            let handle = match phase {
+                OverlappedSlotPhase::Reading => source_handle.get(),
+                OverlappedSlotPhase::Writing => destination_handle.get(),
+                OverlappedSlotPhase::Idle => continue,
+            };
+            let mut transferred = 0u32;
+            // SAFETY: the event signaled completion for this slot's OVERLAPPED block.
+            let completed = match slots[slot_index].as_deref() {
+                Some(s) => unsafe {
+                    GetOverlappedResult(handle, &s.overlapped, &mut transferred, BOOL(1))
+                },
+                None => continue,
+            };
+            if completed.is_err() {
+                let error = last_error_code();
+                if let Some(s) = slots[slot_index].as_deref_mut() {
+                    s.phase = OverlappedSlotPhase::Idle;
+                }
+                OVERLAPPED_IO_COUNTERS.operation_finished();
+                OVERLAPPED_IO_COUNTERS
+                    .last_error
+                    .store(error, Ordering::SeqCst);
+                transfer_error = if self.cancel_requested.load(Ordering::SeqCst)
+                    || error == ERROR_OPERATION_ABORTED.0
+                {
+                    ERROR_OPERATION_ABORTED.0
+                } else {
+                    error
+                };
+                success = false;
+                break;
+            }
+
+            match phase {
+                OverlappedSlotPhase::Reading => {
+                    let (offset, request_len) = match slots[slot_index].as_deref() {
+                        Some(s) => (s.offset, s.request_len),
+                        None => continue,
+                    };
+                    let remaining = actual_size.saturating_sub(offset);
+                    let expected_bytes = remaining.min(request_len as u64) as usize;
+                    let actual = (transferred as u64).min(remaining) as usize;
+                    if actual == 0 {
+                        if let Some(s) = slots[slot_index].as_deref_mut() {
+                            s.phase = OverlappedSlotPhase::Idle;
+                        }
+                        OVERLAPPED_IO_COUNTERS.operation_finished();
+                        if offset < actual_size {
+                            // Unexpected mid-file EOF/short read while higher offsets may exist.
+                            let higher_in_flight = slots.iter().any(|other| {
+                                other.as_deref().is_some_and(|s| {
+                                    s.phase != OverlappedSlotPhase::Idle && s.offset > offset
+                                })
+                            });
+                            if higher_in_flight || next_offset > offset + request_len as u64 {
+                                success = false;
+                                transfer_error = ERROR_READ_FAULT.0;
+                                break;
+                            }
+                            actual_size = offset;
+                        }
+                        eof = true;
+                        continue;
+                    }
+                    if actual < expected_bytes {
+                        // Mid-file short read: if other slots at higher offsets are already in
+                        // flight or scheduled, truncating would leave a zero hole in the output.
+                        let higher_in_flight = slots.iter().any(|other| {
+                            other.as_deref().is_some_and(|s| {
+                                s.phase != OverlappedSlotPhase::Idle && s.offset > offset
+                            })
+                        });
+                        if higher_in_flight || next_offset > offset + request_len as u64 {
+                            if let Some(s) = slots[slot_index].as_deref_mut() {
+                                s.phase = OverlappedSlotPhase::Idle;
+                            }
+                            OVERLAPPED_IO_COUNTERS.operation_finished();
+                            success = false;
+                            transfer_error = ERROR_READ_FAULT.0;
+                            break;
+                        }
+                        eof = true;
+                        actual_size = actual_size.min(offset + actual as u64);
+                    } else if (transferred as usize) < request_len {
+                        // Direct I/O final padded read returned all remaining bytes up to EOF.
+                        eof = true;
+                    }
+                    let padded = if direct {
+                        match align_up_usize(actual, alignment) {
+                            Some(padded) => padded,
+                            None => {
+                                if let Some(s) = slots[slot_index].as_deref_mut() {
+                                    s.phase = OverlappedSlotPhase::Idle;
+                                }
+                                OVERLAPPED_IO_COUNTERS.operation_finished();
+                                success = false;
+                                transfer_error = ERROR_INVALID_PARAMETER.0;
+                                break;
+                            }
+                        }
+                    } else {
+                        actual
+                    };
+                    let Some(slot) = slots[slot_index].as_deref_mut() else {
+                        continue;
+                    };
+                    if padded > actual {
+                        let start = slot.aligned_start + actual;
+                        slot.raw[start..start + (padded - actual)].fill(0);
+                    }
+                    if let Some(hasher) = streamed_hasher.as_mut() {
+                        let start = slot.aligned_start;
+                        hasher.update(&slot.raw[start..start + actual]);
+                    }
+                    slot.actual = actual;
+                    slot.padded = padded;
+                    match start_overlapped_write(destination_handle.get(), slot) {
+                        Ok(()) => {
+                            slot.phase = OverlappedSlotPhase::Writing;
+                            OVERLAPPED_IO_COUNTERS
+                                .writes_issued
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(error) => {
+                            slot.phase = OverlappedSlotPhase::Idle;
+                            OVERLAPPED_IO_COUNTERS.operation_finished();
+                            success = false;
+                            transfer_error = error;
+                            break;
+                        }
+                    }
+                }
+                OverlappedSlotPhase::Writing => {
+                    let (actual, padded) = match slots[slot_index].as_deref() {
+                        Some(s) => (s.actual, s.padded),
+                        None => continue,
+                    };
+                    if let Some(s) = slots[slot_index].as_deref_mut() {
+                        s.phase = OverlappedSlotPhase::Idle;
+                    }
+                    OVERLAPPED_IO_COUNTERS.operation_finished();
+                    if (transferred as usize) != padded {
+                        success = false;
+                        transfer_error = ERROR_WRITE_FAULT.0;
+                        break;
+                    }
+                    bytes_copied += actual as u64;
+                    item.bytes_transferred += actual as u64;
+                    self.completed_bytes.fetch_add(actual as u64, Ordering::SeqCst);
+                    self.record_speed_sample(actual as u64);
+                    self.trigger_progress(
+                        false,
+                        item.id,
+                        &get_file_name(&item.source),
+                        item.bytes_transferred,
+                        item.size,
+                    );
+                    if direct {
+                        DIRECT_IO_COUNTERS
+                            .padding_bytes
+                            .fetch_add((padded - actual) as u64, Ordering::SeqCst);
+                    }
+                    self.maybe_cancel_after_first_chunk(item.id);
+
+                    self.rate_limiter
+                        .acquire(actual as u64, &self.cancel_requested);
+                    // Deterministic test barrier (same placement as the other loops).
+                    #[cfg(test)]
+                    self.run_test_barriers();
+                }
+                OverlappedSlotPhase::Idle => continue,
+            }
+        }
+
+        // Reap outstanding operations before closing the handles: cancel aborts them in the kernel,
+        // then every event is waited on so no OVERLAPPED block/buffer is freed while in use.
+        if !success {
+            // SAFETY: both handles are live and owned by this scope.
+            unsafe {
+                let _ = CancelIoEx(source_handle.get(), None);
+                let _ = CancelIoEx(destination_handle.get(), None);
+            }
+            for slot_opt in slots.iter_mut() {
+                let Some(slot) = slot_opt.as_deref_mut() else {
+                    continue;
+                };
+                if slot.phase == OverlappedSlotPhase::Idle {
+                    continue;
+                }
+                let handle = if slot.phase == OverlappedSlotPhase::Reading {
+                    source_handle.get()
+                } else {
+                    destination_handle.get()
+                };
+                // SAFETY: the event handle is live; the timeout only bounds a broken driver.
+                let signalled =
+                    unsafe { WaitForSingleObject(slot.event.get(), 2000) } == WAIT_OBJECT_0;
+                if !signalled {
+                    // The kernel may still own this heap-pinned Box<OverlappedSlot> (its
+                    // OVERLAPPED block, buffer and event). Taking the Box out of the Option and
+                    // forgetting it keeps its heap address valid and untouched, avoiding a
+                    // kernel-induced use-after-free when the stuck driver eventually completes.
+                    OVERLAPPED_IO_COUNTERS
+                        .abandoned_operations
+                        .fetch_add(1, Ordering::SeqCst);
+                    if let Some(abandoned) = slot_opt.take() {
+                        std::mem::forget(abandoned);
+                    }
+                    OVERLAPPED_IO_COUNTERS.operation_finished();
+                    continue;
+                }
+                let mut transferred = 0u32;
+                // SAFETY: the operation signalled completion, so the OVERLAPPED block is no
+                // longer in use by the kernel and can be queried.
+                unsafe {
+                    let _ = GetOverlappedResult(
+                        handle,
+                        &slot.overlapped,
+                        &mut transferred,
+                        BOOL(0),
+                    );
+                }
+                OVERLAPPED_IO_COUNTERS.operation_finished();
+                slot.phase = OverlappedSlotPhase::Idle;
+            }
+        }
+
+        if !success {
+            if direct && is_direct_io_alignment_error(transfer_error) {
+                // The volume rejected the alignment: undo this attempt and copy buffered.
+                if bytes_copied > 0 {
+                    self.completed_bytes
+                        .fetch_sub(bytes_copied, Ordering::SeqCst);
+                }
+                item.bytes_transferred = 0;
+                source_handle.reset(INVALID_HANDLE_VALUE);
+                destination_handle.reset(INVALID_HANDLE_VALUE);
+                let _ = self.remove_partial_destination(destination_extended);
+                self.record_direct_io_fallback(transfer_error);
+                OVERLAPPED_IO_COUNTERS
+                    .fallbacks
+                    .fetch_add(1, Ordering::SeqCst);
+                return self.execute_buffered_streaming_copy(
+                    item,
+                    source_extended,
+                    destination_extended,
+                    buffer,
+                    options,
+                );
+            }
+            self.finish_streaming_transfer(
+                item,
+                source_extended,
+                destination_extended,
+                options,
+                bytes_copied,
+                false,
+                transfer_error,
+                &mut source_handle,
+                &mut destination_handle,
+            );
+            return false;
+        }
+
+        if direct {
+            // Close the unbuffered destination first: SetFilePointerEx rejects the usually
+            // unaligned final length on a FILE_FLAG_NO_BUFFERING handle.
+            destination_handle.reset(INVALID_HANDLE_VALUE);
+            if let Err(error) =
+                self.truncate_destination_file(destination_extended, item.bytes_transferred)
+            {
+                self.finish_streaming_transfer(
+                    item,
+                    source_extended,
+                    destination_extended,
+                    options,
+                    bytes_copied,
+                    false,
+                    error,
+                    &mut source_handle,
+                    &mut destination_handle,
+                );
+                return false;
+            }
+        }
+        if let Some(hasher) = streamed_hasher {
+            if let Ok(mut hashes) = self.streamed_hashes.lock() {
+                hashes.insert(item.id, hasher.finish());
+                VERIFY_MODE_COUNTERS
+                    .source_hashes_recorded
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let finished = self.finish_streaming_transfer(
+            item,
+            source_extended,
+            destination_extended,
+            options,
+            bytes_copied,
+            true,
+            0,
+            &mut source_handle,
+            &mut destination_handle,
+        );
+        if finished {
+            OVERLAPPED_IO_COUNTERS
+                .completions
+                .fetch_add(1, Ordering::SeqCst);
+            if plan.is_some() {
+                DIRECT_IO_COUNTERS.completions.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        finished
+    }
+
+    fn record_direct_io_fallback(&self, error_code: u32) {
+        DIRECT_IO_COUNTERS.fallbacks.fetch_add(1, Ordering::SeqCst);
+        DIRECT_IO_COUNTERS
+            .last_fallback_error
+            .store(error_code, Ordering::SeqCst);
+    }
+
+    /// Truncates an already-written destination to `size` bytes through a fresh buffered handle.
+    ///
+    /// Required after an unbuffered write: `SetFilePointerEx` on a `FILE_FLAG_NO_BUFFERING` handle
+    /// rejects a length that is not a multiple of the sector size (`ERROR_INVALID_PARAMETER`),
+    /// while a copied file usually is not sector aligned. Closing the unbuffered handle first also
+    /// makes sure the padded final sector has reached the file system before it is trimmed off.
+    fn truncate_destination_file(&self, destination_extended: &str, size: u64) -> Result<(), u32> {
+        let wide = to_wide(destination_extended);
+        // SAFETY: the path is NUL-terminated.
+        let handle = unsafe {
+            CreateFileW(
+                wide_ptr(&wide),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                HANDLE(std::ptr::null_mut()),
+            )
+        }
+        .map(ScopedHandle::new)
+        .map_err(|_| last_error_code())?;
+        if unsafe { SetFilePointerEx(handle.get(), size as i64, None, FILE_BEGIN) }.is_err() {
+            return Err(last_error_code());
+        }
+        if unsafe { SetEndOfFile(handle.get()) }.is_err() {
+            return Err(last_error_code());
+        }
+        Ok(())
+    }
+
+    fn verify_copied_file(
+        &self,
+        item: &mut JobItem,
+        source: &str,
+        destination: &str,
+        algo: crate::core::hash::HashAlgo,
+        rate_includes_verify: bool,
+        verify_perfect: bool,
+    ) -> bool {
+        // `verify_perfect` selects the strategy:
+        //  * true  — re-read BOTH source and destination and compare their hashes;
+        //  * false — compare the destination hash with the source hash recorded while copying
+        //            (falling back to the full re-read when no streaming hash exists, e.g. the
+        //            CopyFileEx small-file path).
+        let streamed = self
+            .streamed_hashes
+            .lock()
+            .ok()
+            .and_then(|mut hashes| hashes.remove(&item.id));
+        let verify_res = if !verify_perfect {
+            if let Some(expected) = streamed {
+                VERIFY_MODE_COUNTERS
+                    .streamed_hash_compares
+                    .fetch_add(1, Ordering::SeqCst);
+                hash_file_cancellable(destination, algo, &self.cancel_requested).and_then(|actual| {
+                    if crate::core::simd::compare_blocks_simd(&actual, &expected).is_none() {
+                        Ok(actual)
+                    } else {
+                        Err(ERROR_CRC.0)
+                    }
+                })
+            } else {
+                VERIFY_MODE_COUNTERS
+                    .full_verify_fallbacks
+                    .fetch_add(1, Ordering::SeqCst);
+                verify_file_checksum_cancellable(source, destination, algo, &self.cancel_requested)
+            }
+        } else {
+            VERIFY_MODE_COUNTERS
+                .perfect_source_rechecks
+                .fetch_add(1, Ordering::SeqCst);
+            verify_file_checksum_cancellable(source, destination, algo, &self.cancel_requested)
+        };
+        if verify_res.is_ok() && rate_includes_verify {
+            self.completed_bytes.fetch_add(item.size, Ordering::SeqCst);
+        }
+        match verify_res {
+            Ok(_) => {
+                item.verified = true;
+                true
+            }
+            Err(mut verify_error) => {
+                let mut message = format!("Checksum mismatch ({}): source and destination differ", algo.label());
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    verify_error = ERROR_OPERATION_ABORTED.0;
+                    message = "Operation cancelled".to_owned();
+                } else if verify_error != ERROR_CRC.0 {
+                    message = format!(
+                        "Checksum verification could not be completed: {}",
+                        format_error_message(verify_error)
+                    );
+                }
+                self.classify_failure(item, verify_error, &message);
+                false
+            }
+        }
+    }
+
+    fn remove_staging_file(&self, staging_extended: &str) -> bool {
+        remove_file_with_readonly_retry(staging_extended).is_ok()
+    }
+
+    fn remove_partial_destination(&self, destination_extended: &str) -> bool {
+        remove_file_with_readonly_retry(destination_extended).is_ok()
+    }
+
+    /// Remote→remote relay (FTP/FTPS ↔ WebDAV/WebDAVS).
+    ///
+    /// Downloads the remote source into a unique local staging file under `%TEMP%\SuperCopy`
+    /// (documented fallback `%LOCALAPPDATA%\SuperCopy\temp`) and uploads that file to the remote
+    /// destination. A Move deletes the remote source only after the upload succeeded; `verify`
+    /// hashes the staged file; the staging file is removed on success, failure, cancel and
+    /// pause-then-cancel by [`crate::core::relay::run_relay`]. Progress, pause and cancel are
+    /// forwarded to both legs.
+    fn execute_remote_relay_transfer(
+        &self,
+        item: &mut JobItem,
+        source: &RemoteEndpoint,
+        destination: &RemoteEndpoint,
+        options: &CopyOptions,
+    ) {
+        use crate::core::relay::{relay_legs_for, run_relay, RelayRequest};
+
+        item.state = ItemState::Copying;
+        self.notify_item_status(item);
+
+        if options.transfer_mode.is_delete() {
+            // Destination is empty in delete mode, so this is not normally reachable; treat it as
+            // a remote source delete and never touch a staging file.
+            let mut legs = relay_legs_for(source, destination);
+            match legs.delete_source() {
+                Ok(()) => {
+                    item.state = ItemState::Done;
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    item.state = ItemState::Failed;
+                    item.error_message = crate::core::remote::mask_url_password(&format!(
+                        "Remote source delete failed: {error}"
+                    ));
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            self.notify_item_status(item);
+            return;
+        }
+
+        if options.transfer_mode.is_verify() {
+            item.state = ItemState::Failed;
+            item.error_message = "Verify mode cannot compare two remote endpoints; copy to a local \
+                                 destination first."
+                .to_owned();
+            self.failed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(item);
+            return;
+        }
+
+        if options.dry_run {
+            item.bytes_transferred = 0;
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(item);
+            return;
+        }
+
+        let item_id = item.id;
+        let file_name = get_file_name(&item.source);
+        let total_expected = item.size;
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+        // Conflict policy for the remote destination (a remote URL never reaches the local
+        // `resolve_conflict_ext` probe, which used to silently overwrite).
+        if !self.resolve_transfer_conflict(item, options, true) {
+            return;
+        }
+        let source_label = crate::core::remote::mask_url_password(&item.source);
+        let destination_label = crate::core::remote::mask_url_password(&item.destination);
+
+        let request = RelayRequest {
+            verify: options.verify,
+            hash_algo: options.hash_algo,
+            remove_source_on_success: item.kind == JobKind::Move,
+            staging_directory: None,
+            cancel: &self.cancel_requested,
+            pause: pause_handle,
+            total_bytes: total_expected,
+        };
+        // Re-parse after a conflict rename: the endpoints handed to the legs must carry the
+        // final destination name, not the name that was found to collide.
+        let mut legs = relay_legs_for(
+            &RemoteEndpoint::parse(&item.source),
+            &RemoteEndpoint::parse(&item.destination),
+        );
+        let result = run_relay(&mut *legs, &request, &mut |bytes_now| {
+            self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+        });
+
+        match result {
+            Ok(relayed) => {
+                item.verified = options.verify;
+                item.bytes_transferred = relayed.bytes_uploaded;
+                item.state = ItemState::Done;
+                self.completed_bytes
+                    .fetch_add(relayed.bytes_uploaded, Ordering::SeqCst);
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.record_speed_sample(relayed.bytes_uploaded);
+                // A remote→remote Move whose source could not be deleted still delivered every
+                // byte: report the failure as an item warning instead of failing the transfer.
+                if let Some(warning) = relayed.source_delete_warning.as_deref() {
+                    self.warn_item(
+                        item,
+                        format!("the Move source could not be deleted: {warning}"),
+                    );
+                }
+                self.notify_item_status(item);
+                let final_size = if total_expected > 0 {
+                    total_expected
+                } else {
+                    relayed.bytes_uploaded
+                };
+                self.trigger_progress(
+                    false,
+                    item_id,
+                    &file_name,
+                    relayed.bytes_uploaded,
+                    final_size,
+                );
+            }
+            Err(error) => {
+                if error.cancelled || self.cancel_requested.load(Ordering::SeqCst) {
+                    item.state = ItemState::Cancelled;
+                    item.error_message = "Operation cancelled".to_owned();
+                } else {
+                    item.state = ItemState::Failed;
+                    item.error_message = crate::core::remote::mask_url_password(&format!(
+                        "Remote relay failed — {} [source '{}' -> destination '{}']",
+                        error.describe(),
+                        source_label,
+                        destination_label
+                    ));
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                self.notify_item_status(item);
+            }
+        }
+    }
+
+    /// Remote-aware directory item: creates/removes directories through the matching transport.
+    fn process_remote_directory_item(&self, item: &mut JobItem, options: &CopyOptions) {
+        let source = RemoteEndpoint::parse(&item.source);
+        let destination = RemoteEndpoint::parse(&item.destination);
+
+        if options.transfer_mode.is_delete() {
+            // Removed by `finalize_directory_moves` deepest-first after the children.
+            self.directory_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(item.clone());
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(item);
+            return;
+        }
+
+        if options.transfer_mode.is_verify() || options.dry_run {
+            item.state = ItemState::Done;
+            self.completed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(item);
+            return;
+        }
+
+        let created = if destination.is_remote() {
+            self.create_remote_directory_tree(&destination)
+        } else if ensure_directory_exists(&item.destination) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not create destination directory: {}",
+                format_error_message(last_error_code())
+            ))
+        };
+
+        match created {
+            Ok(()) => {
+                if item.kind == JobKind::Move && source.is_remote() {
+                    // Removed deepest-first by `finalize_directory_moves` after the children.
+                    self.directory_moves
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(item.clone());
+                }
+                item.state = ItemState::Done;
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_message = error;
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.notify_item_status(item);
+    }
+
+    /// Deletes one remote file through its transport client.
+    fn remove_remote_file_path(&self, endpoint: &RemoteEndpoint) -> Result<(), String> {
+        match endpoint {
+            RemoteEndpoint::Ftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let client =
+                    FtpClient::new().map_err(|error| format!("FTP initialization failed: {}", error))?;
+                let session = client
+                    .connect_with_options(
+                        host,
+                        *port,
+                        user.as_deref(),
+                        pass.as_deref(),
+                        *use_ssl,
+                        crate::core::remote::site_connect_options(host, *port, user.as_deref()),
+                    )
+                    .map_err(|error| format!("FTP connection to {}:{} failed: {}", host, port, error))?;
+                session.delete_file(path)
+            }
+            RemoteEndpoint::WebDav {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let (_, accept_untrusted) =
+                    crate::core::remote::site_connect_flags(host, *port, user.as_deref());
+                let session = crate::core::remote::webdav::WebDavSession::connect(
+                    host,
+                    *port,
+                    *use_ssl,
+                    user.as_deref(),
+                    pass.as_deref(),
+                    accept_untrusted,
+                    "/",
+                    60,
+                )
+                .map_err(|error| format!("WebDAV connection to {}:{} failed: {}", host, port, error))?;
+                session.delete(path)
+            }
+            RemoteEndpoint::Sftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+            } => {
+                let client = SftpClient::new()
+                    .map_err(|error| format!("SFTP initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, user.as_deref().unwrap_or(""), pass.as_deref())
+                    .map_err(|error| format!("SFTP connection to {}:{} failed: {}", host, port, error))?;
+                session.remove_file(path)
+            }
+            RemoteEndpoint::Nfs3 {
+                host,
+                port,
+                mount_port,
+                export,
+                path,
+                uid,
+                gid,
+            } => {
+                let client = NfsClient::new()
+                    .map_err(|error| format!("NFS initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, *mount_port, export, *uid, *gid)
+                    .map_err(|error| format!("NFS mount of '{}' on {} failed: {}", export, host, error))?;
+                session.remove_file(path)
+            }
+            _ => Err("the endpoint is not remote".to_string()),
+        }
+    }
+
+    /// Creates a remote directory tree through the matching transport client.
+    fn create_remote_directory_tree(&self, endpoint: &RemoteEndpoint) -> Result<(), String> {
+        match endpoint {
+            RemoteEndpoint::Ftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let client =
+                    FtpClient::new().map_err(|error| format!("FTP initialization failed: {}", error))?;
+                let session = client
+                    .connect_with_options(
+                        host,
+                        *port,
+                        user.as_deref(),
+                        pass.as_deref(),
+                        *use_ssl,
+                        crate::core::remote::site_connect_options(host, *port, user.as_deref()),
+                    )
+                    .map_err(|error| format!("FTP connection to {}:{} failed: {}", host, port, error))?;
+                session.create_directory_all(path)
+            }
+            RemoteEndpoint::WebDav {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let (_, accept_untrusted) =
+                    crate::core::remote::site_connect_flags(host, *port, user.as_deref());
+                let session = crate::core::remote::webdav::WebDavSession::connect(
+                    host,
+                    *port,
+                    *use_ssl,
+                    user.as_deref(),
+                    pass.as_deref(),
+                    accept_untrusted,
+                    "/",
+                    60,
+                )
+                .map_err(|error| format!("WebDAV connection to {}:{} failed: {}", host, port, error))?;
+                session.create_directory_all(path)
+            }
+            RemoteEndpoint::Sftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+            } => {
+                let client = SftpClient::new()
+                    .map_err(|error| format!("SFTP initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, user.as_deref().unwrap_or(""), pass.as_deref())
+                    .map_err(|error| format!("SFTP connection to {}:{} failed: {}", host, port, error))?;
+                session.create_directory_all(path)
+            }
+            RemoteEndpoint::Nfs3 {
+                host,
+                port,
+                mount_port,
+                export,
+                path,
+                uid,
+                gid,
+            } => {
+                let client = NfsClient::new()
+                    .map_err(|error| format!("NFS initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, *mount_port, export, *uid, *gid)
+                    .map_err(|error| format!("NFS mount of '{}' on {} failed: {}", export, host, error))?;
+                session.create_directory_all(path)
+            }
+            _ => Err("the endpoint is not remote".to_string()),
+        }
+    }
+
+    /// Removes a remote directory through the matching transport client.
+    fn remove_remote_directory_path(&self, endpoint: &RemoteEndpoint) -> Result<(), String> {
+        match endpoint {
+            RemoteEndpoint::Ftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let client =
+                    FtpClient::new().map_err(|error| format!("FTP initialization failed: {}", error))?;
+                let session = client
+                    .connect_with_options(
+                        host,
+                        *port,
+                        user.as_deref(),
+                        pass.as_deref(),
+                        *use_ssl,
+                        crate::core::remote::site_connect_options(host, *port, user.as_deref()),
+                    )
+                    .map_err(|error| format!("FTP connection to {}:{} failed: {}", host, port, error))?;
+                session.remove_directory(path)
+            }
+            RemoteEndpoint::WebDav {
+                host,
+                port,
+                user,
+                pass,
+                path,
+                use_ssl,
+            } => {
+                let (_, accept_untrusted) =
+                    crate::core::remote::site_connect_flags(host, *port, user.as_deref());
+                let session = crate::core::remote::webdav::WebDavSession::connect(
+                    host,
+                    *port,
+                    *use_ssl,
+                    user.as_deref(),
+                    pass.as_deref(),
+                    accept_untrusted,
+                    "/",
+                    60,
+                )
+                .map_err(|error| format!("WebDAV connection to {}:{} failed: {}", host, port, error))?;
+                session.delete(path)
+            }
+            RemoteEndpoint::Sftp {
+                host,
+                port,
+                user,
+                pass,
+                path,
+            } => {
+                let client = SftpClient::new()
+                    .map_err(|error| format!("SFTP initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, user.as_deref().unwrap_or(""), pass.as_deref())
+                    .map_err(|error| format!("SFTP connection to {}:{} failed: {}", host, port, error))?;
+                session.remove_directory(path)
+            }
+            RemoteEndpoint::Nfs3 {
+                host,
+                port,
+                mount_port,
+                export,
+                path,
+                uid,
+                gid,
+            } => {
+                let client = NfsClient::new()
+                    .map_err(|error| format!("NFS initialization failed: {}", error))?;
+                let mut session = client
+                    .connect(host, *port, *mount_port, export, *uid, *gid)
+                    .map_err(|error| format!("NFS mount of '{}' on {} failed: {}", export, host, error))?;
+                session.remove_directory(path)
+            }
+            _ => Err("the endpoint is not remote".to_string()),
+        }
+    }
+
+    /// Unique local staging sibling for a staged remote download (`<dest>.supercopy_tmp_N`).
+    fn download_staging_path(destination: &str) -> String {
+        make_staging_path(&to_extended_path(destination))
+    }
+
+    /// Commits a completed staged download: rename it over the destination in one step.
+    ///
+    /// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` is atomic on one volume, so the destination is
+    /// either the previous file or the fully downloaded one — never a half-written file. A
+    /// read-only destination is cleared and retried once (same policy as the local copy path).
+    fn commit_staged_download(
+        &self,
+        staging_extended: &str,
+        destination: &str,
+        force_overwrite_readonly: bool,
+    ) -> Result<(), u32> {
+        let destination_extended = to_extended_path(destination);
+        let staging_wide = to_wide(staging_extended);
+        let destination_wide = to_wide(&destination_extended);
+        // SAFETY: both paths are NUL-terminated.
+        let moved = unsafe {
+            MoveFileExW(
+                wide_ptr(&staging_wide),
+                wide_ptr(&destination_wide),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        if moved.is_ok() {
+            return Ok(());
+        }
+        let error = last_error_code();
+        if error == ERROR_ACCESS_DENIED.0 && force_overwrite_readonly && file_exists(destination) {
+            clear_read_only(destination);
+            // SAFETY: both paths are NUL-terminated.
+            let retried = unsafe {
+                MoveFileExW(
+                    wide_ptr(&staging_wide),
+                    wide_ptr(&destination_wide),
+                    MOVEFILE_REPLACE_EXISTING,
+                )
+            };
+            if retried.is_ok() {
+                return Ok(());
+            }
+            return Err(last_error_code());
+        }
+        Err(error)
+    }
+
+    /// Runs one remote→local leg through a staging sibling and commits it atomically.
+    ///
+    /// `download` is handed the staging path instead of the real destination. A failure, a cancel
+    /// or a failed verification removes only the staging file, so the destination keeps its
+    /// previous contents (before this, a partial download overwrote the destination and was then
+    /// deleted — the t9 finding).
+    fn run_staged_remote_download<F>(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        download: F,
+    ) -> Result<u64, String>
+    where
+        F: FnOnce(&str) -> Result<u64, String>,
+    {
+        let destination = item.destination.clone();
+        let parent = get_parent_directory(&destination);
+        if !parent.is_empty() {
+            ensure_directory_exists(&parent);
+        }
+        // A crashed run can leave `<dest>.supercopy_tmp_*` siblings behind; they are never the
+        // current transfer's file (the staging name is unique), so reaping them first is safe.
+        let _ = crate::core::relay::reap_stale_staging_siblings(
+            &destination,
+            crate::core::relay::STAGING_REAP_MIN_AGE,
+        );
+        let staging = Self::download_staging_path(&destination);
+        let bytes = match download(&staging) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = self.remove_staging_file(&to_extended_path(&staging));
+                return Err(error);
+            }
+        };
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            let _ = self.remove_staging_file(&to_extended_path(&staging));
+            return Err("Transfer cancelled".to_owned());
+        }
+        if options.verify {
+            if let Err(error) =
+                self.verify_remote_download(item, options, &staging, bytes)
+            {
+                let _ = self.remove_staging_file(&to_extended_path(&staging));
+                return Err(error);
+            }
+            item.verified = true;
+        }
+        let staging_extended = to_extended_path(&staging);
+        if let Err(error) = self.commit_staged_download(
+            &staging_extended,
+            &destination,
+            options.force_overwrite_readonly,
+        ) {
+            let _ = self.remove_staging_file(&staging_extended);
+            return Err(format!(
+                "The downloaded file could not be moved into place: {}",
+                format_error_message(error)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Verifies a completed remote→local download against the server.
+    ///
+    /// Single-leg remote transfers used to ignore `verify` completely. There is no source-side
+    /// hash to compare with (the "source" is the server), so:
+    /// * the server's own reported size must equal the bytes downloaded — always;
+    /// * `verify_perfect` downloads the remote file a second time and compares both hashes.
+    ///
+    /// Any mismatch is reported as a failure; the caller has not touched the destination yet.
+    fn verify_remote_download(
+        &self,
+        item: &JobItem,
+        options: &CopyOptions,
+        staging: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        let endpoint = RemoteEndpoint::parse(&item.source);
+        if !endpoint.is_remote() {
+            return Ok(());
+        }
+        let reported = crate::core::relay::remote_file_size(&endpoint)
+            .map_err(|error| format!("Verification failed: {error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "Verification failed: the server does not report a size for '{}', so the \
+                     download cannot be verified",
+                    crate::core::remote::mask_url_password(&item.source)
+                )
+            })?;
+        if reported != bytes {
+            return Err(format!(
+                "Verification failed: the server reports {reported} bytes but {bytes} were \
+                 downloaded"
+            ));
+        }
+        if !options.verify_perfect {
+            return Ok(());
+        }
+        let second = Self::download_staging_path(&item.destination);
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+        let second_result = crate::core::relay::download_remote_to(
+            &endpoint,
+            &second,
+            &self.cancel_requested,
+            pause_handle,
+        );
+        let outcome = match second_result {
+            Ok(_) => {
+                let first_hash = hash_file(staging, options.hash_algo);
+                let second_hash = hash_file(&second, options.hash_algo);
+                match (first_hash, second_hash) {
+                    (Ok(first), Ok(second_hash)) if first == second_hash => Ok(()),
+                    (Ok(_), Ok(_)) => Err(
+                        "Verification failed: the second download of the source differs from the \
+                         first (the file changed or the transfer is corrupt)"
+                            .to_owned(),
+                    ),
+                    (Err(code), _) | (_, Err(code)) => Err(format!(
+                        "Verification failed: hashing the download failed: {}",
+                        format_error_message(code)
+                    )),
+                }
+            }
+            Err(error) => Err(format!("Verification failed: {error}")),
+        };
+        let _ = self.remove_staging_file(&to_extended_path(&second));
+        outcome
+    }
+
+    /// Verifies a completed local→remote upload against the server.
+    ///
+    /// Single-leg uploads used to ignore `verify` completely. The server must report the same size
+    /// as the local source; `verify_perfect` additionally downloads the uploaded object back and
+    /// compares its hash with the local file.
+    fn verify_remote_upload(
+        &self,
+        item: &JobItem,
+        options: &CopyOptions,
+        bytes: u64,
+    ) -> Result<(), String> {
+        if !options.verify {
+            return Ok(());
+        }
+        let endpoint = RemoteEndpoint::parse(&item.destination);
+        if !endpoint.is_remote() {
+            return Ok(());
+        }
+        let local_size = get_file_size(&item.source);
+        if local_size > 0 && local_size != bytes {
+            return Err(format!(
+                "Verification failed: the local source is {local_size} bytes but {bytes} were \
+                 uploaded"
+            ));
+        }
+        let reported = crate::core::relay::remote_file_size(&endpoint)
+            .map_err(|error| format!("Verification failed: {error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "Verification failed: the server does not report a size for '{}', so the \
+                     upload cannot be verified",
+                    crate::core::remote::mask_url_password(&item.destination)
+                )
+            })?;
+        if reported != bytes {
+            return Err(format!(
+                "Verification failed: the server holds {reported} bytes but {bytes} were uploaded"
+            ));
+        }
+        if !options.verify_perfect {
+            return Ok(());
+        }
+        let staging_dir = crate::core::relay::relay_staging_directory();
+        if let Err(error) = std::fs::create_dir_all(&staging_dir) {
+            return Err(format!(
+                "Verification failed: could not prepare local staging directory '{}': {error}",
+                staging_dir.display()
+            ));
+        }
+        let scratch = staging_dir
+            .join(format!(
+                "supercopy_verify_{}_{}.part",
+                unsafe { GetCurrentProcessId() },
+                STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+        let outcome = match crate::core::relay::download_remote_to(
+            &endpoint,
+            &scratch,
+            &self.cancel_requested,
+            pause_handle,
+        ) {
+            Ok(_) => {
+                let local_hash =
+                    hash_file_cancellable(&item.source, options.hash_algo, &self.cancel_requested);
+                let remote_hash =
+                    hash_file_cancellable(&scratch, options.hash_algo, &self.cancel_requested);
+                match (local_hash, remote_hash) {
+                    (Ok(local), Ok(remote)) if local == remote => Ok(()),
+                    (Ok(_), Ok(_)) => Err(
+                        "Verification failed: the uploaded file differs from the local source"
+                            .to_owned(),
+                    ),
+                    (Err(code), _) | (_, Err(code)) => Err(format!(
+                        "Verification failed: hashing failed: {}",
+                        format_error_message(code)
+                    )),
+                }
+            }
+            Err(error) => Err(format!("Verification failed: {error}")),
+        };
+        let _ = self.remove_staging_file(&to_extended_path(&scratch));
+        outcome
+    }
+
+    /// SFTP download (`download = true`) or upload for one item.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sftp_transfer(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        host: &str,
+        port: u16,
+        user: Option<&str>,
+        pass: Option<&str>,
+        path: &str,
+        download: bool,
+    ) {
+        let Some(user) = user.filter(|name| !name.is_empty()) else {
+            item.state = ItemState::Failed;
+            item.error_message = format!(
+                "SFTP connection to {}:{} failed: a user name is required",
+                host, port
+            );
+            self.failed_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(item);
+            return;
+        };
+        let client = match SftpClient::new() {
+            Ok(client) => client,
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_message = format!("SFTP initialization failed: {}", error);
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                return;
+            }
+        };
+        let mut session = match client.connect(host, port, user, pass) {
+            Ok(session) => session,
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_message = format!("SFTP connection to {}:{} failed: {}", host, port, error);
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                return;
+            }
+        };
+
+        let item_id = item.id;
+        let file_name = get_file_name(&item.source);
+        let total_expected = item.size;
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+
+        let mut streamed_bytes = 0u64;
+        let result = if download {
+            // Stage to a sibling and rename over the destination only after the leg (and the
+            // optional verification) succeeded.
+            self.run_staged_remote_download(item, options, |staging| {
+                session.download_file_streaming(
+                    path,
+                    staging,
+                    &self.cancel_requested,
+                    pause_handle,
+                    |bytes_now| {
+                        self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                        self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                    },
+                )
+            })
+        } else {
+            session.upload_file_streaming(
+                &item.source,
+                path,
+                &self.cancel_requested,
+                pause_handle,
+                |bytes_now| {
+                    self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                    self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                },
+            )
+        };
+
+        match result {
+            Ok(bytes) => {
+                // A single-leg upload is only done once the server's own view (size, and a
+                // re-read hash for perfect verify) agrees with the local source.
+                if !download && !self.finalize_remote_upload_verify(item, options, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    session.disconnect("verification failed");
+                    return;
+                }
+                // A cancel that landed after the last byte is a cancelled run, not a success — and
+                // a cancelled Move never deletes the source (same rule as the relay path).
+                if self.transport_result_after_cancel(item, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    session.disconnect("transfer cancelled");
+                    return;
+                }
+                // The Move source delete is part of the transfer contract: report a failure as an
+                // item warning instead of swallowing it (the bytes did reach the destination).
+                if item.kind == JobKind::Move || options.transfer_mode.is_move() {
+                    let deletion = if download {
+                        session.remove_file(path)
+                    } else {
+                        let source_ext = to_extended_path(&item.source);
+                        secure_delete_file(&source_ext, options.wipe_and_delete, options.nsa_wipe)
+                            .or_else(|e| std::fs::remove_file(&item.source).map_err(|_| e))
+                            .map_err(format_error_message)
+                    };
+                    if let Err(error) = deletion {
+                        self.warn_item(
+                            item,
+                            format!("the Move source could not be deleted: {error}"),
+                        );
+                    }
+                }
+                item.bytes_transferred = bytes;
+                item.state = ItemState::Done;
+                let remaining = bytes.saturating_sub(streamed_bytes);
+                if remaining > 0 {
+                    self.completed_bytes.fetch_add(remaining, Ordering::SeqCst);
+                    self.record_speed_sample(remaining);
+                }
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                self.trigger_progress(false, item_id, &file_name, bytes, bytes);
+            }
+            Err(error) => {
+                self.rollback_streamed_bytes(streamed_bytes);
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    item.state = ItemState::Cancelled;
+                    item.error_message = "Transfer cancelled".to_string();
+                } else {
+                    item.state = ItemState::Failed;
+                    item.error_message = error;
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                self.notify_item_status(item);
+            }
+        }
+        session.disconnect("transfer complete");
+    }
+
+    /// Applies `CopyOptions::conflict` to a transfer whose destination may be remote.
+    ///
+    /// The local [`resolve_conflict_ext`] probes only paths the local file APIs can see, so a
+    /// remote destination URL always looked "absent" and was silently overwritten regardless of
+    /// the chosen policy. This mirrors the local policy (including the Ask→Overwrite default for
+    /// overwrite-style transfer modes) against a remote existence probe and, for
+    /// [`crate::core::types::ConflictPolicy::Rename`], generates a free remote name.
+    ///
+    /// Returns `false` when the item must not proceed (skipped, cancelled, or the rename failed);
+    /// the item's terminal state and the counters are updated here.
+    fn resolve_transfer_conflict(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        destination_is_remote: bool,
+    ) -> bool {
+        let conflict_callback = self.lock_callbacks().conflict.clone();
+        let no_overwrite = matches!(
+            options.transfer_mode,
+            TransferMode::DiffNoOverwrite | TransferMode::MoveNoOverwrite
+        );
+        let effective = if no_overwrite {
+            crate::core::types::ConflictPolicy::Skip
+        } else if options.conflict == crate::core::types::ConflictPolicy::Ask
+            && conflict_callback.is_none()
+            && matches!(
+                options.transfer_mode,
+                TransferMode::CopyOverwrite
+                    | TransferMode::MoveOverwrite
+                    | TransferMode::ExistSizeDate
+                    | TransferMode::ExistNewer
+                    | TransferMode::SyncSizeDate
+                    | TransferMode::SyncNewer
+            ) {
+            crate::core::types::ConflictPolicy::Overwrite
+        } else {
+            options.conflict
+        };
+        // Overwrite needs no probe at all: this keeps the common upload path free of an extra
+        // remote round-trip per file.
+        if effective == crate::core::types::ConflictPolicy::Overwrite {
+            return true;
+        }
+
+        let exists = if destination_is_remote {
+            match crate::core::relay::remote_exists_with_injection(&RemoteEndpoint::parse(
+                &item.destination,
+            )) {
+                Ok(exists) => exists,
+                // A probe failure must not invent a conflict: the transfer's own error reporting
+                // is more accurate than failing the item here.
+                Err(_) => return true,
+            }
+        } else {
+            file_exists(&item.destination) || directory_exists(&item.destination)
+        };
+        if !exists {
+            return true;
+        }
+
+        let resolution = match effective {
+            crate::core::types::ConflictPolicy::Overwrite => ConflictResolution::Overwrite,
+            crate::core::types::ConflictPolicy::OverwriteIfOlderOrDiff => {
+                if !destination_is_remote
+                    && should_skip_older_or_diff(&item.source, &item.destination)
+                {
+                    ConflictResolution::Skip
+                } else {
+                    ConflictResolution::Overwrite
+                }
+            }
+            crate::core::types::ConflictPolicy::Skip => ConflictResolution::Skip,
+            crate::core::types::ConflictPolicy::Rename => ConflictResolution::Rename,
+            crate::core::types::ConflictPolicy::Ask => match conflict_callback {
+                // A throwing conflict callback resolves to Skip, never Overwrite.
+                Some(callback) => catch_unwind(AssertUnwindSafe(|| {
+                    callback(item, &item.destination)
+                }))
+                .unwrap_or(ConflictResolution::Skip),
+                None => ConflictResolution::Skip,
+            },
+        };
+
+        match resolution {
+            ConflictResolution::Overwrite => true,
+            ConflictResolution::Skip => {
+                item.state = ItemState::Skipped;
+                self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                false
+            }
+            ConflictResolution::Cancel => {
+                self.cancel();
+                item.state = ItemState::Cancelled;
+                self.notify_item_status(item);
+                false
+            }
+            ConflictResolution::Rename => {
+                if destination_is_remote {
+                    let endpoint = RemoteEndpoint::parse(&item.destination);
+                    match crate::core::relay::unique_remote_path(&endpoint).and_then(|unique| {
+                        // Rebuild from the URL the user supplied, not from the parsed endpoint:
+                        // the endpoint carries the password resolved from the saved site, and this
+                        // destination is logged and rendered.
+                        let new_path =
+                            crate::core::relay::remote_endpoint_path(&unique).to_owned();
+                        crate::core::relay::remote_url_with_path(&item.destination, &new_path)
+                            .ok_or_else(|| {
+                                "the remote destination URL could not be rebuilt".to_owned()
+                            })
+                    }) {
+                        Ok(url) => {
+                            item.destination = url;
+                            true
+                        }
+                        Err(error) => {
+                            item.state = ItemState::Failed;
+                            item.error_message = crate::core::remote::mask_url_password(&format!(
+                                "Remote rename failed: {error}"
+                            ));
+                            self.failed_files.fetch_add(1, Ordering::SeqCst);
+                            self.notify_item_status(item);
+                            false
+                        }
+                    }
+                } else {
+                    let directory = get_parent_directory(&item.destination);
+                    item.destination = crate::core::rename::generate_unique_renamed_path(
+                        &item.source,
+                        &directory,
+                        &options.rename_template,
+                        item.size,
+                    );
+                    true
+                }
+            }
+        }
+    }
+
+    /// NFSv3 download (`download = true`) or upload for one item.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_nfs_transfer(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        host: &str,
+        port: u16,
+        mount_port: u16,
+        export: &str,
+        path: &str,
+        uid: u32,
+        gid: u32,
+        download: bool,
+    ) {
+        let client = match NfsClient::new() {
+            Ok(client) => client,
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_message = format!("NFS initialization failed: {}", error);
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                return;
+            }
+        };
+        let mut session = match client.connect(host, port, mount_port, export, uid, gid) {
+            Ok(session) => session,
+            Err(error) => {
+                item.state = ItemState::Failed;
+                item.error_message = format!(
+                    "NFS mount of '{}' on {} failed: {}",
+                    export, host, error
+                );
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                return;
+            }
+        };
+
+        let item_id = item.id;
+        let file_name = get_file_name(&item.source);
+        let total_expected = item.size;
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+
+        let mut streamed_bytes = 0u64;
+        let result = if download {
+            self.run_staged_remote_download(item, options, |staging| {
+                session.download_file_streaming(
+                    path,
+                    staging,
+                    &self.cancel_requested,
+                    pause_handle,
+                    |bytes_now| {
+                        self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                        self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                    },
+                )
+            })
+        } else {
+            session.upload_file_streaming(
+                &item.source,
+                path,
+                &self.cancel_requested,
+                pause_handle,
+                |bytes_now| {
+                    self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                    self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                },
+            )
+        };
+
+        match result {
+            Ok(bytes) => {
+                if !download && !self.finalize_remote_upload_verify(item, options, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    session.disconnect("verification failed");
+                    return;
+                }
+                // A cancel that landed after the last byte is a cancelled run, not a success — and
+                // a cancelled Move never deletes the source (same rule as the relay path).
+                if self.transport_result_after_cancel(item, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    session.disconnect("transfer cancelled");
+                    return;
+                }
+                // The Move source delete is part of the transfer contract: report a failure as an
+                // item warning instead of swallowing it (the bytes did reach the destination).
+                if item.kind == JobKind::Move || options.transfer_mode.is_move() {
+                    let deletion = if download {
+                        session.remove_file(path)
+                    } else {
+                        let source_ext = to_extended_path(&item.source);
+                        secure_delete_file(&source_ext, options.wipe_and_delete, options.nsa_wipe)
+                            .or_else(|e| std::fs::remove_file(&item.source).map_err(|_| e))
+                            .map_err(format_error_message)
+                    };
+                    if let Err(error) = deletion {
+                        self.warn_item(
+                            item,
+                            format!("the Move source could not be deleted: {error}"),
+                        );
+                    }
+                }
+                item.bytes_transferred = bytes;
+                item.state = ItemState::Done;
+                let remaining = bytes.saturating_sub(streamed_bytes);
+                if remaining > 0 {
+                    self.completed_bytes.fetch_add(remaining, Ordering::SeqCst);
+                    self.record_speed_sample(remaining);
+                }
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                self.trigger_progress(false, item_id, &file_name, bytes, bytes);
+            }
+            Err(error) => {
+                self.rollback_streamed_bytes(streamed_bytes);
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    item.state = ItemState::Cancelled;
+                    item.error_message = "Transfer cancelled".to_string();
+                } else {
+                    item.state = ItemState::Failed;
+                    item.error_message = error;
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                self.notify_item_status(item);
+            }
+        }
+        session.disconnect("transfer complete");
+    }
+
+    fn execute_ftp_transfer(&self, item: &mut JobItem, options: &CopyOptions) {
+        let src_endpoint = RemoteEndpoint::parse(&item.source);
+        let dst_endpoint = RemoteEndpoint::parse(&item.destination);
+
+        // Defensive: remote→remote items are intercepted in `process_item` before any local file
+        // API; keep the same routing here so no download leg can ever receive a remote URL as its
+        // local destination.
+        if src_endpoint.is_remote() && dst_endpoint.is_remote() {
+            self.execute_remote_relay_transfer(item, &src_endpoint, &dst_endpoint, options);
+            return;
+        }
+
+        // Same-name policy for a remote destination (the local resolver cannot see it) and for a
+        // remote source downloaded onto an existing local file (remote routing happens before the
+        // local conflict block in `process_file_item`).
+        if !self.resolve_transfer_conflict(item, options, dst_endpoint.is_remote()) {
+            return;
+        }
+        // A rename rewrote `item.destination`: re-parse so the transfers below use the new name.
+        let dst_endpoint = RemoteEndpoint::parse(&item.destination);
+
+        match (&src_endpoint, &dst_endpoint) {
+            (RemoteEndpoint::Ftp { host, port, user, pass, path, use_ssl }, _) => {
+                let client = match FtpClient::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        item.state = ItemState::Failed;
+                        item.error_message = format!("FTP initialization failed: {}", e);
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        return;
+                    }
+                };
+
+                let session = match client.connect_with_options(host, *port, user.as_deref(), pass.as_deref(), *use_ssl, crate::core::remote::site_connect_options(host, *port, user.as_deref())) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        item.state = ItemState::Failed;
+                        item.error_message = format!("FTP connection to {}:{} failed: {}", host, port, e);
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        return;
+                    }
+                };
+
+                let item_id = item.id;
+                let file_name = get_file_name(&item.source);
+                let total_expected = item.size;
+                let pause_handle = if self.pause_event.is_valid() {
+                    Some(self.pause_event.get())
+                } else {
+                    None
+                };
+
+                let mut streamed_bytes = 0u64;
+                let download_res = self.run_staged_remote_download(item, options, |staging| {
+                    session.download_file_streaming(
+                        path,
+                        staging,
+                        &self.cancel_requested,
+                        pause_handle,
+                        |bytes_now| {
+                            self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                            self.trigger_progress(
+                                false,
+                                item_id,
+                                &file_name,
+                                bytes_now,
+                                total_expected,
+                            );
+                        },
+                    )
+                });
+
+                match download_res {
+                    Ok(bytes) => {
+                        // A cancel that lands after the download is a cancelled run, and a
+                        // cancelled Move never deletes the source.
+                        if self.transport_result_after_cancel(item, bytes) {
+                            self.rollback_streamed_bytes(streamed_bytes);
+                            return;
+                        }
+                        // Never swallow a failed Move source delete: report it as an item warning.
+                        if item.kind == JobKind::Move {
+                            if let Err(error) = session.delete_file(path) {
+                                self.warn_item(
+                                    item,
+                                    format!("the Move source could not be deleted: {error}"),
+                                );
+                            }
+                        }
+                        item.bytes_transferred = bytes;
+                        item.state = ItemState::Done;
+                        let remaining = bytes.saturating_sub(streamed_bytes);
+                        if remaining > 0 {
+                            self.completed_bytes.fetch_add(remaining, Ordering::SeqCst);
+                            self.record_speed_sample(remaining);
+                        }
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        self.trigger_progress(false, item_id, &file_name, bytes, bytes);
+                    }
+                    Err(e) => {
+                        self.rollback_streamed_bytes(streamed_bytes);
+                        if self.cancel_requested.load(Ordering::SeqCst) {
+                            item.state = ItemState::Cancelled;
+                            item.error_message = "Transfer cancelled".to_string();
+                        } else {
+                            item.state = ItemState::Failed;
+                            item.error_message = e;
+                            self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        }
+                        self.notify_item_status(item);
+                    }
+                }
+            }
+            (_, RemoteEndpoint::Ftp { host, port, user, pass, path, use_ssl }) => {
+                let client = match FtpClient::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        item.state = ItemState::Failed;
+                        item.error_message = format!("FTP initialization failed: {}", e);
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        return;
+                    }
+                };
+
+                let session = match client.connect_with_options(host, *port, user.as_deref(), pass.as_deref(), *use_ssl, crate::core::remote::site_connect_options(host, *port, user.as_deref())) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        item.state = ItemState::Failed;
+                        item.error_message = format!("FTP connection to {}:{} failed: {}", host, port, e);
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        return;
+                    }
+                };
+
+                let item_id = item.id;
+                let file_name = get_file_name(&item.source);
+                let total_expected = item.size;
+                let pause_handle = if self.pause_event.is_valid() {
+                    Some(self.pause_event.get())
+                } else {
+                    None
+                };
+
+                let mut streamed_bytes = 0u64;
+                let upload_res = {
+                    let mut progress = |bytes_now| {
+                        self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                        self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                    };
+                    if ftp_resume_uploads() {
+                        session.resume_upload_streaming(
+                            &item.source,
+                            path,
+                            &self.cancel_requested,
+                            pause_handle,
+                            &mut progress,
+                        )
+                    } else {
+                        session.upload_file_streaming(
+                            &item.source,
+                            path,
+                            &self.cancel_requested,
+                            pause_handle,
+                            &mut progress,
+                        )
+                    }
+                };
+
+                match upload_res {
+                    Ok(bytes) => {
+                        if !self.finalize_remote_upload_verify(item, options, bytes) {
+                            self.rollback_streamed_bytes(streamed_bytes);
+                            return;
+                        }
+                        // Same rule for every transport: cancel-after-success is Cancelled.
+                        if self.transport_result_after_cancel(item, bytes) {
+                            self.rollback_streamed_bytes(streamed_bytes);
+                            return;
+                        }
+                        if item.kind == JobKind::Move || options.transfer_mode.is_move() {
+                            let source_ext = to_extended_path(&item.source);
+                            if let Err(error) = secure_delete_file(
+                                &source_ext,
+                                options.wipe_and_delete,
+                                options.nsa_wipe,
+                            )
+                            .or_else(|e| std::fs::remove_file(&item.source).map_err(|_| e))
+                            {
+                                self.warn_item(
+                                    item,
+                                    format!(
+                                        "the Move source could not be deleted: {}",
+                                        format_error_message(error)
+                                    ),
+                                );
+                            }
+                        }
+                        item.bytes_transferred = bytes;
+                        item.state = ItemState::Done;
+                        let remaining = bytes.saturating_sub(streamed_bytes);
+                        if remaining > 0 {
+                            self.completed_bytes.fetch_add(remaining, Ordering::SeqCst);
+                            self.record_speed_sample(remaining);
+                        }
+                        self.completed_files.fetch_add(1, Ordering::SeqCst);
+                        self.notify_item_status(item);
+                        self.trigger_progress(false, item_id, &file_name, bytes, bytes);
+                    }
+                    Err(e) => {
+                        self.rollback_streamed_bytes(streamed_bytes);
+                        if self.cancel_requested.load(Ordering::SeqCst) {
+                            item.state = ItemState::Cancelled;
+                            item.error_message = "Transfer cancelled".to_string();
+                        } else {
+                            item.state = ItemState::Failed;
+                            item.error_message = e;
+                            self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        }
+                        self.notify_item_status(item);
+                    }
+                }
+            }
+            (RemoteEndpoint::WebDav { host, port, user, pass, path, use_ssl }, _) => {
+                self.execute_webdav_transfer(item, options, host, *port, user.as_deref(), pass.as_deref(), path, *use_ssl, true);
+            }
+            (_, RemoteEndpoint::WebDav { host, port, user, pass, path, use_ssl }) => {
+                self.execute_webdav_transfer(item, options, host, *port, user.as_deref(), pass.as_deref(), path, *use_ssl, false);
+            }
+            (RemoteEndpoint::Sftp { host, port, user, pass, path }, _) => {
+                self.execute_sftp_transfer(item, options, host, *port, user.as_deref(), pass.as_deref(), path, true);
+            }
+            (_, RemoteEndpoint::Sftp { host, port, user, pass, path }) => {
+                self.execute_sftp_transfer(item, options, host, *port, user.as_deref(), pass.as_deref(), path, false);
+            }
+            (
+                RemoteEndpoint::Nfs3 {
+                    host,
+                    port,
+                    mount_port,
+                    export,
+                    path,
+                    uid,
+                    gid,
+                },
+                _,
+            ) => {
+                self.execute_nfs_transfer(
+                    item, options, host, *port, *mount_port, export, path, *uid, *gid, true,
+                );
+            }
+            (
+                _,
+                RemoteEndpoint::Nfs3 {
+                    host,
+                    port,
+                    mount_port,
+                    export,
+                    path,
+                    uid,
+                    gid,
+                },
+            ) => {
+                self.execute_nfs_transfer(
+                    item, options, host, *port, *mount_port, export, path, *uid, *gid, false,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// WebDAV/WebDAVS download (`download = true`) or upload for one item.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_webdav_transfer(
+        &self,
+        item: &mut JobItem,
+        options: &CopyOptions,
+        host: &str,
+        port: u16,
+        user: Option<&str>,
+        pass: Option<&str>,
+        path: &str,
+        use_ssl: bool,
+        download: bool,
+    ) {
+        use crate::core::remote::webdav::WebDavSession;
+
+        let (passive, accept_untrusted) =
+            crate::core::remote::site_connect_flags(host, port, user);
+        let _ = passive;
+
+        let session = match WebDavSession::connect(
+            host,
+            port,
+            use_ssl,
+            user,
+            pass,
+            accept_untrusted,
+            "/",
+            60,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                item.state = ItemState::Failed;
+                item.error_message = format!(
+                    "WebDAV connection to {}:{} failed: {}",
+                    host, port, e
+                );
+                self.failed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                return;
+            }
+        };
+
+        let item_id = item.id;
+        let file_name = get_file_name(&item.source);
+        let total_expected = item.size;
+        let pause_handle = if self.pause_event.is_valid() {
+            Some(self.pause_event.get())
+        } else {
+            None
+        };
+
+        let mut streamed_bytes = 0u64;
+        let result = if download {
+            self.run_staged_remote_download(item, options, |staging| {
+                session.download_file_streaming(
+                    path,
+                    staging,
+                    &self.cancel_requested,
+                    pause_handle,
+                    |bytes_now| {
+                        self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                        self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                    },
+                )
+            })
+        } else {
+            session.upload_file_streaming(
+                &item.source,
+                path,
+                &self.cancel_requested,
+                pause_handle,
+                |bytes_now| {
+                    self.throttle_stream_delta(&mut streamed_bytes, bytes_now);
+                    self.trigger_progress(false, item_id, &file_name, bytes_now, total_expected);
+                },
+            )
+        };
+
+        match result {
+            Ok(bytes) => {
+                if !download && !self.finalize_remote_upload_verify(item, options, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    return;
+                }
+                if self.transport_result_after_cancel(item, bytes) {
+                    self.rollback_streamed_bytes(streamed_bytes);
+                    return;
+                }
+                if item.kind == JobKind::Move || options.transfer_mode.is_move() {
+                    let deletion = if download {
+                        session.delete(path)
+                    } else {
+                        let source_ext = to_extended_path(&item.source);
+                        secure_delete_file(&source_ext, options.wipe_and_delete, options.nsa_wipe)
+                            .or_else(|e| std::fs::remove_file(&item.source).map_err(|_| e))
+                            .map_err(format_error_message)
+                    };
+                    if let Err(error) = deletion {
+                        self.warn_item(
+                            item,
+                            format!("the Move source could not be deleted: {error}"),
+                        );
+                    }
+                }
+                item.bytes_transferred = bytes;
+                item.state = ItemState::Done;
+                let remaining = bytes.saturating_sub(streamed_bytes);
+                if remaining > 0 {
+                    self.completed_bytes.fetch_add(remaining, Ordering::SeqCst);
+                    self.record_speed_sample(remaining);
+                }
+                self.completed_files.fetch_add(1, Ordering::SeqCst);
+                self.notify_item_status(item);
+                self.trigger_progress(false, item_id, &file_name, bytes, bytes);
+            }
+            Err(e) => {
+                self.rollback_streamed_bytes(streamed_bytes);
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    item.state = ItemState::Cancelled;
+                    item.error_message = "Transfer cancelled".to_string();
+                } else {
+                    item.state = ItemState::Failed;
+                    item.error_message = e;
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                self.notify_item_status(item);
+            }
+        }
+    }
+
+    fn finalize_directory_moves(&self) {
+        let mut pending = {
+            let mut guard = self
+                .directory_moves
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        // Deepest paths first so children are removed before their parents.
+        pending.sort_by(|left, right| {
+            right
+                .source
+                .encode_utf16()
+                .count()
+                .cmp(&left.source.encode_utf16().count())
+        });
+
+        for mut item in pending {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                self.decrement_completed_file();
+                item.state = ItemState::Cancelled;
+                item.error_message = "Operation cancelled".to_owned();
+                self.notify_item_status(&item);
+                continue;
+            }
+            if is_remote_url(&item.source) {
+                // A remote directory `Move` source is removed through its transport, never
+                // through Win32: an sftp://, ftp:// or webdav:// URL must not reach a file API.
+                let endpoint = RemoteEndpoint::parse(&item.source);
+                match self.remove_remote_directory_path(&endpoint) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        self.decrement_completed_file();
+                        self.failed_files.fetch_add(1, Ordering::SeqCst);
+                        item.state = ItemState::Failed;
+                        item.error_message = format!(
+                            "Remote source directory could not be removed after the move: {}",
+                            error
+                        );
+                        self.notify_item_status(&item);
+                        continue;
+                    }
+                }
+            }
+            let extended = to_extended_path(&item.source);
+            let wide = to_wide(&extended);
+            // SAFETY: the path is NUL-terminated.
+            let attributes = unsafe { GetFileAttributesW(wide_ptr(&wide)) };
+            if attributes != INVALID_FILE_ATTRIBUTES
+                && (attributes & FILE_ATTRIBUTE_READONLY.0) != 0
+            {
+                // SAFETY: the path and attribute mask are valid.
+                let _ = unsafe {
+                    SetFileAttributesW(
+                        wide_ptr(&wide),
+                        FILE_FLAGS_AND_ATTRIBUTES(attributes & !FILE_ATTRIBUTE_READONLY.0),
+                    )
+                };
+            }
+
+            // SAFETY: the path is NUL-terminated.
+            if unsafe { RemoveDirectoryW(wide_ptr(&wide)) }.is_ok() {
+                continue;
+            }
+            let remove_error = last_error_code();
+            if remove_error == ERROR_FILE_NOT_FOUND.0 || remove_error == ERROR_PATH_NOT_FOUND.0 {
+                continue; // Already gone; the move did happen.
+            }
+
+            // A cancel in progress may abort RemoveDirectoryW: a cancelled directory Move.
+            if self.cancel_requested.load(Ordering::SeqCst)
+                || remove_error == ERROR_OPERATION_ABORTED.0
+            {
+                self.decrement_completed_file();
+                item.state = ItemState::Cancelled;
+                item.error_code = remove_error;
+                item.error_message = "Operation cancelled".to_owned();
+                self.notify_item_status(&item);
+                continue;
+            }
+
+            // The source directory is still there, so the Move did not happen (P2-28).
+            self.decrement_completed_file();
+            self.failed_files.fetch_add(1, Ordering::SeqCst);
+            item.state = ItemState::Failed;
+            item.error_code = remove_error;
+            item.error_message = format!(
+                "Source directory could not be removed after the move: {}",
+                format_error_message(remove_error)
+            );
+            self.notify_item_status(&item);
+        }
+    }
+
+    fn decrement_completed_file(&self) {
+        let _ = self
+            .completed_files
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                value.checked_sub(1)
+            });
+    }
+
+    fn mark_queued_items_cancelled(&self) {
+        let dropped = self.queue.drain();
+        for mut item in dropped {
+            item.state = ItemState::Cancelled;
+            self.notify_item_status(&item);
+        }
+    }
+
+    /// Queued items not reached because a failure stopped the run (NonStop off).
+    fn mark_queued_items_skipped(&self) {
+        let dropped = self.queue.drain();
+        for mut item in dropped {
+            item.state = ItemState::Skipped;
+            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+            self.notify_item_status(&item);
+        }
+    }
+
+    fn finalize_sync_deletions(&self) {
+        let options = self.options_snapshot();
+        // The prune is destructive: it only runs for a non-dry-run that the user confirmed.
+        if options.dry_run || !options.sync_delete_confirmed {
+            return;
+        }
+        let items = {
+            let mut guard = self
+                .sync_items
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if items.is_empty() || self.cancel_requested.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // Key expected files and directories case-insensitively without extended-path prefix so
+        // NTFS case preservation (e.g. `Report.TXT` vs `report.txt`) can never misclassify a just-
+        // copied file as an orphan and delete it.
+        let mut expected_files = HashSet::new();
+        let mut expected_dirs = HashSet::new();
+        let mut dest_roots: Vec<String> = Vec::new();
+        let mut dest_root_keys = HashSet::new();
+
+        for item in &items {
+            if is_remote_url(&item.destination) {
+                continue;
+            }
+            let norm = crate::core::path_utils::normalize_path(&item.destination, false);
+            let key = canonical_path_key(&norm);
+            if item.is_directory {
+                expected_dirs.insert(key.clone());
+                // Only a *directory* item names a destination tree this run owns. A file item's
+                // parent is merely where that one file lands, so adding it here made a single-file
+                // Sync sweep every orphan in its destination folder (t9 finding).
+                if dest_root_keys.insert(key) {
+                    dest_roots.push(norm);
+                }
+            } else {
+                expected_files.insert(key);
+                let parent = get_parent_directory(&norm);
+                if !parent.is_empty() {
+                    expected_dirs.insert(canonical_path_key(&parent));
+                }
+            }
+        }
+
+        for root in dest_roots {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                return;
+            }
+            if is_remote_url(&root) || !directory_exists(&root) {
+                continue;
+            }
+            let mut dest_scanned = Vec::new();
+            let mut scan_id = 0u64;
+            let mut scan_issues = Vec::new();
+            // `large_fetch` is honoured for the engine's own directory enumeration (sync delete).
+            let _ = crate::core::path_utils::scan_directory_with_policy_and_progress_large_fetch(
+                &root,
+                "",
+                JobKind::Copy,
+                SymlinkPolicy::Skip,
+                &mut dest_scanned,
+                &mut scan_id,
+                Some(&self.cancel_requested),
+                &mut scan_issues,
+                None,
+                options.large_fetch,
+            );
+
+            // Delete orphan files
+            for orphan in &dest_scanned {
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                let norm = crate::core::path_utils::normalize_path(&orphan.source, false);
+                if !orphan.is_directory {
+                    if !expected_files.contains(&canonical_path_key(&norm)) {
+                        let extended = to_extended_path(&norm);
+                        let _ = secure_delete_file(&extended, options.wipe_and_delete, options.nsa_wipe);
+                    }
+                }
+            }
+            // Delete orphan directories (leaves first)
+            for orphan in dest_scanned.iter().rev() {
+                if self.cancel_requested.load(Ordering::SeqCst) {
+                    return;
+                }
+                let norm = crate::core::path_utils::normalize_path(&orphan.source, false);
+                if orphan.is_directory {
+                    if !expected_dirs.contains(&canonical_path_key(&norm)) {
+                        let extended = to_extended_path(&norm);
+                        let wide = to_wide(&extended);
+                        let _ = unsafe { RemoveDirectoryW(wide_ptr(&wide)) };
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_completion(&self) {
+        if self.completion_committed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        self.is_running.store(false, Ordering::SeqCst);
+        self.finalize_directory_moves();
+        self.finalize_sync_deletions();
+
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            self.mark_queued_items_cancelled();
+            self.state_machine.transition_to(EngineState::Cancelled);
+        } else if self.stop_on_error.load(Ordering::SeqCst) {
+            // NonStop off: everything still queued was skipped after the first failure.
+            self.mark_queued_items_skipped();
+            self.state_machine.transition_to(EngineState::Failed);
+        } else if self.failed_files.load(Ordering::SeqCst) > 0
+            && self.completed_files.load(Ordering::SeqCst) == 0
+        {
+            self.state_machine.transition_to(EngineState::Failed);
+        } else {
+            self.state_machine.transition_to(EngineState::Completed);
+            // Clean completion with zero failures: remove the crash-safe resume journal.
+            if self.failed_files.load(Ordering::SeqCst) == 0 {
+                if let Ok(mut guard) = self.resume_journal.lock() {
+                    if let Some(journal) = guard.take() {
+                        let _ = journal.finish_and_remove();
+                    }
+                }
+            }
+        }
+
+        crate::platform::console::log_event(
+            "ENGINE",
+            &format!(
+                "Transfer finished: completed={} files ({} bytes), failed={}, skipped={}",
+                self.completed_files.load(Ordering::SeqCst),
+                self.completed_bytes.load(Ordering::SeqCst),
+                self.failed_files.load(Ordering::SeqCst),
+                self.skipped_files.load(Ordering::SeqCst),
+            ),
+        );
+
+        self.trigger_progress(true, 0, "", 0, 0);
+    }
+
+    fn reset_for_start(&self, items: &[JobItem]) {
+        // Bump generation before opening a new run so any leftover cancel-sweep thread exits.
+        self.run_generation.fetch_add(1, Ordering::SeqCst);
+        // clear() resets a previous cancel/shutdown/seal (P0-1).
+        self.queue.clear();
+        self.completion_committed.store(false, Ordering::SeqCst);
+        self.known_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.directory_moves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.worker_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.leaf_directory_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.streamed_hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        self.total_files.store(items.len() as u64, Ordering::SeqCst);
+        self.completed_files.store(0, Ordering::SeqCst);
+        self.failed_files.store(0, Ordering::SeqCst);
+        self.skipped_files.store(0, Ordering::SeqCst);
+        self.completed_bytes.store(0, Ordering::SeqCst);
+        let total_bytes: u64 = items.iter().map(|item| item.size).sum();
+        self.total_bytes.store(total_bytes, Ordering::SeqCst);
+
+        self.speed_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.last_progress_report_ns
+            .store(-PROGRESS_THROTTLE_NS, Ordering::Relaxed);
+        self.reporting_progress.store(false, Ordering::SeqCst);
+    }
+
+    fn compute_leaf_directories(&self, items: &[JobItem]) {
+        let mut directory_ids_by_key: HashMap<String, u64> = HashMap::new();
+        for item in items {
+            if item.is_directory {
+                directory_ids_by_key.insert(canonical_path_key(&item.source), item.id);
+            }
+        }
+
+        let mut non_leaf_directory_ids: HashSet<u64> = HashSet::new();
+        for item in items {
+            let key = canonical_path_key(&item.source);
+            let mut separator = key.rfind(|character| character == '\\' || character == '/');
+            while let Some(position) = separator {
+                if position == 0 {
+                    break;
+                }
+                let parent_key = &key[..position];
+                if let Some(found) = directory_ids_by_key.get(parent_key) {
+                    non_leaf_directory_ids.insert(*found);
+                }
+                separator = parent_key.rfind(|character| character == '\\' || character == '/');
+            }
+        }
+
+        let mut leaf_ids = self
+            .leaf_directory_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        leaf_ids.clear();
+        for (_, id) in directory_ids_by_key.iter() {
+            if !non_leaf_directory_ids.contains(id) {
+                leaf_ids.insert(*id);
+            }
+        }
+    }
+}
+
+/// CopyEngine ??owning facade over the shared engine state.
+pub struct CopyEngine {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    worker_ids: Vec<ThreadId>,
+}
+
+impl CopyEngine {
+    /// Creates an idle engine with valid pause and start-gate events.
+    pub fn new() -> Self {
+        let pause_event = create_manual_reset_event(true);
+        let start_gate_event = create_manual_reset_event(false);
+        Self {
+            shared: Arc::new(Shared {
+                queue: JobQueue::new(),
+                state_machine: StateMachineHarness::new(),
+                pause_event,
+                start_gate_event,
+                start_gate_open: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                run_generation: AtomicU64::new(0),
+                non_stop_mode: AtomicBool::new(false),
+                stop_on_error: AtomicBool::new(false),
+                is_paused: AtomicBool::new(false),
+                is_running: AtomicBool::new(false),
+                completion_committed: AtomicBool::new(false),
+                cancel_sweep_active: AtomicBool::new(false),
+                active_workers: AtomicI32::new(0),
+                completion_pending: AtomicI32::new(0),
+                total_files: AtomicU64::new(0),
+                completed_files: AtomicU64::new(0),
+                failed_files: AtomicU64::new(0),
+                skipped_files: AtomicU64::new(0),
+                total_bytes: AtomicU64::new(0),
+                completed_bytes: AtomicU64::new(0),
+                options: Mutex::new(CopyOptions::default()),
+                worker_handles: Mutex::new(Vec::new()),
+                completion_mutex: Mutex::new(()),
+                completion_cv: Condvar::new(),
+                directory_moves: Mutex::new(Vec::new()),
+                sync_items: Mutex::new(Vec::new()),
+                leaf_directory_ids: Mutex::new(HashSet::new()),
+                known_directories: Mutex::new(HashSet::new()),
+                speed_samples: Mutex::new(VecDeque::new()),
+                callbacks: Mutex::new(Callbacks::default()),
+                reporting_progress: AtomicBool::new(false),
+                last_progress_report_ns: AtomicI64::new(0),
+                clock_origin: Instant::now(),
+                hardlink_map: Mutex::new(std::collections::HashMap::new()),
+                hardlink_cv: Condvar::new(),
+                streamed_hashes: Mutex::new(HashMap::new()),
+                transfer_log: Mutex::new(None),
+                resume_journal: Mutex::new(None),
+                undo_log: Mutex::new(None),
+                rate_limiter: Arc::new(crate::core::rate_limiter::TokenBucketRateLimiter::new(0)),
+                drive_queue_locks: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                test_pause_on_next_progress: AtomicBool::new(false),
+                #[cfg(test)]
+                test_cancel_on_next_progress: AtomicBool::new(false),
+            }),
+            workers: Vec::new(),
+            worker_ids: Vec::new(),
+        }
+    }
+
+    /// Enqueues `items` and starts the worker pool with `options`.
+    ///
+    /// Returns false when the options are invalid, the item list is empty, or the worker pool
+    /// could not be created. A failed start leaves the engine reusable (Idle).
+    ///
+    /// Port of `CopyEngine::Start`.
+    pub fn start(&mut self, items: &[JobItem], options: &CopyOptions) -> bool {
+        if items.is_empty() || self.shared.is_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !self.shared.pause_event.is_valid() || !self.shared.start_gate_event.is_valid() {
+            return false;
+        }
+        if !self.join_workers() {
+            return false;
+        }
+
+        self.shared.state_machine.reset();
+        self.shared
+            .rate_limiter
+            .set_limit_bps(options.speed_limit_bytes_per_sec);
+        self.shared.rate_limiter.reset();
+        self.shared.cancel_requested.store(false, Ordering::SeqCst);
+        self.shared.non_stop_mode.store(options.non_stop, Ordering::SeqCst);
+        self.shared.stop_on_error.store(false, Ordering::SeqCst);
+        self.shared.is_paused.store(false, Ordering::SeqCst);
+        // Reap crash-left relay staging files (`.part`) before a new run. Once per process is
+        // enough; the age threshold keeps a concurrent transfer's live staging file intact.
+        static STAGING_SWEEP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        STAGING_SWEEP.get_or_init(|| {
+            let _ = crate::core::relay::reap_stale_staging_files(
+                &crate::core::relay::relay_staging_directory(),
+                crate::core::relay::STAGING_REAP_MIN_AGE,
+            );
+        });
+        if self.shared.pause_event.is_valid() {
+            let _ = unsafe { SetEvent(self.shared.pause_event.get()) };
+        }
+
+        // Feature #1 (Crash-Safe Resume Journal): if configured, load any prior checkpoints and
+        // skip already-completed items whose destination still matches on disk.
+        let filtered_items: Vec<JobItem>;
+        let active_items: &[JobItem] = if let Some(ref journal_path) = options.resume_journal_path {
+            if !journal_path.trim().is_empty() {
+                match crate::core::journal::ResumeJournal::open_or_create(journal_path) {
+                    Ok(journal) => {
+                        let (remaining, skipped_from_journal) = journal.filter_remaining(items);
+                        filtered_items = remaining;
+                        if filtered_items.is_empty() {
+                            // Every item in this run was already completed in a prior session.
+                            self.shared.reset_for_start(items);
+                            self.shared
+                                .skipped_files
+                                .store(skipped_from_journal as u64, Ordering::SeqCst);
+                            let _ = journal.finish_and_remove();
+                            self.shared.state_machine.transition_to(EngineState::Completed);
+                            self.shared.trigger_progress(true, 0, "", 0, 0);
+                            return true;
+                        }
+                        *self
+                            .shared
+                            .resume_journal
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                        &filtered_items
+                    }
+                    Err(_) => items,
+                }
+            } else {
+                items
+            }
+        } else {
+            *self
+                .shared
+                .resume_journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            items
+        };
+
+        // Feature #5 (Undo / Rollback Transaction Log): open a fresh undo log when configured.
+        *self
+            .shared
+            .undo_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = options
+            .undo_log_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| crate::core::undo::UndoLog::create(p).ok());
+
+        self.shared.reset_for_start(active_items);
+        *self
+            .shared
+            .options
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = options.clone();
+        // UI-free file log writer: honours file_log_enabled/error_log/log_path/verbosity/history.
+        let log_config = crate::core::transfer_log::TransferLogConfig::from_options(options);
+        *self
+            .shared
+            .transfer_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            crate::core::transfer_log::TransferLog::open(log_config);
+        // `estimate_mode`: pre-scan only top-level non-nested source roots so pre-expanded child
+        // items are never re-scanned O(depth) times.
+        if options.estimate_mode {
+            let mut dir_keys: HashSet<String> = HashSet::new();
+            for item in items {
+                if item.is_directory && !is_remote_url(&item.source) {
+                    dir_keys.insert(canonical_path_key(&item.source));
+                }
+            }
+            let mut roots: Vec<String> = Vec::new();
+            let mut seen_roots: HashSet<String> = HashSet::new();
+            for item in items {
+                if is_remote_url(&item.source) {
+                    continue;
+                }
+                let key = canonical_path_key(&item.source);
+                // Skip items whose ancestor directory is already in this batch.
+                let mut covered = false;
+                let mut sep = key.rfind('\\');
+                while let Some(pos) = sep {
+                    if pos == 0 {
+                        break;
+                    }
+                    let ancestor = &key[..pos];
+                    if dir_keys.contains(ancestor) {
+                        covered = true;
+                        break;
+                    }
+                    sep = ancestor.rfind('\\');
+                }
+                if !covered && seen_roots.insert(key) {
+                    roots.push(item.source.clone());
+                }
+            }
+            let estimate = crate::core::path_utils::estimate_paths(
+                &roots,
+                options.large_fetch,
+                Some(&self.shared.cancel_requested),
+            );
+            let current_files = self.shared.total_files.load(Ordering::SeqCst);
+            let current_bytes = self.shared.total_bytes.load(Ordering::SeqCst);
+            self.shared
+                .total_files
+                .store(current_files.max(estimate.files), Ordering::SeqCst);
+            self.shared
+                .total_bytes
+                .store(current_bytes.max(estimate.bytes), Ordering::SeqCst);
+        }
+        self.shared.compute_leaf_directories(items);
+        self.shared
+            .drive_queue_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        {
+            let mut sync_guard = self.shared.sync_items.lock().unwrap_or_else(|p| p.into_inner());
+            sync_guard.clear();
+            if options.transfer_mode.is_sync() {
+                sync_guard.extend_from_slice(items);
+            }
+        }
+        if options.transfer_mode.is_sync() && options.sync_delete_first && !options.dry_run {
+            // Destructive pruning needs the user's confirmation. An unattended run (scheduled job,
+            // `/job=` start) has no dialog, so the caller cannot set this flag; skipping the prune
+            // is the only safe answer — silently deleting destination files without any consent
+            // was the t9 finding.
+            if options.sync_delete_confirmed {
+                self.shared.finalize_sync_deletions();
+            } else {
+                crate::platform::console::log_event(
+                    "Engine",
+                    "Sync delete first skipped: this run has no confirmation (unattended), so the \
+                     destination was not pruned.",
+                );
+                record_failure_detail(
+                    "sync-delete",
+                    "Sync delete first was skipped: destination pruning needs confirmation and \
+                     this run is unattended.",
+                );
+            }
+        }
+
+        crate::platform::console::log_event(
+            "ENGINE",
+            &format!(
+                "Transfer started: items={}, mode={:?}, workers={}, verify={} ({}), compute={}",
+                items.len(),
+                options.transfer_mode,
+                options.workers,
+                options.verify,
+                options.hash_algo.key(),
+                crate::platform::gpu_compute::compute_mode().as_str(),
+            ),
+        );
+
+        // Note: `prevent_sleep` sets `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
+        // on each worker thread inside `worker_thread_loop` and clears it on worker exit, so the
+        // owner/UI thread never leaks an `ES_SYSTEM_REQUIRED` state after the run completes.
+        self.shared
+            .hardlink_map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let topo_cfg = crate::platform::topology::TopologyConfig {
+            parallel_drives: options.parallel_drives.clone(),
+            drive_groups: options.drive_groups.clone(),
+            unc_policy: options.unc_policy,
+        };
+        let should_serialize = !items.is_empty()
+            && crate::platform::topology::should_serialize(
+                options.hdd_mode,
+                &items[0].source,
+                &items[0].destination,
+                &topo_cfg,
+            );
+
+        self.shared.queue.push_batch(active_items);
+        self.shared.queue.seal();
+
+        // Two-phase start: keep the gate closed until every worker thread exists.
+        self.shared.start_gate_open.store(false, Ordering::Release);
+        if self.shared.start_gate_event.is_valid() {
+            let _ = unsafe { ResetEvent(self.shared.start_gate_event.get()) };
+        }
+
+        self.shared.state_machine.transition_to(EngineState::Queued);
+
+        let worker_count = if should_serialize {
+            1
+        } else {
+            let mut count = options.effective_workers();
+            if options.hdd_mode == crate::platform::topology::HddMode::Auto && !items.is_empty() {
+                let src = &items[0].source;
+                let dst = &items[0].destination;
+                let parallel = crate::platform::topology::parse_letters(&options.parallel_drives);
+                let forced_parallel = [src.as_str(), dst.as_str()]
+                    .iter()
+                    .filter_map(|p| crate::platform::topology::extract_drive_letter(p))
+                    .any(|letter| parallel.contains(&letter));
+                if !forced_parallel {
+                    let src_removable = crate::core::fs_extra::is_removable_drive(src);
+                    let dst_removable = crate::core::fs_extra::is_removable_drive(dst);
+                    if src_removable && dst_removable {
+                        count = 1;
+                    } else if src_removable || dst_removable {
+                        // Single-channel SD/USB flash controllers thrash heavily under >2 concurrent readers/writers.
+                        count = count.min(2);
+                    }
+                    if crate::core::fs_extra::is_network_drive_or_unc(src)
+                        || crate::core::fs_extra::is_network_drive_or_unc(dst)
+                    {
+                        // Cap concurrent SMB/UNC streams so 32 workers do not saturate a single SMB session.
+                        count = count.min(4);
+                    }
+                }
+            }
+            count
+        };
+        self.shared
+            .active_workers
+            .store(worker_count as i32, Ordering::SeqCst);
+        self.shared.is_running.store(true, Ordering::SeqCst);
+
+        let mut launch_failed = false;
+        for _ in 0..worker_count {
+            let shared = Arc::clone(&self.shared);
+            match thread::Builder::new()
+                .name("supercopy-worker".to_owned())
+                .spawn(move || worker_thread_loop(shared))
+            {
+                Ok(handle) => {
+                    self.worker_ids.push(handle.thread().id());
+                    self.workers.push(handle);
+                }
+                Err(_) => {
+                    launch_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if launch_failed {
+            self.rollback_failed_start();
+            return false;
+        }
+
+        // The pool is complete and the queue is sealed: publish Copying, then open the gate.
+        self.shared
+            .state_machine
+            .transition_to(EngineState::Copying);
+        self.shared.start_gate_open.store(true, Ordering::Release);
+        if self.shared.start_gate_event.is_valid() {
+            let _ = unsafe { SetEvent(self.shared.start_gate_event.get()) };
+        }
+
+        self.shared.trigger_progress(true, 0, "", 0, 0);
+        true
+    }
+
+    /// Pauses every worker before its next chunk.
+    ///
+    /// Port of `CopyEngine::Pause`.
+    pub fn pause(&self) {
+        crate::platform::console::log_event("ENGINE", "Transfer paused by user.");
+        self.shared.pause_internal();
+    }
+
+    /// Resumes paused workers.
+    ///
+    /// Port of `CopyEngine::Resume`.
+    pub fn resume(&self) {
+        crate::platform::console::log_event("ENGINE", "Transfer resumed by user.");
+        self.shared.resume_internal();
+    }
+
+    /// Updates the global speed cap live (bytes/sec; `0` = unlimited) for in-flight workers.
+    pub fn set_speed_limit(&self, bytes_per_sec: u64) {
+        crate::platform::console::log_event(
+            "ENGINE",
+            &format!("Speed limit updated: {} bytes/sec", bytes_per_sec),
+        );
+        self.shared.rate_limiter.set_limit_bps(bytes_per_sec);
+        if let Ok(mut opts) = self.shared.options.lock() {
+            opts.speed_limit_bytes_per_sec = bytes_per_sec;
+        }
+    }
+
+    /// Returns the active global speed cap in bytes/sec (`0` = unlimited).
+    pub fn speed_limit(&self) -> u64 {
+        self.shared.rate_limiter.limit_bps()
+    }
+
+    /// Returns a handle to the shared live rate limiter.
+    pub fn rate_limiter(&self) -> Arc<crate::core::rate_limiter::TokenBucketRateLimiter> {
+        Arc::clone(&self.shared.rate_limiter)
+    }
+
+    /// Requests cancellation and aborts in-flight synchronous I/O.
+    ///
+    /// Port of `CopyEngine::Cancel`.
+    pub fn cancel(&self) {
+        crate::platform::console::log_event("ENGINE", "Transfer cancellation requested.");
+        self.shared.cancel();
+        self.shared.spawn_cancel_sweep();
+    }
+
+    /// Blocking join of every worker (owner/UI thread only).
+    ///
+    /// Port of `CopyEngine::Wait`.
+    pub fn wait(&mut self) {
+        if !self.join_workers_with_cancel_sweep() {
+            // Called from a worker callback: not all workers could be joined, so do not commit a
+            // terminal state here (P2-29).
+            return;
+        }
+        self.shared.commit_completion();
+    }
+
+    /// Joins every worker up to `timeout`; returns false on timeout (the run stays alive, so the
+    /// caller must cancel and call `wait`/`wait_for` again).
+    ///
+    /// Port of `CopyEngine::WaitFor`.
+    pub fn wait_for(&mut self, timeout: Duration) -> bool {
+        if self.is_worker_thread() {
+            return false;
+        }
+
+        let deadline = Instant::now() + timeout;
+        while self.shared.active_workers.load(Ordering::SeqCst) != 0
+            || self.shared.completion_pending.load(Ordering::SeqCst) != 0
+        {
+            if self.shared.cancel_requested.load(Ordering::SeqCst) {
+                self.shared.abort_in_flight_io();
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let slice = remaining.min(Duration::from_millis(50));
+            let guard = self
+                .shared
+                .completion_mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = self
+                .shared
+                .completion_cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
+        if !self.join_workers_with_cancel_sweep() {
+            return false;
+        }
+        self.shared.commit_completion();
+        true
+    }
+
+    /// True while workers exist for a run.
+    pub fn is_running(&self) -> bool {
+        self.shared.is_running.load(Ordering::SeqCst)
+    }
+
+    /// True while the engine is paused.
+    pub fn is_paused(&self) -> bool {
+        self.shared.is_paused.load(Ordering::SeqCst)
+    }
+
+    /// True once cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    /// Current lifecycle state.
+    pub fn state(&self) -> EngineState {
+        self.shared.state_machine.current_state()
+    }
+
+    /// Snapshot of the aggregate progress counters.
+    pub fn progress(&self) -> CopyProgress {
+        self.shared.progress()
+    }
+
+    /// Installs (or clears) the throttled progress callback.
+    pub fn set_progress_callback(&mut self, callback: Option<ProgressCallback>) {
+        self.shared.lock_callbacks().progress = callback;
+    }
+
+    /// Installs (or clears) the per-item status callback.
+    pub fn set_item_status_callback(&mut self, callback: Option<ItemStatusCallback>) {
+        self.shared.lock_callbacks().item_status = callback;
+    }
+
+    /// Installs (or clears) the conflict callback (required for [`ConflictPolicy::Ask`]).
+    pub fn set_conflict_callback(&mut self, callback: Option<ConflictCallback>) {
+        self.shared.lock_callbacks().conflict = callback;
+    }
+
+    /// Installs (or clears) the engine state transition callback. The callback is wrapped so a
+    /// panic can never escape into the engine (port of `SetStateChangeCallback`'s safe wrapper).
+    pub fn set_state_change_callback(&mut self, callback: Option<StateChangeCallback>) {
+        match callback {
+            None => self.shared.state_machine.set_state_change_callback(None),
+            Some(callback) => {
+                let safe_callback: StateChangeCallback = Arc::new(move |old_state, new_state| {
+                    let _ = catch_unwind(AssertUnwindSafe(|| callback(old_state, new_state)));
+                });
+                self.shared
+                    .state_machine
+                    .set_state_change_callback(Some(safe_callback));
+            }
+        }
+    }
+
+    /// Test-only: requests Pause from the first streaming chunk (deterministic barrier).
+    #[cfg(test)]
+    pub(crate) fn arm_test_pause_on_progress(&mut self) {
+        self.shared
+            .test_pause_on_next_progress
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Test-only: requests Cancel from the first streaming chunk (deterministic barrier).
+    #[cfg(test)]
+    pub(crate) fn arm_test_cancel_on_progress(&mut self) {
+        self.shared
+            .test_cancel_on_next_progress
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn is_worker_thread(&self) -> bool {
+        let current = thread::current().id();
+        self.worker_ids.contains(&current)
+    }
+
+    fn join_workers(&mut self) -> bool {
+        // A callback invoked on a worker thread must never join itself (P2-5/P2-29).
+        if self.is_worker_thread() {
+            return false;
+        }
+        let workers = std::mem::take(&mut self.workers);
+        self.worker_ids.clear();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        true
+    }
+
+    fn join_workers_with_cancel_sweep(&mut self) -> bool {
+        if self.is_worker_thread() {
+            return false;
+        }
+        if self.shared.cancel_requested.load(Ordering::SeqCst) {
+            // Keep aborting synchronous I/O while any worker is alive, including the completion
+            // phase so a hung RemoveDirectoryW stays abortable (P2-23/P2-41).
+            while self.shared.active_workers.load(Ordering::SeqCst) > 0
+                || self.shared.completion_pending.load(Ordering::SeqCst) > 0
+            {
+                self.shared.abort_in_flight_io();
+                let guard = self
+                    .shared
+                    .completion_mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = self
+                    .shared
+                    .completion_cv
+                    .wait_timeout(guard, Duration::from_millis(50))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        self.join_workers()
+    }
+
+    fn rollback_failed_start(&mut self) {
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        // Open the start gate in ABORT mode: workers that are still waiting for the full pool
+        // exit without touching the queue, callbacks or counters (P2-39/P2-40).
+        self.shared.start_gate_open.store(false, Ordering::Release);
+        if self.shared.start_gate_event.is_valid() {
+            let _ = unsafe { SetEvent(self.shared.start_gate_event.get()) };
+        }
+        self.shared.cancel_requested.store(true, Ordering::SeqCst);
+        if self.shared.pause_event.is_valid() {
+            let _ = unsafe { SetEvent(self.shared.pause_event.get()) };
+        }
+        self.shared.queue.shutdown();
+        self.shared.abort_in_flight_io();
+
+        let workers = std::mem::take(&mut self.workers);
+        self.worker_ids.clear();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        self.shared.active_workers.store(0, Ordering::SeqCst);
+        self.shared.completion_pending.store(0, Ordering::SeqCst);
+
+        // Reset every counter: GetProgress() must not expose a partial run after a failed Start.
+        self.shared.total_files.store(0, Ordering::SeqCst);
+        self.shared.completed_files.store(0, Ordering::SeqCst);
+        self.shared.failed_files.store(0, Ordering::SeqCst);
+        self.shared.skipped_files.store(0, Ordering::SeqCst);
+        self.shared.total_bytes.store(0, Ordering::SeqCst);
+        self.shared.completed_bytes.store(0, Ordering::SeqCst);
+        self.shared
+            .last_progress_report_ns
+            .store(0, Ordering::Relaxed);
+        self.shared
+            .speed_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared
+            .worker_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared
+            .directory_moves
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared
+            .known_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared.completion_committed.store(false, Ordering::SeqCst);
+
+        self.shared.is_running.store(false, Ordering::SeqCst);
+        self.shared.is_paused.store(false, Ordering::SeqCst);
+        self.shared.cancel_requested.store(false, Ordering::SeqCst);
+        self.shared.state_machine.reset();
+
+        // Give the still-queued items a terminal Cancelled status so UI rows cannot stay Queued.
+        let dropped = self.shared.queue.drain();
+        self.shared.queue.clear();
+        for mut item in dropped {
+            item.state = ItemState::Cancelled;
+            self.shared.notify_item_status(&item);
+        }
+    }
+}
+
+impl Default for CopyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CopyEngine {
+    fn drop(&mut self) {
+        // Stop invoking user callbacks before tearing the run down: their captures may already be
+        // destroyed at this point (P2-4).
+        {
+            let mut callbacks = self.shared.lock_callbacks();
+            callbacks.progress = None;
+            callbacks.item_status = None;
+            callbacks.conflict = None;
+        }
+        self.shared.state_machine.set_state_change_callback(None);
+
+        self.cancel();
+        self.wait();
+    }
+}
+
+/// Worker thread body: runs the whole run under one catch fence so an internal panic can never
+/// leave `active_workers` above zero (which would deadlock `Wait`).
+fn worker_thread_loop(shared: Arc<Shared>) {
+    let mut gate_opened = false;
+
+    // Duplicate our thread handle so Cancel() can abort a blocking ReadFile/WriteFile with
+    // CancelSynchronousIo instead of hanging forever (P1-5).
+    let mut thread_handle = HANDLE(std::ptr::null_mut());
+    // SAFETY: the source/target process handles are pseudo-handles and `thread_handle` is a valid
+    // out-parameter.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut thread_handle,
+            THREAD_TERMINATE.0,
+            BOOL(0),
+            DUPLICATE_SAME_ACCESS,
+        )
+    }
+    .is_ok();
+    let registered_raw = if duplicated {
+        let handle = thread_handle;
+        shared
+            .worker_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(ScopedHandle::new(handle));
+        Some(handle)
+    } else {
+        None
+    };
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // Two-phase start gate: wait until Start() created the full pool and sealed the queue.
+        if shared.start_gate_event.is_valid() {
+            // SAFETY: the event handle is valid.
+            let wait_result =
+                unsafe { WaitForSingleObject(shared.start_gate_event.get(), INFINITE) };
+            gate_opened =
+                wait_result == WAIT_OBJECT_0 && shared.start_gate_open.load(Ordering::Acquire);
+        }
+
+        if gate_opened {
+            let options = shared.options_snapshot();
+            if options.prevent_sleep {
+                unsafe {
+                    let _ = SetThreadExecutionState(
+                        EXECUTION_STATE(ES_CONTINUOUS.0 | ES_SYSTEM_REQUIRED.0),
+                    );
+                }
+            }
+            if options.low_io {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                OVERLAPPED_IO_COUNTERS
+                    .low_io_threads
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            match options.cpu_affinity {
+                crate::core::types::CpuAffinity::OneCpu => {
+                    if pin_worker_thread(0) {
+                        OVERLAPPED_IO_COUNTERS
+                            .affinity_threads
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                crate::core::types::CpuAffinity::SeparateCpu => {
+                    static WORKER_COUNTER: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let idx = WORKER_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    if pin_worker_thread(idx) {
+                        OVERLAPPED_IO_COUNTERS
+                            .affinity_threads
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                crate::core::types::CpuAffinity::None => {}
+            }
+            // One documented helper decides buffer vs I/O-unit precedence (see
+            // `CopyOptions::io_chunk_bytes`); never allocate from the raw fields here.
+            let mut buffer = vec![0u8; options.io_chunk_bytes()];
+
+            while !shared.cancel_requested.load(Ordering::SeqCst) {
+                let Some(item) = shared.queue.pop(&shared.cancel_requested) else {
+                    break;
+                };
+                if shared.cancel_requested.load(Ordering::SeqCst) {
+                    break;
+                }
+                let drive_lock = options
+                    .disk_aware_queue
+                    .then(|| shared.drive_queue_mutex(&item.destination));
+                let _drive_guard = drive_lock
+                    .as_ref()
+                    .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+                shared.process_item(item, &mut buffer, &options);
+            }
+        }
+    }));
+
+    // Announce the completion phase before the active counter reaches zero, so the cancel sweep
+    // keeps aborting (P2-41); the sweep stops once every worker has left this phase.
+    shared.completion_pending.fetch_add(1, Ordering::AcqRel);
+    if gate_opened && shared.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+        shared.commit_completion();
+    }
+    shared.completion_pending.fetch_sub(1, Ordering::AcqRel);
+
+    // Unregister the CancelSynchronousIo handle only after commit completion (P2-41).
+    if let Some(raw) = registered_raw {
+        let mut handles = shared
+            .worker_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = handles.iter().position(|handle| handle.get() == raw) {
+            let handle = handles.remove(position);
+            drop(handle); // closes the duplicated thread handle
+        }
+    }
+
+    // Always clear any per-thread sleep prevention set on this worker before exit.
+    unsafe {
+        let _ = SetThreadExecutionState(ES_CONTINUOUS);
+    }
+
+    // Wake bounded WaitFor() callers.
+    drop(
+        shared
+            .completion_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    shared.completion_cv.notify_all();
+}
+
+/// CPUs the process may actually run on, as a mask (`0` when the query failed).
+fn process_affinity_mask() -> usize {
+    let mut process_mask = 0usize;
+    let mut system_mask = 0usize;
+    // SAFETY: both out-parameters are valid and the process pseudo-handle needs no closing.
+    let ok = unsafe {
+        windows::Win32::System::Threading::GetProcessAffinityMask(
+            GetCurrentProcess(),
+            &mut process_mask,
+            &mut system_mask,
+        )
+    }
+    .is_ok();
+    if ok && process_mask != 0 {
+        process_mask
+    } else {
+        0
+    }
+}
+
+/// Pins the calling thread to the `index`-th CPU the process may use.
+///
+/// Returns `false` when the OS refused the mask (a hand-edited setting or a restricted job
+/// object): the caller must then **not** count the pin, because reporting a pin that did not
+/// happen is exactly the kind of dishonest statistic this engine avoids. The previous
+/// implementation also indexed CPUs up to 63 regardless of how many existed.
+fn pin_worker_thread(index: usize) -> bool {
+    let mask = process_affinity_mask();
+    let candidates: Vec<usize> = (0..usize::BITS as usize)
+        .filter(|bit| mask != 0 && (mask & (1usize << bit)) != 0)
+        .collect();
+    let cpu = if candidates.is_empty() {
+        // Fall back to the OS-visible CPU count when the mask query is unavailable.
+        let count = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        index % count.max(1)
+    } else {
+        candidates[index % candidates.len()]
+    };
+    if cpu >= usize::BITS as usize {
+        return false;
+    }
+    // SAFETY: pinning the calling thread needs no other precondition; a zero return means the
+    // OS rejected the mask and nothing changed.
+    unsafe {
+        windows::Win32::System::Threading::SetThreadAffinityMask(
+            GetCurrentThread(),
+            1usize << cpu,
+        ) != 0
+    }
+}
+
+fn create_manual_reset_event(initial_state: bool) -> ScopedHandle {
+    // SAFETY: no preconditions; the event has no name and no security attributes.
+    unsafe {
+        CreateEventW(
+            None,
+            BOOL(1),
+            BOOL(if initial_state { 1 } else { 0 }),
+            PCWSTR::null(),
+        )
+    }
+    .ok()
+    .map(ScopedHandle::new)
+    .unwrap_or_default()
+}
+
+fn last_error_code_local() -> u32 {
+    // SAFETY: GetLastError has no preconditions.
+    unsafe { GetLastError().0 }
+}
+
+fn make_staging_path(destination_extended: &str) -> String {
+    format!(
+        "{destination_extended}.supercopy_tmp_{}_{}",
+        // SAFETY: GetCurrentProcessId has no preconditions.
+        unsafe { GetCurrentProcessId() },
+        STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn secure_delete_file(path_extended: &str, wipe: bool, nsa_wipe: bool) -> Result<(), u32> {
+    if path_extended.is_empty() {
+        return Ok(());
+    }
+    // Never open or wipe through a reparse point: a Move/Delete of a symlink or junction must
+    // remove only the link itself, never the link target (SymlinkPolicy Skip/CopyAsLink contract).
+    if is_reparse_point(path_extended) {
+        return delete_link_only(path_extended);
+    }
+    let wide = to_wide(path_extended);
+    if wipe && file_exists(path_extended) {
+        let size = get_file_size(path_extended);
+        if size > 0 {
+            clear_read_only(path_extended);
+            let handle = unsafe {
+                CreateFileW(
+                    wide_ptr(&wide),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_SEQUENTIAL_SCAN | windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH,
+                    HANDLE(std::ptr::null_mut()),
+                )
+            }
+            .map_err(|_| {
+                let err = last_error_code_local();
+                if err != 0 { err } else { ERROR_WRITE_FAULT.0 }
+            })?;
+            let scoped = ScopedHandle::new(handle);
+            let passes = if nsa_wipe { 3 } else { 1 };
+            let mut rng = if nsa_wipe { Some(crate::core::fs_extra::WipeRng::new()) } else { None };
+            let mut buffer = vec![0u8; 1024 * 1024];
+            for pass in 0..passes {
+                if unsafe { SetFilePointerEx(scoped.get(), 0, None, FILE_BEGIN) }.is_err() {
+                    let err = last_error_code_local();
+                    return Err(if err != 0 { err } else { ERROR_WRITE_FAULT.0 });
+                }
+                let is_random = nsa_wipe && (pass == 0 || pass == 1);
+                let mut remaining = size;
+                while remaining > 0 {
+                    let to_write = remaining.min(buffer.len() as u64) as u32;
+                    if is_random {
+                        if let Some(r) = rng.as_mut() {
+                            r.fill(&mut buffer[..to_write as usize]);
+                        }
+                    } else {
+                        buffer[..to_write as usize].fill(0);
+                    }
+                    let mut written = 0u32;
+                    let write_ok = unsafe {
+                        WriteFile(
+                            scoped.get(),
+                            Some(&buffer[..to_write as usize]),
+                            Some(&mut written),
+                            None,
+                        )
+                    };
+                    if write_ok.is_err() || written == 0 {
+                        let err = last_error_code_local();
+                        return Err(if err != 0 { err } else { ERROR_WRITE_FAULT.0 });
+                    }
+                    remaining -= written as u64;
+                }
+                let _ = unsafe { FlushFileBuffers(scoped.get()) };
+            }
+        }
+    }
+
+    remove_file_with_readonly_retry(path_extended)
+}
+
+fn remove_file_with_readonly_retry(path_extended: &str) -> Result<(), u32> {
+    if path_extended.is_empty() {
+        return Ok(());
+    }
+    let wide = to_wide(path_extended);
+    // SAFETY: the path is NUL-terminated.
+    if unsafe { DeleteFileW(wide_ptr(&wide)) }.is_ok() {
+        return Ok(());
+    }
+    let mut delete_error = last_error_code_local();
+    if delete_error == ERROR_FILE_NOT_FOUND.0 || delete_error == ERROR_PATH_NOT_FOUND.0 {
+        return Ok(());
+    }
+    if delete_error == ERROR_OPERATION_ABORTED.0 {
+        if unsafe { DeleteFileW(wide_ptr(&wide)) }.is_ok() {
+            return Ok(());
+        }
+        delete_error = last_error_code_local();
+    }
+
+    // Clear read-only / hidden / system attributes and retry with short backoff for transient
+    // AV / Explorer thumbnail locks (ERROR_SHARING_VIOLATION=32, LOCK_VIOLATION=33, ACCESS_DENIED=5).
+    const RETRY_DELAYS_MS: [u64; 5] = [20, 50, 100, 200, 400];
+    for (attempt, &delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
+        let attributes = unsafe { GetFileAttributesW(wide_ptr(&wide)) };
+        let clear_mask = FILE_ATTRIBUTE_READONLY.0 | 0x2u32 /* HIDDEN */ | 0x4u32 /* SYSTEM */;
+        if attributes != INVALID_FILE_ATTRIBUTES && (attributes & clear_mask) != 0 {
+            let cleared = attributes & !clear_mask;
+            let _ = unsafe {
+                SetFileAttributesW(wide_ptr(&wide), FILE_FLAGS_AND_ATTRIBUTES(cleared))
+            };
+        }
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        if unsafe { DeleteFileW(wide_ptr(&wide)) }.is_ok() {
+            return Ok(());
+        }
+        delete_error = last_error_code_local();
+        if delete_error == ERROR_FILE_NOT_FOUND.0 || delete_error == ERROR_PATH_NOT_FOUND.0 {
+            return Ok(());
+        }
+        if delete_error != 32 && delete_error != 33 && delete_error != ERROR_ACCESS_DENIED.0 {
+            break;
+        }
+    }
+    crate::platform::console::log_event(
+        "MOVE-ERROR",
+        &format!(
+            "刪除移動來源檔失敗 (err {}): {}",
+            delete_error, path_extended
+        ),
+    );
+    Err(if delete_error != 0 {
+        delete_error
+    } else {
+        ERROR_ACCESS_DENIED.0
+    })
+}
+
+fn is_directory_empty(path: &str) -> bool {
+    let pattern = combine_path(&to_extended_path(path), "*");
+    let wide = to_wide(&pattern);
+    let mut find_data = WIN32_FIND_DATAW::default();
+    // SAFETY: the pattern is NUL-terminated and `find_data` is a valid out-parameter.
+    let Ok(handle) = (unsafe { FindFirstFileW(wide_ptr(&wide), &mut find_data) }) else {
+        return false;
+    };
+    let handle = ScopedFindHandle::new(handle);
+    loop {
+        let name = from_wide(&find_data.cFileName);
+        if name != "." && name != ".." {
+            return false;
+        }
+        // SAFETY: the search handle is live and `find_data` is valid.
+        if unsafe { FindNextFileW(handle.get(), &mut find_data) }.is_err() {
+            break;
+        }
+    }
+    true
+}
+
+fn canonical_path_key(path: &str) -> String {
+    // Deliberately no NormalizePath()/GetFullPathNameW() here: this runs once per item (P2-27).
+    let mut key = strip_extended_prefix(path).replace('/', "\\");
+    while key.ends_with('\\') {
+        key.pop();
+    }
+    key.to_lowercase()
+}
+
+unsafe extern "system" fn copy_progress_stub(
+    _total_file_size: i64,
+    _total_bytes_transferred: i64,
+    _stream_size: i64,
+    _stream_bytes_transferred: i64,
+    _stream_number: u32,
+    _callback_reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    _source_file: HANDLE,
+    _destination_file: HANDLE,
+    data: *const core::ffi::c_void,
+) -> u32 {
+    if data.is_null() {
+        return PROGRESS_CONTINUE;
+    }
+    // SAFETY: the engine passes a pointer to its live `cancel_requested` flag.
+    let cancel_requested = unsafe { &*(data as *const AtomicBool) };
+    if cancel_requested.load(Ordering::SeqCst) {
+        PROGRESS_CANCEL
+    } else {
+        PROGRESS_CONTINUE
+    }
+}
+
+/// Computes the hash of the file at `path` using the requested algorithm.
+pub(crate) fn hash_file(path: &str, algo: crate::core::hash::HashAlgo) -> Result<Vec<u8>, u32> {
+    hash_file_opt_cancel(path, algo, None)
+}
+
+fn hash_file_cancellable(
+    path: &str,
+    algo: crate::core::hash::HashAlgo,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, u32> {
+    hash_file_opt_cancel(path, algo, Some(cancel))
+}
+
+fn hash_file_opt_cancel(
+    path: &str,
+    algo: crate::core::hash::HashAlgo,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, u32> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(ERROR_OPERATION_ABORTED.0);
+    }
+    let extended = to_extended_path(path);
+    let wide = to_wide(&extended);
+    // SAFETY: the path is NUL-terminated.
+    let handle = unsafe {
+        CreateFileW(
+            wide_ptr(&wide),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            HANDLE(std::ptr::null_mut()),
+        )
+    }
+    .map_err(|_| {
+        let error = last_error_code_local();
+        if error != 0 {
+            error
+        } else {
+            ERROR_READ_FAULT.0
+        }
+    })?;
+    let handle = ScopedHandle::new(handle);
+
+    let mut hasher = crate::core::hash::StreamHasher::new(algo);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(ERROR_OPERATION_ABORTED.0);
+        }
+        let mut bytes_read = 0u32;
+        // SAFETY: the handle is valid and the buffer is valid for the call.
+        if unsafe {
+            ReadFile(
+                handle.get(),
+                Some(buffer.as_mut_slice()),
+                Some(&mut bytes_read),
+                None,
+            )
+        }
+        .is_err()
+        {
+            let error = last_error_code_local();
+            return Err(if error != 0 {
+                error
+            } else {
+                ERROR_READ_FAULT.0
+            });
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read as usize]);
+    }
+    Ok(hasher.finish())
+}
+
+/// Computes the SHA-256 of the file at `path`. Public to the crate's tests; the engine uses it for
+/// optional post-copy verification (DESIGN.md §7.7).
+#[allow(dead_code)]
+pub(crate) fn sha256_file(path: &str) -> Result<[u8; 32], u32> {
+    let bytes = hash_file(path, crate::core::hash::HashAlgo::Sha256)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes[..32]);
+    Ok(out)
+}
+
+fn verify_file_checksum(
+    source_path: &str,
+    destination_path: &str,
+    algo: crate::core::hash::HashAlgo,
+) -> Result<Vec<u8>, u32> {
+    let source_hash = hash_file(source_path, algo)?;
+    let destination_hash = hash_file(destination_path, algo)?;
+    if crate::core::simd::compare_blocks_simd(&source_hash, &destination_hash).is_some() {
+        return Err(ERROR_CRC.0);
+    }
+    Ok(source_hash)
+}
+
+fn verify_file_checksum_cancellable(
+    source_path: &str,
+    destination_path: &str,
+    algo: crate::core::hash::HashAlgo,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, u32> {
+    let source_hash = hash_file_cancellable(source_path, algo, cancel)?;
+    let destination_hash = hash_file_cancellable(destination_path, algo, cancel)?;
+    if crate::core::simd::compare_blocks_simd(&source_hash, &destination_hash).is_some() {
+        return Err(ERROR_CRC.0);
+    }
+    Ok(source_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::crypto_hash::Sha256;
+    use crate::core::handle::test_support::TestDir;
+
+    fn write_pattern(path: &str, size: usize) {
+        let mut data = vec![0u8; size];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        std::fs::write(path, data).expect("write test file");
+    }
+
+    fn make_item(id: u64, source: &str, destination: &str, size: u64, kind: JobKind) -> JobItem {
+        JobItem {
+            id,
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            size,
+            kind,
+            ..JobItem::default()
+        }
+    }
+
+    #[test]
+    fn transport_success_after_cancel_is_cancelled_not_done() {
+        let engine = CopyEngine::new();
+        let shared: &Shared = &engine.shared;
+        let mut item = make_item(
+            1,
+            "sftp://nas/export/a.bin",
+            "C:\\local\\a.bin",
+            3,
+            JobKind::Move,
+        );
+        item.state = ItemState::Copying;
+        assert!(!shared.transport_result_after_cancel(&mut item, 3));
+        assert_eq!(item.state, ItemState::Copying);
+        engine.cancel();
+        assert!(shared.transport_result_after_cancel(&mut item, 3));
+        assert_eq!(item.state, ItemState::Cancelled);
+        assert_eq!(item.bytes_transferred, 3);
+        // A cancelled transfer must not be counted as a completed or failed file.
+        assert_eq!(shared.completed_files.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.failed_files.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn move_source_delete_failure_is_a_warning_not_a_swallow() {
+        let engine = CopyEngine::new();
+        let shared: &Shared = &engine.shared;
+        let mut item = make_item(
+            2,
+            "nfs://nas/export/a.bin",
+            "C:\\local\\a.bin",
+            3,
+            JobKind::Move,
+        );
+        item.state = ItemState::Done;
+        shared.warn_item(
+            &mut item,
+            "the Move source could not be deleted: permission denied".to_string(),
+        );
+        assert_eq!(item.state, ItemState::Done, "the transfer itself succeeded");
+        assert!(item.error_message.contains("Warning"), "{}", item.error_message);
+        assert!(item.error_message.contains("permission denied"));
+        shared.warn_item(&mut item, "second warning".to_string());
+        assert!(item.error_message.contains("second warning"));
+        assert_eq!(shared.failed_files.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        let empty = Sha256::new().finalize();
+        assert_eq!(
+            empty,
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        let digest = hasher.finalize();
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+    }
+
+    #[test]
+    fn small_file_copy_uses_fast_path_and_preserves_content() {
+        let temp = TestDir::new("engine_small");
+        let source = temp.join("small_source.bin");
+        let destination = temp.join("small_destination.bin");
+        write_pattern(&source, 4096);
+
+        let options = CopyOptions {
+            workers: 1,
+            small_file_bytes: 8192,
+            verify: false,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(1, &source, &destination, 4096, JobKind::Copy)],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert!(file_exists(&destination));
+        assert_eq!(get_file_size(&destination), 4096);
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&destination).expect("destination hash")
+        );
+    }
+
+    #[test]
+    fn large_file_copy_streams_and_verifies_sha256() {
+        let temp = TestDir::new("engine_large");
+        let source = temp.join("large_source.bin");
+        let destination = temp.join("large_destination.bin");
+        let size = 6 * 1024 * 1024;
+        write_pattern(&source, size);
+
+        let options = CopyOptions {
+            workers: 2,
+            buffer_bytes: 64 * 1024,
+            small_file_bytes: 0, // force the streaming path
+            verify: true,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(
+                2,
+                &source,
+                &destination,
+                size as u64,
+                JobKind::Copy
+            )],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(get_file_size(&destination), size as u64);
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&destination).expect("destination hash")
+        );
+        assert_eq!(engine.progress().completed_files, 1);
+    }
+
+    #[test]
+    fn same_volume_move_is_a_rename() {
+        let temp = TestDir::new("engine_move");
+        let source = temp.join("move_source.bin");
+        let destination = temp.join("move_destination.bin");
+        write_pattern(&source, 256 * 1024);
+
+        let options = CopyOptions {
+            workers: 1,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(
+                3,
+                &source,
+                &destination,
+                256 * 1024,
+                JobKind::Move
+            )],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert!(!file_exists(&source));
+        assert!(file_exists(&destination));
+        assert_eq!(get_file_size(&destination), 256 * 1024);
+    }
+
+    #[test]
+    fn start_rejects_empty_job_lists_and_reuses_the_engine() {
+        let temp = TestDir::new("engine_reuse");
+        let source = temp.join("reuse_source.bin");
+        let destination = temp.join("reuse_destination.bin");
+        write_pattern(&source, 64 * 1024);
+
+        let options = CopyOptions {
+            workers: 1,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(!engine.start(&[], &options));
+
+        assert!(engine.start(
+            &[make_item(
+                4,
+                &source,
+                &destination,
+                64 * 1024,
+                JobKind::Copy
+            )],
+            &options
+        ));
+        engine.wait();
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&destination).expect("destination hash")
+        );
+    }
+
+    #[test]
+    fn missing_source_fails_without_creating_a_destination() {
+        let temp = TestDir::new("engine_missing");
+        let source = temp.join("missing_source.bin");
+        let destination = temp.join("missing_destination.bin");
+        let options = CopyOptions {
+            workers: 1,
+            retry_count: 0,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(5, &source, &destination, 0, JobKind::Copy)],
+            &options
+        ));
+        engine.wait();
+        assert_eq!(engine.state(), EngineState::Failed);
+        assert!(!file_exists(&destination));
+    }
+
+    #[test]
+    fn skip_policy_preserves_existing_destination() {
+        use crate::core::types::ConflictPolicy;
+
+        let temp = TestDir::new("engine_skip");
+        let source = temp.join("skip_source.bin");
+        let destination = temp.join("skip_destination.bin");
+        write_pattern(&source, 1024);
+        write_pattern(&destination, 2048);
+        let destination_hash = sha256_file(&destination).expect("destination hash");
+
+        let options = CopyOptions {
+            workers: 1,
+            conflict: ConflictPolicy::Skip,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(6, &source, &destination, 1024, JobKind::Copy)],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(get_file_size(&destination), 2048);
+        assert_eq!(
+            sha256_file(&destination).expect("destination hash"),
+            destination_hash
+        );
+        assert_eq!(engine.progress().skipped_files, 1);
+    }
+
+    #[test]
+    fn rename_policy_writes_to_unique_name() {
+        use crate::core::types::ConflictPolicy;
+
+        let temp = TestDir::new("engine_rename");
+        let source = temp.join("rename_source.bin");
+        let destination = temp.join("sample.bin");
+        write_pattern(&source, 1024);
+        std::fs::write(&destination, b"keep me").expect("write existing destination");
+
+        let options = CopyOptions {
+            workers: 1,
+            conflict: ConflictPolicy::Rename,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(7, &source, &destination, 1024, JobKind::Copy)],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(
+            std::fs::read(&destination).expect("original destination"),
+            b"keep me"
+        );
+        let renamed = temp.join("sample (1).bin");
+        assert!(file_exists(&renamed));
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&renamed).expect("renamed hash")
+        );
+    }
+
+    #[test]
+    fn read_only_destination_is_overwritten() {
+        use crate::core::metadata::{get_attributes, set_attributes};
+        use crate::core::types::ConflictPolicy;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+
+        let temp = TestDir::new("engine_readonly");
+        let source = temp.join("readonly_source.bin");
+        let destination = temp.join("readonly_destination.bin");
+        write_pattern(&source, 1024);
+        write_pattern(&destination, 2048);
+        assert!(set_attributes(&destination, FILE_ATTRIBUTE_READONLY.0));
+
+        let options = CopyOptions {
+            workers: 1,
+            conflict: ConflictPolicy::Overwrite,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(8, &source, &destination, 1024, JobKind::Copy)],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(get_file_size(&destination), 1024);
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&destination).expect("destination hash")
+        );
+        assert_eq!(
+            get_attributes(&destination) & FILE_ATTRIBUTE_READONLY.0,
+            0,
+            "source attributes (normal) must replace the read-only destination attributes"
+        );
+    }
+
+    #[test]
+    fn directory_tree_move_removes_the_source_after_its_children() {
+        let temp = TestDir::new("engine_dir_move");
+        let source_directory = temp.join("tree_source");
+        let destination_directory = temp.join("tree_destination");
+        assert!(ensure_directory_exists(&source_directory));
+        let source_file = combine_path(&source_directory, "payload.bin");
+        let destination_file = combine_path(&destination_directory, "payload.bin");
+        write_pattern(&source_file, 256 * 1024);
+
+        let items = [
+            make_item(
+                9,
+                &source_directory,
+                &destination_directory,
+                0,
+                JobKind::Move,
+            ),
+            make_item(
+                10,
+                &source_file,
+                &destination_file,
+                256 * 1024,
+                JobKind::Move,
+            ),
+        ];
+        let mut directory_item = items[0].clone();
+        directory_item.is_directory = true;
+        let items = [directory_item, items[1].clone()];
+
+        let options = CopyOptions {
+            workers: 1,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(&items, &options));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert!(!directory_exists(&source_directory));
+        assert!(directory_exists(&destination_directory));
+        assert!(file_exists(&destination_file));
+        assert_eq!(get_file_size(&destination_file), 256 * 1024);
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn pause_and_resume_round_trip() {
+        let temp = TestDir::new("engine_pause");
+        let source = temp.join("pause_source.bin");
+        let destination = temp.join("pause_destination.bin");
+        let size = 8 * 1024 * 1024;
+        write_pattern(&source, size);
+
+        let options = CopyOptions {
+            workers: 1,
+            buffer_bytes: 64 * 1024,
+            small_file_bytes: 0,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        engine.arm_test_pause_on_progress();
+        assert!(engine.start(
+            &[make_item(
+                11,
+                &source,
+                &destination,
+                size as u64,
+                JobKind::Copy
+            )],
+            &options
+        ));
+
+        assert!(
+            wait_until(|| engine.is_paused(), Duration::from_secs(5)),
+            "worker must pause after the first chunk"
+        );
+        assert_eq!(engine.state(), EngineState::Paused);
+
+        engine.resume();
+        assert!(!engine.is_paused());
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(get_file_size(&destination), size as u64);
+        assert_eq!(
+            sha256_file(&source).expect("source hash"),
+            sha256_file(&destination).expect("destination hash")
+        );
+    }
+
+    #[test]
+    fn cancel_removes_the_partial_destination() {
+        let temp = TestDir::new("engine_cancel");
+        let source = temp.join("cancel_source.bin");
+        let destination = temp.join("cancel_destination.bin");
+        let size = 8 * 1024 * 1024;
+        write_pattern(&source, size);
+
+        let options = CopyOptions {
+            workers: 1,
+            buffer_bytes: 64 * 1024,
+            small_file_bytes: 0,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        engine.arm_test_cancel_on_progress();
+        assert!(engine.start(
+            &[make_item(
+                12,
+                &source,
+                &destination,
+                size as u64,
+                JobKind::Copy
+            )],
+            &options
+        ));
+        engine.wait();
+
+        assert!(engine.is_cancelled());
+        assert_eq!(engine.state(), EngineState::Cancelled);
+        assert!(!file_exists(&destination));
+        let progress = engine.progress();
+        assert_eq!(progress.failed_files, 0);
+        assert_eq!(progress.completed_files, 0);
+        assert_eq!(progress.completed_bytes, 0);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Staged remote downloads (t9 MEDIUM): a remote→local leg must never overwrite the real
+    // destination until it has completed (and verified), and a failure must keep the old file.
+    // -----------------------------------------------------------------------------------------
+
+    fn staged_download_options() -> CopyOptions {
+        CopyOptions {
+            workers: 1,
+            buffer_bytes: 64 * 1024,
+            small_file_bytes: 0,
+            ..CopyOptions::default()
+        }
+    }
+
+    #[test]
+    fn staged_remote_download_commits_the_staging_file_on_success() {
+        let temp = TestDir::new("engine_staged_commit");
+        let destination = temp.join("download.bin");
+        std::fs::write(&destination, b"old contents").expect("seed destination");
+        let engine = CopyEngine::new();
+        let mut item = make_item(
+            1,
+            "ftp://alice:secret@host.invalid/remote.bin",
+            &destination,
+            0,
+            JobKind::Copy,
+        );
+        let options = staged_download_options();
+
+        let bytes = engine
+            .shared
+            .run_staged_remote_download(&mut item, &options, |staging| {
+                assert!(
+                    staging.contains("supercopy_tmp_"),
+                    "the leg must receive a staging sibling, not the destination: {staging}"
+                );
+                assert!(!file_exists(&destination) || std::fs::read(&destination).unwrap() == b"old contents");
+                std::fs::write(staging, b"new contents").expect("write staging");
+                Ok(12)
+            })
+            .expect("staged download succeeds");
+
+        assert_eq!(bytes, 12);
+        assert_eq!(
+            std::fs::read(&destination).expect("destination readable"),
+            b"new contents",
+            "the staging file must be renamed over the destination"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(temp.path())
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("supercopy_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging must be gone: {leftovers:?}");
+    }
+
+    #[test]
+    fn staged_remote_download_failure_keeps_the_existing_destination() {
+        let temp = TestDir::new("engine_staged_failure");
+        let destination = temp.join("download.bin");
+        std::fs::write(&destination, b"old contents").expect("seed destination");
+        let engine = CopyEngine::new();
+        let mut item = make_item(
+            2,
+            "ftp://alice:secret@host.invalid/remote.bin",
+            &destination,
+            0,
+            JobKind::Copy,
+        );
+        let options = staged_download_options();
+
+        let error = engine
+            .shared
+            .run_staged_remote_download(&mut item, &options, |staging| {
+                std::fs::write(staging, b"partial").expect("write staging");
+                Err("the server dropped the connection".to_owned())
+            })
+            .expect_err("the leg fails");
+        assert!(error.contains("dropped the connection"), "{error}");
+        assert_eq!(
+            std::fs::read(&destination).expect("destination readable"),
+            b"old contents",
+            "a failed download must never overwrite or delete the existing destination"
+        );
+    }
+
+    #[test]
+    fn staged_remote_download_cancel_keeps_the_existing_destination_and_removes_the_staging_file() {
+        let temp = TestDir::new("engine_staged_cancel");
+        let destination = temp.join("download.bin");
+        std::fs::write(&destination, b"old contents").expect("seed destination");
+        let engine = CopyEngine::new();
+        let mut item = make_item(
+            3,
+            "ftp://alice:secret@host.invalid/remote.bin",
+            &destination,
+            0,
+            JobKind::Copy,
+        );
+        let options = staged_download_options();
+
+        engine.shared.cancel();
+        let error = engine
+            .shared
+            .run_staged_remote_download(&mut item, &options, |staging| {
+                std::fs::write(staging, b"partial").expect("write staging");
+                Ok(7)
+            })
+            .expect_err("a cancelled run fails the leg");
+        assert!(error.to_lowercase().contains("cancelled"), "{error}");
+        assert_eq!(
+            std::fs::read(&destination).expect("destination readable"),
+            b"old contents"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(temp.path())
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("supercopy_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "cancel must remove the staging file: {leftovers:?}");
+    }
+
+    #[test]
+    fn staged_remote_download_replaces_a_read_only_destination() {
+        let temp = TestDir::new("engine_staged_readonly");
+        let destination = temp.join("download.bin");
+        std::fs::write(&destination, b"old contents").expect("seed destination");
+        let mut attributes = get_attributes(&destination);
+        attributes |= FILE_ATTRIBUTE_READONLY.0;
+        assert!(set_attributes(&destination, attributes));
+        let engine = CopyEngine::new();
+        let mut item = make_item(
+            4,
+            "ftp://alice:secret@host.invalid/remote.bin",
+            &destination,
+            0,
+            JobKind::Copy,
+        );
+        let options = staged_download_options();
+
+        engine
+            .shared
+            .run_staged_remote_download(&mut item, &options, |staging| {
+                std::fs::write(staging, b"new contents").expect("write staging");
+                Ok(12)
+            })
+            .expect("a read-only destination is overwritten when the policy allows it");
+        assert_eq!(
+            std::fs::read(&destination).expect("destination readable"),
+            b"new contents"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Transfer-log masking (t9 HIGH): a log line must never carry a remote password.
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn the_transfer_log_masks_remote_credentials() {
+        let temp = TestDir::new("engine_log_mask");
+        let path = temp.join("transfer.log");
+        let mut config = crate::core::transfer_log::TransferLogConfig {
+            enabled: true,
+            path: path.clone(),
+            verbosity: 2,
+            history_count: 0,
+            error_log: true,
+            log_src_hash: false,
+            log_acl_errors: true,
+            log_ads_errors: true,
+            hash_algo: crate::core::hash::HashAlgo::Sha256,
+        };
+        config.hash_algo = crate::core::hash::HashAlgo::Sha256;
+        let mut log = crate::core::transfer_log::TransferLog::open(config).expect("log open");
+        log.record_success(
+            "ftp://alice:s3cret@host.invalid/a.bin",
+            "webdavs://bob:hunter2@dest.invalid/b.bin",
+            10,
+        );
+        log.record_failure("sftp://carol:pw123@host.invalid/c.bin", "connection refused");
+        log.record_acl_error("nfs://host/export/file", "ACL denied");
+        let contents = std::fs::read_to_string(&path).expect("log readable");
+        assert!(contents.contains("alice:***"), "{contents}");
+        assert!(contents.contains("bob:***"), "{contents}");
+        assert!(contents.contains("carol:***"), "{contents}");
+        for secret in ["s3cret", "hunter2", "pw123"] {
+            assert!(
+                !contents.contains(secret),
+                "the transfer log leaked '{secret}': {contents}"
+            );
+        }
+    }
+}

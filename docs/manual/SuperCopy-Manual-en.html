@@ -1,0 +1,1470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SuperCopy 1.0.0 — User Manual</title>
+<link rel="stylesheet" href="manual.css">
+<style>
+  @page {
+    @bottom-left {
+      content: "SuperCopy 1.0.0 · User Manual";
+      font-family: "Segoe UI", "Microsoft JhengHei", sans-serif;
+      font-size: 8pt;
+      color: #6b7785;
+    }
+    @bottom-right {
+      content: counter(page) " / " counter(pages);
+      font-family: "Segoe UI", "Microsoft JhengHei", sans-serif;
+      font-size: 8pt;
+      color: #6b7785;
+    }
+  }
+  @page cover {
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ============================== COVER ============================== -->
+<div class="cover">
+  <div class="brand">Native Windows utility</div>
+  <h1>SuperCopy</h1>
+  <p class="tagline">User Manual · Fast file copy and move for Windows</p>
+  <div class="rule"></div>
+  <div class="meta">
+    <div class="label">Version</div><div class="value">1.0.0</div>
+    <div class="label">Edition</div><div class="value">Free / Pro</div>
+    <div class="label">Date</div><div class="value">10 November 2026</div>
+    <div class="label">Platform</div><div class="value">Windows 7 SP1 – Windows 11 (64-bit)</div>
+    <div class="label">Distribution</div><div class="value">Portable <span class="path" style="color:#cfe2f3">SuperCopy.exe</span> — no installer required</div>
+  </div>
+  <div class="notice">
+    <strong>About this manual.</strong> It covers the portable build and every screen that ships in
+    version 1.0.0. Features that exist only in SuperCopy Pro are marked <strong>Pro</strong>.
+    Features that are visible in the interface but not yet active in this build are marked with a
+    grey note so that the manual never promises more than the program does.
+  </div>
+</div>
+
+<!-- ============================== TOC ============================== -->
+<section class="toc">
+  <h1>Contents</h1>
+  <ol class="toc-list">
+    <li><span class="num">1</span><div><strong>Getting started</strong><small>What SuperCopy is, requirements, portable use, elevation, and a first copy.</small></div></li>
+    <li><span class="num">2</span><div><strong>The main window</strong><small>Source list, destination, modes, filters, file grid, progress, and errors.</small></div></li>
+    <li><span class="num">3</span><div><strong>Copy options</strong><small>Workers, buffers, metadata, verification, retry, conflicts, and speed limits.</small></div></li>
+    <li><span class="num">4</span><div><strong>Filters</strong><small>Include and exclude patterns, size limits, dates, and empty folders.</small></div></li>
+    <li><span class="num">5</span><div><strong>Physical-disk topology</strong><small>Auto, Same HDD, Diff HDD, parallel letters, groups, UNC policy, and the drive picker.</small></div></li>
+    <li><span class="num">6</span><div><strong>Remote sites</strong><small>FTP, FTPS, WebDAV, FTPS ports, certificates, and the Advanced dialog.</small></div></li>
+    <li><span class="num">7</span><div><strong>Job management</strong><small>Saved jobs, Windows Task Scheduler, Explorer menu, and drag and drop.</small></div></li>
+    <li><span class="num">8</span><div><strong>Settings reference</strong><small>Every field on the seven Settings pages.</small></div></li>
+    <li><span class="num">9</span><div><strong>Licensing</strong><small>Free and Pro, the machine-locked offline key, and activation.</small></div></li>
+    <li><span class="num">10</span><div><strong>Command line</strong><small>Verified switches, job loading, and shell-integration arguments.</small></div></li>
+    <li><span class="num">11</span><div><strong>Troubleshooting</strong><small>Real messages, likely causes, and the shortest fix.</small></div></li>
+    <li><span class="num">12</span><div><strong>Keyboard and accessibility</strong><small>Shortcuts, tab order, focus, high contrast, and DPI.</small></div></li>
+    <li><span class="num">13</span><div><strong>FAQ</strong><small>Short answers to the questions users ask most.</small></div></li>
+    <li><span class="num">14</span><div><strong>Glossary</strong><small>The terms used in this manual and in the interface.</small></div></li>
+  </ol>
+  <div class="toc-note">
+    <strong>How to use this manual.</strong> Chapter 1 gets you through the first copy. Chapters 2–7
+    describe each part of the interface in the order you meet it. Chapter 8 is a lookup table for
+    every Settings field. Chapters 9–14 cover licensing, automation, repairs, the keyboard, and
+    background terms. Page numbers are printed at the bottom of every page.
+  </div>
+</section>
+
+<!-- ============================== 1 ============================== -->
+<section class="chapter" id="ch1">
+  <h1><span class="n">1</span>Getting started</h1>
+
+  <p class="lead">SuperCopy is a compact, native Windows program for copying and moving files. It is
+  built for people who copy large folders regularly and want a clear view of what is happening,
+  without installing a runtime, a service, or a background agent.</p>
+
+  <h2>1.1 What SuperCopy is</h2>
+  <p>SuperCopy is one executable. It copies files and folders between local drives, removable media,
+  network shares, and remote FTP/FTPS or WebDAV sites. It shows a live transfer speed, a percentage,
+  and an estimate of the remaining time. It can pause, resume, and cancel a running job, verify the
+  copies with a hash, preserve file metadata, and run as a normal user or as an administrator.</p>
+  <p>The program is deliberately small in scope. It is a copy and move tool, not a backup program,
+  not a synchronisation service, and not a file manager. Everything it does happens on demand, from
+  the window you opened.</p>
+
+  <div class="tip">
+    <strong>What “portable” means here</strong>
+    There is no installer, no service, and no runtime to add. You can keep the executable on a USB
+    drive, run it from a network share, or copy it to a new PC. The program does not register file
+    associations unless you explicitly install the Explorer menu.
+  </div>
+
+  <h2>1.2 System requirements</h2>
+  <table>
+    <thead><tr><th style="width:30%">Item</th><th>Requirement</th></tr></thead>
+    <tbody>
+      <tr><td>Operating system</td><td>Windows 7 SP1, Windows 8, Windows 8.1, Windows 10, or Windows 11. A single 64-bit build supports all of them.</td></tr>
+      <tr><td>Windows 7 note</td><td>Install Service Pack 1 and the Platform Update <strong>KB2670838</strong>; it provides the Direct2D components the interface uses. Windows 7 is out of support and is tested on a best-effort basis.</td></tr>
+      <tr><td>Architecture</td><td>64-bit Windows (x64). A 32-bit build is not part of this release.</td></tr>
+      <tr><td>Disk space</td><td>Under 5 MB for the executable. Settings, saved sites, and logs are small files in your user profile.</td></tr>
+      <tr><td>Runtime</td><td>None. The executable uses the Windows system libraries that are already present. No .NET, Visual C++ redistributable, Java, or browser engine is required.</td></tr>
+      <tr><td>Network</td><td>Not required for local copying. Needed only for the optional update check and for FTP, FTPS, WebDAV, or UNC network paths.</td></tr>
+      <tr><td>Display</td><td>Any Windows display; the window is resizable. Per-monitor DPI scaling is supported (100–200% and above).</td></tr>
+      <tr><td>Privileges</td><td>A normal user account is enough for ordinary copies. Administrator rights are needed only for protected folders, ACL/owner preservation, and Windows Defender exclusions.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>1.3 One executable, no installation</h2>
+  <p>Copy <span class="path">SuperCopy.exe</span> to any folder you can write to and run it. The
+  program creates its data files on first use:</p>
+  <table class="compact">
+    <thead><tr><th style="width:42%">Location</th><th>Contents</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">%APPDATA%\SuperCopy\settings.json</span></td><td>All Settings-dialog values, window position, and the Pro licence key.</td></tr>
+      <tr><td><span class="path">%APPDATA%\SuperCopy\jobs.json</span></td><td>Registered jobs from the Job Management dialog.</td></tr>
+      <tr><td><span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span></td><td>Saved FTP/FTPS/WebDAV sites. Passwords are encrypted with Windows DPAPI.</td></tr>
+      <tr><td><span class="path">%LOCALAPPDATA%\SuperCopy\logs\supercopy.log</span></td><td>Default transfer-summary log when the log path is left empty.</td></tr>
+    </tbody>
+  </table>
+  <p class="small">Deleting the executable does not delete these files. To remove every trace, delete
+  the two SuperCopy folders under <span class="path">%APPDATA%</span> and
+  <span class="path">%LOCALAPPDATA%</span> after removing the Explorer menu.</p>
+
+  <div class="note">
+    <strong>SmartScreen</strong>
+    The executable is not code-signed in this release. On a new PC, Windows may show
+    “Windows protected your PC”. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.
+    If your organisation blocks unsigned programs, ask your administrator to allow the file by hash.
+  </div>
+
+  <h2>1.4 Running normally or elevated</h2>
+  <p>SuperCopy starts with the privileges of the account that launched it. That is the right choice
+  for almost every copy.</p>
+  <table>
+    <thead><tr><th style="width:50%">Normal (recommended)</th><th>Elevated (Run as administrator)</th></tr></thead>
+    <tbody>
+      <tr><td>Copies anything your account can read and write.</td><td>Copies protected system folders and other users’ profiles.</td></tr>
+      <tr><td>Files you create inherit your normal ownership.</td><td>Files you create may be owned by the administrator account, even if you later use them as a normal user.</td></tr>
+      <tr><td>Drag and drop from Explorer works normally.</td><td>Drag and drop from a non-elevated Explorer window can be blocked by Windows; use <strong>Add Files</strong> instead.</td></tr>
+      <tr><td>No UAC prompt.</td><td>Windows shows a UAC consent prompt. SuperCopy never elevates itself silently.</td></tr>
+      <tr><td>ACL and owner preservation are Pro features and usually need elevation to succeed.</td><td>Required for ACL/owner preservation on protected files, and for Windows Defender exclusions.</td></tr>
+    </tbody>
+  </table>
+  <p>To elevate, choose <strong>Option → Run as Administrator…</strong>. The current window closes and
+  a new elevated window opens. Run the copy again from the new window. There is no need to elevate
+  for ordinary copies, and staying normal avoids creating administrator-owned files by accident.</p>
+
+  <h2>1.5 Your first copy</h2>
+  <ol class="steps">
+    <li><strong>Add the source.</strong> Click <strong>Add Files</strong> or <strong>Add Folder</strong>, or drag files and folders from Explorer onto the window. The items appear in the file grid.</li>
+    <li><strong>Choose the destination.</strong> Type a folder in the <strong>DestDir</strong> field or click <strong>Browse…</strong>. The destination is always a folder; it is created if it does not exist.</li>
+    <li><strong>Pick a mode.</strong> Use the <strong>Mode</strong> menu or the Transfer rail. <strong>Diff (Size/Date)</strong> is the safe default for a repeat copy: it copies new files and files whose size or date changed.</li>
+    <li><strong>Decide how to handle existing files.</strong> Under <strong>If exists</strong>, choose <strong>Overwrite</strong>, <strong>Skip</strong>, or <strong>Rename</strong>.</li>
+    <li><strong>Start.</strong> Click <strong>Copy</strong> (or <strong>Move</strong>). The progress bar, percentage, speed, and ETA update while the job runs.</li>
+    <li><strong>Watch the result.</strong> When the job ends, the status strip shows <strong>Completed</strong>, or <strong>Completed with N errors</strong>. The first error is pinned on the detail line; the full summary is in the log.</li>
+  </ol>
+
+  <div class="warn">
+    <strong>Before your first Move or Sync</strong>
+    A Move deletes the source after a successful transfer. A Sync also deletes destination files that
+    no longer exist in the source. Both actions are confirmed by default, but read the confirmation
+    carefully. When in doubt, run the job in <strong>Listing (Dry Run Simulation)</strong> first.
+  </div>
+</section>
+
+<!-- ============================== 2 ============================== -->
+<section class="chapter" id="ch2">
+  <h1><span class="n">2</span>The main window</h1>
+
+  <p class="lead">The main window is organised around one job at a time: what to copy, where to put
+  it, how to compare, and what is happening right now. Every control is keyboard reachable.</p>
+
+  <div class="figure">
+    <div class="diagram">
+      <div class="win-title"><span>SuperCopy</span><span>— □ ×</span></div>
+      <div class="menu-strip">File &nbsp; JobMng &nbsp; Mode &nbsp; Option &nbsp; Help</div>
+      <div class="cmd-row"><span class="chip">Add Files</span><span class="chip">Add Folder</span><span class="chip">Remove</span><span class="chip">Clear</span><span style="margin-left:auto">3 items · 1.2 GB</span></div>
+      <div class="body">
+        <div class="fields">
+          <div class="field"><span class="tag">SOURCE</span><br>D:\Photos; E:\Archive\2025</div>
+          <div class="field"><span class="tag">DESTDIR</span><br>F:\Backup\ &nbsp; [ Browse… ]</div>
+          <div class="grid-box">
+            <div class="grid-head"><span>Name</span><span>Size</span><span>State</span><span>Progress</span></div>
+            <div class="grid-row"><span>IMG_0421.CR3</span><span>48.2 MB</span><span>Copying</span><span>62%</span></div>
+            <div class="grid-row"><span>IMG_0422.CR3</span><span>51.0 MB</span><span>Queued</span><span>—</span></div>
+            <div class="grid-row"><span>2025-10</span><span>—</span><span>Pending</span><span>—</span></div>
+          </div>
+        </div>
+        <div class="rail">
+          <div class="rail-title">Transfer</div>
+          <div class="rail-row">Copy &nbsp;|&nbsp; Move</div>
+          <div class="rail-row"><b>If exists</b><br>Overwrite · Skip · Rename</div>
+          <div class="rail-row"><b>Copy options</b><br>Verify · Timestamps · Attributes · ACL</div>
+          <div class="rail-row"><b>Performance</b><br>Workers &nbsp; − &nbsp; 0 &nbsp; + &nbsp; (0 = Auto)</div>
+        </div>
+      </div>
+      <div class="status">
+        <div class="bar"><span></span></div>
+        <div>42% · 1.02 GB / 2.45 GB · 118 MB/s · 00:12 remaining</div>
+        <div class="buttons"><b>Pause</b><b>Cancel</b></div>
+      </div>
+    </div>
+    <div class="figure-caption">Figure 2-1. Main-window anatomy. The command row adds and removes items;
+    the right rail controls the transfer; the status strip reports progress and carries the action
+    buttons.</div>
+  </div>
+
+  <h2>2.1 Source list</h2>
+  <p>The Source area is a read-only summary of what will be copied. It is also a drop target. Add
+  items in any of these ways:</p>
+  <ul>
+    <li><strong>Add Files</strong> (<span class="kbd">Ctrl+O</span>) opens the standard file picker; multiple selection is allowed.</li>
+    <li><strong>Add Folder</strong> (<span class="kbd">Ctrl+Shift+O</span>) adds a folder and its contents.</li>
+    <li>Drag files or folders from Explorer and drop them on the window.</li>
+    <li><strong>Paste</strong> a list of paths from the clipboard with <span class="kbd">Ctrl+V</span>.</li>
+    <li><strong>File → FTP / FTPS Remote Site Manager</strong> or <span class="kbd">Ctrl+R</span>, then <strong>Use as Source</strong>.</li>
+  </ul>
+  <p>Duplicate paths are ignored, so dropping the same folder twice does not duplicate the job.
+  Select rows in the grid and press <span class="kbd">Delete</span> or choose <strong>Remove</strong> to
+  take them out; <strong>Clear</strong> empties the list. <strong>File → Swap Source ⇄ Destination</strong>
+  (<span class="kbd">Ctrl+W</span>) exchanges the source and destination so you can reverse a copy.</p>
+  <p>The list may mix local paths, UNC shares, and remote URLs. Each item is planned separately, so
+  one unreachable item does not prevent the others from being attempted.</p>
+
+  <h2>2.2 Destination</h2>
+  <p><strong>DestDir</strong> is an editable text field with a folder picker. It must name a folder.
+  SuperCopy creates the final folder if it is missing. The field turns red and the action button
+  disables when the destination is empty or invalid.</p>
+  <ul>
+    <li>Type a path directly, or click <strong>Browse…</strong>.</li>
+    <li><strong>Shift+click Browse…</strong> opens the remote-site manager and lets you use a saved site as the destination.</li>
+    <li>Drag a folder from Explorer onto the destination field to set it.</li>
+    <li>For <strong>Delete all</strong>, no destination is needed and the field is disabled.</li>
+    <li>For <strong>Verify</strong>, the destination is optional: select a folder to compare source and destination, or leave it empty to hash the source only.</li>
+  </ul>
+
+  <h2>2.3 Transfer modes</h2>
+  <p>All twelve modes are available from the <strong>Mode</strong> menu. The rail switches between the
+  two common actions, Copy and Move; the menu selects the detailed comparison rule.</p>
+  <table class="tight">
+    <thead><tr><th style="width:25%">Mode</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Diff (No overwrite)</strong></td><td>Copies a file only when no file of that name exists at the destination. Never replaces an existing file.</td></tr>
+      <tr><td><strong>Diff (Size/Date)</strong></td><td>Default. Copies when the file is missing, or when its size or last-modified time differs.</td></tr>
+      <tr><td><strong>Diff (Newer)</strong></td><td>Copies when the file is missing, or when the source is newer than the destination.</td></tr>
+      <tr><td><strong>Copy (Overwrite)</strong></td><td>Copies every selected file and replaces existing destination files unconditionally.</td></tr>
+      <tr><td><strong>Exist (Size/Date)</strong></td><td>Updates only files that already exist at the destination and differ in size or date. Files missing from the destination are not created.</td></tr>
+      <tr><td><strong>Exist (Newer)</strong></td><td>Updates only files that already exist and whose source is newer.</td></tr>
+      <tr><td><strong>Sync (Size/Date)</strong></td><td>Performs Diff (Size/Date), then deletes destination files and folders that are not present in the source.</td></tr>
+      <tr><td><strong>Sync (Newer)</strong></td><td>Performs Diff (Newer), then deletes destination items that are not present in the source.</td></tr>
+      <tr><td><strong>Move (Overwrite)</strong></td><td>Copies to the destination, replacing existing files, then deletes the source after a successful transfer.</td></tr>
+      <tr><td><strong>Move (No overwrite)</strong></td><td>Moves only files whose names do not already exist at the destination; the source is deleted after each successful transfer.</td></tr>
+      <tr><td><strong>Delete all</strong></td><td>Recursively deletes the selected source files and folders. The destination is not used. A confirmation is shown first.</td></tr>
+      <tr><td><strong>Verify</strong></td><td>Hashes source and destination and reports differences. Nothing is copied, moved, or deleted.</td></tr>
+    </tbody>
+  </table>
+  <div class="note">
+    <strong>No “Diff (Older)” mode</strong>
+    This build does not have an older-than comparison. To replace destination files with older
+    source files, use <strong>Diff (Newer)</strong> with the paths swapped, or use Copy (Overwrite)
+    with filters that select the files you want.
+  </div>
+
+  <h3>When a file already exists</h3>
+  <p><strong>If exists</strong> decides what happens when the comparison concludes that a file must
+  be written but the destination name is already taken:</p>
+  <ul>
+    <li><strong>Overwrite</strong> — replace the destination file. A read-only destination is cleared first when <em>Force overwrite read-only files</em> is enabled (it is enabled by default).</li>
+    <li><strong>Skip</strong> — keep the destination and mark the item <strong>Skipped</strong>.</li>
+    <li><strong>Rename</strong> — keep both files; the new one gets <span class="path">name (1).ext</span>, then <span class="path">name (2).ext</span>, and so on.</li>
+  </ul>
+
+  <h2>2.4 Filter Items (the view filter)</h2>
+  <p><span class="kbd">Ctrl+F</span> or <strong>Option → Filter Items…</strong> narrows what the file
+  grid <em>shows</em>. It does not change which files are copied. The query box accepts:</p>
+  <ul>
+    <li>A file or folder name substring.</li>
+    <li>A wildcard such as <span class="path">*.pdf</span>, or <span class="path">ext:png</span> for an extension.</li>
+    <li>A state such as <span class="path">status:failed</span>, <span class="path">status:done</span>, or <span class="path">status:skipped</span>.</li>
+  </ul>
+  <p>The status summary shows how many items are shown out of the total, for example
+  <span class="path">[Filter: "raw" (12/480 shown)]</span>. Press <span class="kbd">Esc</span> or choose
+  <strong>Clear Filter</strong> to remove it. File selection patterns (what to copy) live in
+  <strong>Settings → Filters</strong>, described in Chapter 4.</p>
+
+  <h2>2.5 The file grid</h2>
+  <p>The grid is virtualised, so it stays responsive with tens of thousands of items. Its columns are:</p>
+  <table class="compact">
+    <thead><tr><th style="width:18%">Column</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Name</strong></td><td>File or folder name. Ellipsized names are revealed by a tooltip.</td></tr>
+      <tr><td><strong>Size</strong></td><td>File size. Folders show a dash; their contents are listed separately.</td></tr>
+      <tr><td><strong>State</strong></td><td><strong>Pending</strong>, <strong>Queued</strong>, <strong>Copying</strong>, <strong>Paused</strong>, <strong>Done</strong>, <strong>Failed</strong>, <strong>Skipped</strong>, or <strong>Cancelled</strong>.</td></tr>
+      <tr><td><strong>Progress</strong></td><td>A coarse progress indication for the item. Exact byte progress is shown for the job, not per row.</td></tr>
+    </tbody>
+  </table>
+  <p>Rows support hover, selection, and a keyboard focus ring. A small state bar at the row edge uses
+  the same semantic colours as the status strip. The selection summary above the grid reports how
+  many items and how many bytes are selected.</p>
+
+  <h2>2.6 Progress, percentage, speed, and ETA</h2>
+  <p>The status strip has two lines:</p>
+  <ul>
+    <li><strong>State line</strong> — <strong>Ready</strong>, <strong>Copying</strong>, <strong>Moving</strong>, <strong>Paused</strong>, <strong>Completed</strong>, <strong>Completed with N errors</strong>, <strong>Cancelled</strong>, or <strong>Failed</strong>.</li>
+    <li><strong>Detail line</strong> — percentage, bytes copied out of the total, current throughput, and the estimated remaining time. A narrow window keeps the percentage, byte pair, and speed, dropping the decorations first.</li>
+  </ul>
+  <p>Speed is a rolling measurement over roughly the last second. ETA is remaining bytes divided by
+  that speed; it is shown only while the speed is known. A dash or a blank ETA means “not enough data
+  yet”, not a stalled copy. When the job is same-disk serialised, the detail line also shows the
+  topology decision (for example <strong>[Same HDD]</strong>).</p>
+
+  <h2>2.7 Start, pause, resume, and cancel</h2>
+  <ul>
+    <li><strong>Start</strong> is the action button: <strong>Copy</strong>, <strong>Move</strong>, <strong>Delete</strong>, <strong>Sync</strong>, or <strong>Verify</strong>, depending on the mode.</li>
+    <li><strong>Pause</strong> stops the workers at the next chunk boundary; <strong>Resume</strong> continues from the same place. Pressing <span class="kbd">Space</span> while running toggles pause and resume.</li>
+    <li><strong>Cancel</strong> stops the job and removes partial destination files created by this run. Cancelling is not the same as pausing; a cancelled job must be started again.</li>
+  </ul>
+  <p><span class="kbd">Esc</span> never cancels a running copy. It clears the view filter if one is
+  active, and otherwise does nothing during a transfer. This is deliberate: a stray key press must
+  not destroy a long job.</p>
+  <p>Closing the window while a job is running opens a guard dialog with <strong>Minimize to tray</strong>,
+  <strong>Cancel &amp; exit</strong>, and <strong>Abort &amp; exit</strong>. The default choice is the
+  non-destructive one. If the notification area is available, minimising keeps the job running.</p>
+
+  <h2>2.8 Where errors appear</h2>
+  <p>Errors are not hidden in a modal dialog that blocks the queue. A failed item turns
+  <strong>Failed</strong> in the grid, the job continues with the remaining items, and the first
+  failure reason is pinned to the status detail line. Additional failures are counted as
+  <span class="path">(+N)</span>. At the end, the state line reads
+  <strong>Completed with N errors</strong>.</p>
+  <p>The detail line is one line high. Long reasons are truncated; the complete summary row is
+  appended to the transfer log when <em>Write transfer summary to the file log</em> is enabled. For a
+  single stubborn file, check the per-file reason in the log or run the job again with only that file
+  selected.</p>
+
+  <h2>2.9 Menus</h2>
+  <table class="compact">
+    <thead><tr><th style="width:16%">Menu</th><th>Commands</th></tr></thead>
+    <tbody>
+      <tr><td><strong>File</strong></td><td>Add Files, Add Folder, FTP/FTPS Remote Site Manager, Remove, Clear List, Swap Source ⇄ Destination, Exit.</td></tr>
+      <tr><td><strong>JobMng</strong></td><td>Job Register/Modify &amp; Delete…, Windows Task Scheduler….</td></tr>
+      <tr><td><strong>Mode</strong></td><td>The twelve transfer modes listed in 2.3.</td></tr>
+      <tr><td><strong>Option</strong></td><td>Settings…, Listing (Dry Run Simulation), Filter Items…, Clear Filter, Always on Top, Run as Administrator…, Theme, Language, Font &amp; Typography, Install/Remove Explorer menu.</td></tr>
+      <tr><td><strong>Help</strong></td><td>Pro Registration, Check for Updates…, About SuperCopy….</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================== 3 ============================== -->
+<section class="chapter" id="ch3">
+  <h1><span class="n">3</span>Copy options</h1>
+
+  <p class="lead">These options control how the bytes are moved and what is preserved. The ones you
+  change most often are on the main-window rail; the rest are in <strong>Settings → Transfer</strong>
+  (Chapter 8 repeats every field in a lookup table).</p>
+
+  <h2>3.1 Workers</h2>
+  <p><strong>Workers</strong> is the number of files copied in parallel. Each worker streams one file
+  at a time; SuperCopy does not split a single file across threads. The stepper accepts 0–32, where
+  <strong>0 = Auto</strong>.</p>
+  <ul>
+    <li><strong>Auto</strong> uses the number of logical processors reported by Windows, capped at 32.</li>
+    <li><strong>Manual</strong> is useful when you want a predictable load. Use 1–2 for a single mechanical disk, and higher values for NVMe/SSD pairs or many small files.</li>
+    <li>If the physical-disk topology says the source and destination share one spinning disk, the engine forces one worker regardless of this value (Chapter 5).</li>
+  </ul>
+
+  <h2>3.2 Buffer size and I/O unit</h2>
+  <p>Streaming copies move data in chunks. Two fields influence the chunk size:</p>
+  <ul>
+    <li><strong>Buffer size (MiB)</strong> on the General page: 1–64 MiB, default 1 MiB.</li>
+    <li><strong>I/O unit (MB)</strong> on the Transfer page: 1–64 MB, default 2 MB. When it is non-zero it <em>takes precedence</em> over Buffer size.</li>
+  </ul>
+  <p>In version 1.0.0 the I/O unit is always non-zero, so the I/O unit is the field that actually
+  changes the streaming chunk. A larger chunk helps large sequential files and high-bandwidth
+  networks; a smaller chunk reduces memory pressure. The default is a good compromise. Very large
+  chunks do not make small files faster: those use the small-file path described next.</p>
+
+  <h2>3.3 Small-file threshold</h2>
+  <p>Files at or below <strong>Small-file threshold (KiB)</strong> (default 256 KiB) take a one-call
+  fast path instead of the chunked streaming loop. The fast path is used only for Copy jobs and only
+  when <em>Verify after copy</em> is off. Set the threshold to 0 to disable it. Raising it speeds up
+  trees of small documents and source files; lowering it gives more accurate per-file pause and
+  progress behaviour on medium files.</p>
+
+  <h2>3.4 Preserving metadata</h2>
+  <table>
+    <thead><tr><th style="width:30%">Option</th><th>What is preserved</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Preserve timestamps</strong></td><td>Creation, last-access, and last-write times of each file are applied to the copy. On by default.</td></tr>
+      <tr><td><strong>Preserve attributes</strong></td><td>Read-only, hidden, system, archive, and similar file attributes. On by default.</td></tr>
+      <tr><td><strong>Preserve NTFS Alternate Data Streams (ADS)</strong></td><td>Named streams such as <span class="path">:Zone.Identifier</span>. Off by default; intended for NTFS-to-NTFS copies.</td></tr>
+      <tr><td><strong>Copy Access Control Lists (ACL)</strong> <em>Pro</em></td><td>The security descriptor (DACL). Off by default. Needs the rights to read and write the descriptor.</td></tr>
+      <tr><td><strong>Copy file owner</strong> <em>Pro</em></td><td>The owner and primary group SIDs. Off by default; usually requires elevation.</td></tr>
+      <tr><td><strong>Force overwrite read-only files</strong></td><td>Temporarily clears the read-only attribute before replacing a destination file, then restores it. On by default.</td></tr>
+      <tr><td><strong>Pre-allocate destination disk space</strong></td><td>Reserves the target size before writing. Reduces fragmentation and surfaces a full disk early. On by default.</td></tr>
+      <tr><td><strong>Symlinks / Junctions</strong></td><td>Skip, copy as a link, or follow the link and copy its contents. <em>Saved, but the 1.0.0 engine always skips reparse points; see 8.8.</em></td></tr>
+    </tbody>
+  </table>
+  <p>On a same-volume Move, Windows performs a rename, so timestamps, attributes, and ACLs are kept
+  by the file system without any extra work. On a cross-volume Move, SuperCopy copies the data,
+  applies the selected metadata, verifies if requested, and then deletes the source.</p>
+
+  <h2>3.5 Verify after copy</h2>
+  <p>When <strong>Verify</strong> is on, each completed file is read back and hashed, and the result
+  is compared with the source. The comparison detects a truncated file, a bad sector, or a network
+  transfer that silently lost data. It costs a second read of every byte, so use it for important
+  archives, not for a scratch copy of a build tree.</p>
+  <table>
+    <thead><tr><th style="width:22%">Hash algorithm</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><strong>xxHash64</strong></td><td>Default. Very fast, non-cryptographic. Excellent for routine integrity checks; not a security proof.</td></tr>
+      <tr><td><strong>MD5</strong></td><td>Fast and widely compatible, but cryptographically broken. Use only when another tool requires it.</td></tr>
+      <tr><td><strong>SHA-1</strong></td><td>Legacy compatibility. Prefer SHA-256 for new work.</td></tr>
+      <tr><td><strong>SHA-256</strong></td><td>Strong general-purpose choice; the usual default for archives and evidence copies.</td></tr>
+      <tr><td><strong>SHA-512</strong></td><td>Stronger, slower on large files; useful when a policy mandates it.</td></tr>
+      <tr><td><strong>SHA3-256</strong></td><td>Keccak-based alternative to SHA-256; same digest size, different construction.</td></tr>
+      <tr><td><strong>SHA3-512</strong></td><td>Keccak-based, 512-bit digest; the slowest option here.</td></tr>
+    </tbody>
+  </table>
+  <p>The verification mode combo offers <strong>Conventional Verify</strong> and
+  <strong>Perfect Verify (re-read both)</strong>. Conventional mode is the implemented path. Perfect
+  mode is saved but not yet distinguished by the 1.0.0 engine; leave it on Conventional unless you are
+  testing.</p>
+  <p><strong>At Verify Error</strong> decides what happens to a file that does not match:</p>
+  <ul>
+    <li><strong>Rename to .sc_verify_err</strong> — keeps the bad copy for inspection, with the suffix appended.</li>
+    <li><strong>Delete destination file</strong> — removes the bad copy.</li>
+    <li><strong>Change timestamp to 1980-01-01</strong> — marks the file so it can be found and retried later.</li>
+    <li><strong>No action (log error only)</strong> — leaves the file in place and records the failure.</li>
+  </ul>
+
+  <h2>3.6 Retry policy and network timeout</h2>
+  <p><strong>Retry count</strong> (0–100, default 3) is the number of extra attempts after a
+  transient read or write failure, such as a sharing violation or a brief network drop. Each retry is
+  separated by a short fixed backoff. The setting applies to the streaming copy loop; a permanently
+  denied file still fails after the configured attempts.</p>
+  <p><strong>Network timeout (seconds)</strong> (1–3600, default 30) bounds how long a network path
+  may take before the operation is treated as failed. Raise it for a slow VPN or a sleeping NAS;
+  lower it when you would rather fail fast than wait. The FTP client has its own per-site timeout in
+  the Advanced dialog (Chapter 6).</p>
+
+  <h2>3.7 Conflict policy</h2>
+  <p>The policy decides what to do when the destination name already exists. It can be set per run on
+  the rail and as a default in Settings. <strong>Overwrite</strong> replaces, <strong>Skip</strong>
+  keeps the destination, and <strong>Rename</strong> creates <span class="path">name (1).ext</span> and
+  continues numbering. A Move with a no-overwrite mode forces the Skip policy for that run so that a
+  source is never deleted when the destination was not written.</p>
+
+  <h2>3.8 Speed limit and I/O behaviour</h2>
+  <ul>
+    <li><strong>Speed limit (MB/s)</strong> — 0 means unlimited. A non-zero value inserts a calculated delay between chunks so that a background copy does not saturate a link or a disk. The limiter is approximate on very small files.</li>
+    <li><strong>Low I/O</strong> — lowers the worker threads’ CPU priority so that foreground applications stay responsive. Useful for multi-hour jobs.</li>
+    <li><strong>Write-Through</strong> — opens the destination with <span class="path">FILE_FLAG_WRITE_THROUGH</span>, asking the storage stack to flush each write instead of holding it in the cache. It reduces the risk from a sudden power loss and usually reduces throughput.</li>
+  </ul>
+
+  <div class="limit">
+    <strong>Direct I/O in 1.0.0</strong>
+    <strong>Direct I/O (Bypass OS Cache)</strong> and its <strong>Direct I/O threshold</strong> are
+    saved by the Settings dialog, but the 1.0.0 transfer engine still uses buffered streaming and does
+    not issue <span class="path">FILE_FLAG_NO_BUFFERING</span> reads. Enabling either field will not
+    change throughput yet. <strong>Write-Through</strong>, by contrast, is applied to streaming copies.
+  </div>
+
+  <h2>3.9 CPU affinity</h2>
+  <p><strong>CPU Affinity</strong> is on the Transfer page. The choices are <strong>None</strong>
+  (system scheduling), <strong>Assign R/W to one logical CPU</strong>, and <strong>Assign R/W to
+  separate logical CPU</strong>. The engine pins worker threads accordingly. On a small laptop this
+  can reduce migration overhead; on a desktop the default <em>separate</em> policy is usually
+  fine. Leave it alone unless you are tuning a very specific workload.</p>
+</section>
+
+<!-- ============================== 4 ============================== -->
+<section class="chapter" id="ch4">
+  <h1><span class="n">4</span>Filters</h1>
+
+  <p class="lead">Filters decide which files enter the job. They are evaluated while the source tree
+  is scanned, before anything is copied, and they apply to every job started from the current
+  settings.</p>
+
+  <p>Open <strong>Option → Settings… → Filters</strong>. The page has eight fields plus one deletion
+  option. Patterns are separated by semicolons <em>or</em> commas, are trimmed, and are matched
+  case-insensitively against the file name (not the full path). Only <span class="path">*</span>
+  (any run of characters) and <span class="path">?</span> (one character) are wildcards.</p>
+
+  <table>
+    <thead><tr><th style="width:31%">Field</th><th>Meaning and default</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Include files</strong></td><td>Whitelist. Default <span class="path">*</span> (everything). Example: <span class="path">*.jpg;*.png;*.doc*</span> copies only those names.</td></tr>
+      <tr><td><strong>Exclude files</strong></td><td>Blacklist, applied before the whitelist. Default: <span class="path">*.tmp;*.bak;~$*;Thumbs.db;desktop.ini;.DS_Store</span>. A file that matches an exclude rule is never copied, even if it matches an include rule.</td></tr>
+      <tr><td><strong>Exclude folders</strong></td><td>Folder names to prune. Default: <span class="path">.git;.svn;node_modules;target;obj;bin;$RECYCLE.BIN;System Volume Information</span>. The scanner does not descend into a matching folder, which is much faster than scanning and rejecting each file.</td></tr>
+      <tr><td><strong>Min file size (KiB)</strong></td><td>Skip files smaller than this. 0 = no lower bound. The bound is inclusive: a file exactly at the limit is kept.</td></tr>
+      <tr><td><strong>Max file size (MiB)</strong></td><td>Skip files larger than this. 0 = no upper bound. Useful for excluding ISO, VHD, or video files from a document backup.</td></tr>
+      <tr><td><strong>Modified on or after</strong></td><td>Keep files whose last-write time is on or after the date. Empty = no lower bound.</td></tr>
+      <tr><td><strong>Modified on or before</strong></td><td>Keep files whose last-write time is on or before the date. Empty = no upper bound.</td></tr>
+      <tr><td><strong>Don’t create empty directories when filter is active</strong></td><td>After filtering, do not create destination folders that contain no selected files. Off by default.</td></tr>
+      <tr><td><strong>Try to delete directory, even if Filter is checked</strong></td><td>During Delete and Sync cleanup, attempt to remove directories even when a filter is active. Off by default; use with care.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4.1 Date formats</h2>
+  <p>The date fields accept <span class="path">YYYY-MM-DD</span> (recommended),
+  <span class="path">YYYY/MM/DD</span>, <span class="path">YYYY.MM.DD</span>, or a raw Unix timestamp
+  in seconds. An empty field means “no bound”. An unparsable value is treated as empty rather than
+  rejecting the whole job, so check the field after typing. The comparison uses the file’s
+  last-modified time, not its creation time.</p>
+
+  <h2>4.2 Rules and precedence</h2>
+  <ol>
+    <li>An excluded folder is never entered. Nothing inside it is considered, whatever the file rules say.</li>
+    <li>An excluded file name is skipped, even if an include pattern also matches it.</li>
+    <li>Size and date limits are applied to files.</li>
+    <li>The include list is checked last. An empty include list, or a single <span class="path">*</span>, includes every file that survived the previous steps.</li>
+  </ol>
+
+  <div class="note">
+    <strong>Filters versus the grid filter</strong>
+    Settings → Filters changes which files are copied. <span class="kbd">Ctrl+F</span> in the main
+    window only hides rows in the grid. If a file is missing from the copy, check the Settings
+    filters; if it is merely not visible, clear the view filter.
+  </div>
+
+  <h3>Examples</h3>
+  <table class="compact">
+    <thead><tr><th style="width:42%">Goal</th><th>Include / Exclude</th></tr></thead>
+    <tbody>
+      <tr><td>Only photographs</td><td>Include <span class="path">*.jpg;*.jpeg;*.png;*.heic;*.cr3;*.arw</span>; exclude <span class="path">Thumbs.db</span>.</td></tr>
+      <tr><td>Documents, no temporary files</td><td>Include <span class="path">*.docx;*.xlsx;*.pptx;*.pdf</span>; exclude <span class="path">~$*;*.tmp</span>.</td></tr>
+      <tr><td>Source tree without build output</td><td>Exclude folders <span class="path">.git;node_modules;target;bin;obj</span>.</td></tr>
+      <tr><td>Files changed in 2026</td><td>From <span class="path">2026-01-01</span>, to <span class="path">2026-12-31</span>.</td></tr>
+      <tr><td>No empty folders in the backup</td><td>Enable <em>Don’t create empty directories when filter is active</em>.</td></tr>
+    </tbody>
+  </table>
+
+  <p>Filters are saved immediately with the rest of Settings when you press <strong>Save</strong>.
+  They are not stored per registered job; a job saved in Job Management keeps only its paths, mode,
+  and time (Chapter 7).</p>
+</section>
+
+<!-- ============================== 5 ============================== -->
+<section class="chapter" id="ch5">
+  <h1><span class="n">5</span>Physical-disk topology</h1>
+
+  <p class="lead">Two files copied in parallel between the same two mechanical disks make the drive
+  heads fight each other. Two files copied between different disks, or between SSDs, can run at the
+  same time. SuperCopy asks Windows which physical disk backs each drive letter and uses that answer
+  to choose between a careful serial copy and a parallel pipeline.</p>
+
+  <h2>5.1 The three modes</h2>
+  <table>
+    <thead><tr><th style="width:20%">Mode</th><th>Behaviour</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Auto</strong></td><td>Detect the physical disk for source and destination. If they are the same disk and it is a spinning HDD, serialise to one worker. If they are different disks, or the shared disk reports as an SSD, run in parallel. UNC paths are serialised by default.</td></tr>
+      <tr><td><strong>Same HDD</strong></td><td>Always serialise, regardless of the detected hardware. Use it when Auto mis-detects a RAID enclosure, a USB bridge, or a virtual disk.</td></tr>
+      <tr><td><strong>Diff HDD</strong></td><td>Always run in parallel. Use it for two independent SSDs, a RAID pair, or a network path that is faster than the local disk.</td></tr>
+    </tbody>
+  </table>
+  <p>Serialisation does not change the result, only the schedule: one file is streamed at a time, so
+  the disk is not asked to read and write in two places at once. The status detail line shows the
+  decision as <strong>[Same HDD]</strong> or <strong>[Diff HDD]</strong> while the job runs.</p>
+
+  <h2>5.2 Drives that are always parallel</h2>
+  <p><strong>Drives that are always run in parallel</strong> is a free-text list of letters, for
+  example <span class="path">CE</span>. If either the source or the destination path uses one of
+  those letters, serialisation is skipped for that job. This is an override, so it wins over Same HDD
+  and over Auto.</p>
+
+  <h2>5.3 Manual drive groups</h2>
+  <p><strong>Manual settings of physical drive group</strong> describes letters that share one
+  physical device even though Windows sees separate volumes. The format is groups separated by
+  commas, with the letters inside a group concatenated: <span class="path">CD,EF</span> means “C and D
+  are one group; E and F are another”. A source on C and a destination on D are then treated as the
+  same disk. Groups are checked before the hardware probe, which makes them useful for storage arrays
+  and for drive letters whose device number cannot be queried.</p>
+
+  <h2>5.4 Network and UNC policy</h2>
+  <p><strong>Physical drive group decision policy of network drive</strong> decides when two UNC paths
+  count as the same storage:</p>
+  <table class="compact">
+    <thead><tr><th style="width:32%">Choice</th><th>Same group when…</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Same UNC_share</strong> (default)</td><td>Server and share are both identical: <span class="path">\\nas\media</span> to <span class="path">\\nas\media</span>.</td></tr>
+      <tr><td><strong>Same UNC_server</strong></td><td>The server is identical, even if the share differs: <span class="path">\\nas\a</span> to <span class="path">\\nas\b</span>.</td></tr>
+      <tr><td><strong>All UNC_share</strong></td><td>Every UNC path is treated as one group. Use it when all network traffic goes through one slow link.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>5.5 Maximum parallel processes</h2>
+  <p><strong>Max number of running SuperCopy procs</strong> and
+  <strong>Don't wait for other running SuperCopy to finish</strong> are stored for the multi-instance
+  scheduler. They are not enforced in version 1.0.0: you can start as many instances as Windows
+  allows. Treat these two fields as reserved and do not rely on them to protect a disk from two
+  simultaneous jobs.</p>
+
+  <h2>5.6 The Detected drives picker</h2>
+  <p>The Advanced page lists the drive letters that Windows currently reports. The list re-scans
+  whenever you open the Advanced page, and again when you press <strong>Refresh</strong>, so a USB
+  stick or a mounted network drive that appeared while the dialog was open is picked up without
+  restarting the program. Your current selection is kept across a refresh.</p>
+  <p>Each line is a compact description, for example:</p>
+  <div class="mono-block">C:  System  (NTFS, 476 GB) · Disk 0 · SSD
+D:  Data    (NTFS, 1863 GB) · Disk 1 · HDD
+E:  Backup  (exFAT, 931 GB) · Disk 2 · HDD · Removable</div>
+  <p>The fields are: drive letter, volume label (or “no label”), file system and size, the physical
+  disk number when Windows exposes it, HDD/SSD when the seek-penalty query succeeds, and the drive
+  type when it is not a fixed disk. A letter whose media is not ready is shown as
+  <span class="path">(not ready)</span> and can still be selected.</p>
+  <ol class="steps">
+    <li>Open <strong>Settings → Advanced</strong>.</li>
+    <li>In <strong>Detected drives</strong>, select one or more letters. The list supports multi-selection.</li>
+    <li>Click <strong>Add to parallel</strong> to append the selected letters to the always-parallel field. Duplicates are ignored and the existing order is preserved.</li>
+    <li>Click <strong>Add as one group</strong> to append the selected letters as a single comma-separated group in the manual-groups field. The letters inside the group are sorted, so <span class="path">DC</span> and <span class="path">CD</span> mean the same group.</li>
+    <li>Press <strong>Refresh</strong> if a drive was plugged in after the page opened.</li>
+    <li>Press <strong>Save</strong>. The two text boxes remain editable for advanced cases.</li>
+  </ol>
+  <p>If no letter is selected, the dialog reports <em>Select at least one drive in the list first.</em>
+  and changes nothing.</p>
+
+  <div class="note">
+    <strong>What the picker cannot see</strong>
+    A drive letter behind a hardware RAID controller may report the same device number as another
+    volume, or none at all. The picker is a convenience, not a measurement tool: when it is wrong,
+    the two free-text fields and the Same HDD / Diff HDD override are the fallback.
+  </div>
+</section>
+
+<!-- ============================== 6 ============================== -->
+<section class="chapter" id="ch6">
+  <h1><span class="n">6</span>Remote sites (FTP, FTPS, WebDAV)</h1>
+
+  <p class="lead">SuperCopy can use a remote server as the source or the destination. A remote
+  transfer is still one job: the grid, pause, cancel, speed, ETA, and error reporting behave the same
+  way as for a local copy.</p>
+
+  <h2>6.1 Supported protocols</h2>
+  <table>
+    <thead><tr><th style="width:22%">Protocol</th><th style="width:15%">Default port</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><strong>FTP</strong></td><td>21</td><td>Plain FTP. Passive mode by default; active mode available. Binary transfer and UTF-8 file names.</td></tr>
+      <tr><td><strong>FTPS explicit</strong></td><td>21</td><td>Starts as FTP and upgrades with <span class="path">AUTH TLS</span>. This is the usual choice for a modern NAS.</td></tr>
+      <tr><td><strong>FTPS implicit</strong></td><td>990</td><td>TLS starts immediately on connect. Required by some older appliances.</td></tr>
+      <tr><td><strong>SFTP</strong></td><td>22</td><td><strong>Listed but not available in this build.</strong> It needs a complete SSH2 transport, which is not included. The dialog says so and suggests FTPS or WebDAV. The entry is also marked Pro.</td></tr>
+      <tr><td><strong>WebDAV</strong> <em>Pro</em></td><td>80</td><td>Native WinHTTP client: PROPFIND, GET, PUT, MKCOL, DELETE, MOVE.</td></tr>
+      <tr><td><strong>WebDAVS</strong> <em>Pro</em></td><td>443</td><td>The same WebDAV client over HTTPS.</td></tr>
+    </tbody>
+  </table>
+  <p>The port field fills in the default when you change the protocol. You can override it. If you
+  type port 22 for FTP or FTPS, the dialog warns that 22 is reserved for SSH and offers to correct the
+  port to 21 or 990.</p>
+
+  <h2>6.2 Add and use a site</h2>
+  <ol class="steps">
+    <li>Choose <strong>File → FTP / FTPS Remote Site Manager…</strong> (<span class="kbd">Ctrl+R</span> opens it for the source), or hold <strong>Shift</strong> and click <strong>Browse…</strong> to open it for the destination.</li>
+    <li>Click <strong>New Site</strong>, then fill in <strong>Site Name</strong>, <strong>Protocol</strong>, <strong>Host</strong>, <strong>Port</strong>, <strong>Username</strong>, <strong>Password</strong>, and <strong>Remote Path</strong>.</li>
+    <li>Tick <strong>匿名登入 (anonymous)</strong> if the server allows anonymous access; the user name is filled with <span class="path">anonymous</span>.</li>
+    <li>Tick <strong>Passive Mode (PASV)</strong> unless the server requires active mode. Passive is the default and works through most NAT and firewall setups.</li>
+    <li>For FTPS, tick <strong>Use FTPS (TLS / SSL)</strong> and, if the server uses a self-signed or private certificate, tick <strong>Accept Untrusted / Self-signed Certs</strong>.</li>
+    <li>Click <strong>Connect &amp; Browse</strong> to test the settings and list the remote folder. Click <strong>Save Site</strong> to keep the site for later.</li>
+    <li>Select a remote path and click <strong>Use as Source</strong> or <strong>Use as Target</strong>. The path is returned to the main window and the site manager closes.</li>
+  </ol>
+
+  <table class="compact">
+    <thead><tr><th style="width:28%">Field</th><th>What it controls</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Site Name</strong></td><td>Label in the Saved Sites list. Required.</td></tr>
+      <tr><td><strong>Protocol</strong></td><td>FTP, FTPS explicit, FTPS implicit, SFTP, WebDAV, or WebDAVS. Sets the default port.</td></tr>
+      <tr><td><strong>Host / Port</strong></td><td>Server name or IP address and TCP port. A pasted <span class="path">ftp://user@host:21/</span> URL is cleaned up before connecting.</td></tr>
+      <tr><td><strong>Username / Password</strong></td><td>Login credentials. Leave the password empty for anonymous servers.</td></tr>
+      <tr><td><strong>Remote Path</strong></td><td>Starting directory on the server, for example <span class="path">/volume1/backup</span>. Empty means the login directory.</td></tr>
+      <tr><td><strong>Passive Mode</strong></td><td>Use PASV/EPSV (ticked) or PORT/EPRT active mode (unticked).</td></tr>
+      <tr><td><strong>Use FTPS</strong></td><td>Request TLS. With port 990 the client uses implicit TLS; on port 21 it uses explicit <span class="path">AUTH TLS</span>.</td></tr>
+      <tr><td><strong>Accept Untrusted / Self-signed Certs</strong></td><td>Continue when the server certificate is self-signed, expired, or issued by a private authority. This disables the identity check; use it only on a server you trust.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="figure">
+    <div class="diagram">
+      <div class="flow">
+        <div class="stack">
+          <div class="box accent"><h4>SuperCopy</h4><p>Source list / DestDir on the main window</p></div>
+          <div class="box"><h4>Saved site</h4><p>Name, protocol, host, port, credentials, path</p></div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="stack">
+          <div class="box"><h4>ftp:// or ftps://</h4><p>FTP / FTPS engine (Schannel TLS)</p></div>
+          <div class="box"><h4>webdav:// or webdavs://</h4><p>Native WinHTTP client (Pro)</p></div>
+          <div class="box"><h4>Server</h4><p>NAS, web host, or WebDAV share</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="figure-caption">Figure 6-1. A saved site is a named bundle of connection settings. The
+    Site Manager returns a URL to the main window; the transfer engine then opens the connection.</div>
+  </div>
+
+  <h2>6.3 Passive and active mode</h2>
+  <p>In <strong>passive</strong> mode the client opens both the control connection and the data
+  connection to the server. This is the default because it works through NAT and most firewalls. In
+  <strong>active</strong> mode the server connects back to a port on your PC; it can be faster on a
+  LAN, but it fails behind a firewall that does not forward the port. If a connection succeeds but a
+  directory listing or transfer hangs, try toggling this option.</p>
+
+  <h2>6.4 Certificates and trust</h2>
+  <p>FTPS uses the Windows Schannel stack. A certificate is accepted when Windows trusts its chain
+  and the name matches the host you typed. A self-signed certificate, a private CA, an expired
+  certificate, or a connection by IP address instead of the certificate’s DNS name normally fails.
+  The engine prints a specific TLS diagnostic; the fix is either to connect by the correct DNS name
+  or to tick <strong>Accept Untrusted / Self-signed Certs</strong> for that site.</p>
+  <p>WebDAVS uses WinHTTP’s certificate validation. The same untrusted-certificate switch is applied
+  to the WinHTTP request when the site is saved with it.</p>
+
+  <h2>6.5 The Advanced dialog</h2>
+  <p><strong>⚙ 進階設定… (Advanced Settings)</strong> opens a WinSCP-style dialog with four
+  categories. Press <strong>OK</strong> to apply the values to the site currently being edited, then
+  <strong>Save Site</strong> to persist them. The settings are stored per site.</p>
+  <table>
+    <thead><tr><th style="width:26%">Field</th><th>Behaviour</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Use passive mode</strong></td><td>Same switch as the main form.</td></tr>
+      <tr><td><strong>Server response timeout (seconds)</strong></td><td>Connect, read, and write timeouts for the control and data connections. Range 5–3600. Default 30.</td></tr>
+      <tr><td><strong>Keepalives (NOOP/PWD)</strong></td><td>Send a harmless command on the idle control connection so a NAT or firewall does not drop it. The interval is configurable (5–3600 s).</td></tr>
+      <tr><td><strong>IP version</strong></td><td>Auto, IPv4-only, or IPv6-only. A host with no address of the chosen family fails with a clear message.</td></tr>
+      <tr><td><strong>Minimum / maximum TLS version</strong></td><td>Constrains the Schannel protocol range, for example TLS 1.2–1.3. Use it when an old appliance cannot negotiate the default.</td></tr>
+      <tr><td><strong>Reuse TLS session</strong></td><td>Reserved. The value is saved, but session resumption on the data channel is not wired up in this build.</td></tr>
+      <tr><td><strong>Accept untrusted / self-signed certs</strong></td><td>Same switch as the main form.</td></tr>
+      <tr><td><strong>File name charset</strong></td><td>Auto, UTF-8, ANSI, or GBK/Big5. Applied when decoding MLSD/LIST text. UTF-8 is negotiated with <span class="path">OPTS UTF8 ON</span> as well.</td></tr>
+      <tr><td><strong>Cache directory listings</strong></td><td>Skip redundant <span class="path">CWD</span> commands while browsing the same folder.</td></tr>
+      <tr><td><strong>Transfer mode</strong></td><td>Binary (recommended) or ASCII text. Binary is set with <span class="path">TYPE I</span>.</td></tr>
+      <tr><td><strong>Transfer buffer size</strong></td><td>64 KB, 256 KB, 1 MB, 4 MB, or 16 MB. Used by the upload and download loops.</td></tr>
+    </tbody>
+  </table>
+  <p>Unlike the site manager in some earlier builds, these values are honoured when the site is used:
+  the timeout reaches the socket, keepalives run on the control connection, the TLS range reaches
+  Schannel, the charset reaches the listing decoder, and the buffer size reaches the transfer loop.
+  The single exception is <strong>Reuse TLS session</strong>, which is reserved.</p>
+
+  <h2>6.6 Saved sites and security</h2>
+  <p>Sites are stored in <span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span>. Passwords
+  are encrypted with the Windows Data Protection API (DPAPI) for the current user; they are not
+  stored in plain text. A different Windows account on the same PC cannot decrypt them. Deleting the
+  site deletes its stored credentials.</p>
+
+  <h2>6.7 What is not supported</h2>
+  <ul>
+    <li><strong>SFTP</strong> — no SSH2 transport is included. The option is visible because the
+    protocol selector is shared with later builds, but it returns a clear message. Use FTPS or
+    WebDAV/WebDAVS instead.</li>
+    <li><strong>Remote-to-remote transfer</strong> — copying from one FTP server directly to another
+    (FTP → FTP, FTP → WebDAV, and so on) is not implemented in this build. Download to a local folder,
+    then upload from that folder.</li>
+    <li><strong>NFSv3 client</strong> — there is no native NFS client. A mounted NFS share or an SMB
+    UNC path (<span class="path">\\server\share</span>) works through the normal Windows file APIs;
+    <span class="path">nfs://</span> URLs do not.</li>
+  </ul>
+</section>
+
+<!-- ============================== 7 ============================== -->
+<section class="chapter" id="ch7">
+  <h1><span class="n">7</span>Job management</h1>
+
+  <p class="lead">A registered job is a named source/destination pair with a mode and a daily time.
+  It is a convenience for repeated work, not a background service: a job runs when you load it and
+  press the action button, or when Windows Task Scheduler starts SuperCopy for it.</p>
+
+  <h2>7.1 Register a job</h2>
+  <ol class="steps">
+    <li>Choose <strong>JobMng → Job Register/Modify &amp; Delete…</strong> (<span class="kbd">Ctrl+J</span>).</li>
+    <li>Enter a <strong>Job Name</strong>. The name identifies the job in the list and in the scheduled task.</li>
+    <li>Fill <strong>Source</strong> and <strong>DestDir</strong>, using the <strong>File…</strong> and <strong>Folder…</strong> buttons if you prefer a picker. Multiple sources can be separated by semicolons.</li>
+    <li>Choose a <strong>Mode</strong> from the list. The same twelve modes are available as in the main window.</li>
+    <li>Set <strong>Daily Time</strong> in <strong>HH:MM</strong> format. This is the time that will be passed to Task Scheduler; 02:00 is used when the field is empty.</li>
+    <li>Click <strong>Register / Save Job</strong>. The job appears in the <strong>Registered Jobs</strong> list and is written to <span class="path">%APPDATA%\SuperCopy\jobs.json</span>.</li>
+  </ol>
+  <p><strong>Load into SuperCopy</strong> fills the main window with the selected job’s source,
+  destination, and mode. <strong>Delete Job</strong> removes it from the list and deletes its
+  scheduled task, if one was registered.</p>
+
+  <div class="note">
+    <strong>What a job stores</strong>
+    Name, source, destination, mode, and daily time. It does not store include/exclude patterns,
+    worker counts, or per-run option overrides; those come from the current Settings when the job
+    runs. If you need a different filter set, change Settings → Filters before starting the job.
+  </div>
+
+  <h2>7.2 Windows Task Scheduler</h2>
+  <p>There are two different commands, and they do different things:</p>
+  <table>
+    <thead><tr><th style="width:42%">Command</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td><strong>JobMng → Windows Task Scheduler…</strong></td><td>Opens the Windows Task Scheduler console (<span class="path">taskschd.msc</span>). SuperCopy does not create or edit a task from this menu item; it simply opens the console so you can inspect or change tasks.</td></tr>
+      <tr><td><strong>Add to Task Scheduler</strong> in the Job Management dialog</td><td>Runs <span class="path">schtasks.exe</span> to create a daily task named <span class="path">SuperCopy_&lt;job name&gt;</span> that starts SuperCopy with <span class="path">/job="&lt;job name&gt;"</span> at the chosen time. <strong>Pro only.</strong></td></tr>
+    </tbody>
+  </table>
+  <p>The scheduled task runs as the account that created it. If the job needs elevated rights, the
+  task must be configured to run with the highest privileges in Task Scheduler; SuperCopy does not
+  change the task’s security settings for you.</p>
+  <p><strong>Scheduling is partial in 1.0.0.</strong> The task does start SuperCopy with the job
+  loaded, but the normal shell-transfer path still asks for a destination before it starts the
+  copy. Check the first scheduled run and do not rely on the task as a fully silent background
+  service yet.</p>
+
+  <h2>7.3 Explorer context-menu integration</h2>
+  <p>SuperCopy can add its verbs to the Explorer right-click menu for files, folders, folder
+  backgrounds, and drives. Installation is per user, under
+  <span class="path">HKEY_CURRENT_USER\Software\Classes</span>, so it does not require administrator
+  rights and does not affect other accounts.</p>
+  <ul>
+    <li><strong>Quick install:</strong> <strong>Option → Install Explorer menu</strong>. This registers the standard Copy and Move verbs.</li>
+    <li><strong>Configured install:</strong> <strong>Settings → Integration</strong> lets you choose Copy, Delete, and Paste verbs, drag-and-drop Copy and Move, auto-close, tray behaviour, and the no-overwrite Move variant, then press <strong>Install shell extension</strong>. Some of these switches are stored but not applied in 1.0.0; the note below explains which.</li>
+    <li><strong>Remove:</strong> <strong>Option → Remove Explorer menu</strong>, or <strong>Uninstall shell extension</strong> on the Integration page.</li>
+  </ul>
+  <p>The verbs are named <strong>SuperCopy to…</strong>, <strong>SuperMove to…</strong>,
+  <strong>SuperDelete</strong>, and <strong>SuperPaste</strong>. On Windows 11 they appear under
+  <strong>Show more options</strong> (the classic menu) unless the Explorer settings hide them at the
+  top level. Explorer may need a new right-click or a restart before a newly installed verb appears.
+  The installer also creates a <strong>SendTo</strong> shortcut named <span class="path">SuperCopy</span>.</p>
+  <p>In 1.0.0 the <strong>Copy</strong> and <strong>Move</strong> verbs preload the selected paths and
+  open the destination prompt as intended. The <strong>Delete</strong> and <strong>Paste</strong> verbs
+  are registered but do not complete their action: the parser stores their flags and never applies
+  them. Use the main window for deletion and use Copy to… for a destination transfer.</p>
+
+  <div class="limit">
+    <strong>Delete and Paste verbs in 1.0.0</strong>
+    The Paste verb is registered with <span class="path">--paste --dest "&lt;folder&gt;"</span>, but
+    the parser does not consume either argument; it opens SuperCopy without setting a destination.
+    The Delete verb passes <span class="path">--delete</span> (and optionally
+    <span class="path">--no-confirm-del</span>), but those flags are parsed and never applied, so the
+    window does not switch to Delete. Copy and Move are the working shell verbs in this build.
+  </div>
+
+  <h2>7.4 Drag and drop</h2>
+  <p>Dropping files or folders on the main window adds them to the source list. Dropping a folder on
+  the <strong>DestDir</strong> field sets the destination. The two targets are deliberately separate:
+  a drop on the window never silently overwrites the destination.</p>
+  <p>When SuperCopy runs elevated, Windows may block a drag from a normal Explorer window. Use
+  <strong>Add Files</strong> or <strong>Add Folder</strong> in that case.</p>
+</section>
+
+<!-- ============================== 8 ============================== -->
+<section class="chapter" id="ch8">
+  <h1><span class="n">8</span>Settings reference</h1>
+
+  <p class="lead">Settings has seven pages: General, Transfer, Filters, Filesystem, Behavior,
+  Integration, and Advanced. Changes take effect when you press <strong>Save</strong>; there is no
+  Apply button. <strong>Cancel</strong> discards them, and <strong>Restore defaults</strong> resets
+  every control on every page to its documented default. The dialog is resizable and scales with the
+  monitor DPI.</p>
+
+  <p id="legend"><strong>†</strong> means the value is saved by the dialog but is not yet enforced by
+  the 1.0.0 transfer engine. Those controls are listed here for completeness and for forward
+  compatibility; do not build a workflow on them yet. Section 8.8 collects them in one place.</p>
+
+  <h2>8.1 General</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Language</td><td>Interface language: English, 繁體中文 (台灣), 繁體中文 (香港), 简体中文, 日本語, or Deutsch. The window, menus, and tooltips update after Save.</td></tr>
+      <tr><td>Default conflict policy</td><td>Overwrite, Skip, or Rename. Seeds the per-run <strong>If exists</strong> choice.</td></tr>
+      <tr><td>Default mode at startup</td><td>One of the twelve transfer modes. The main window starts in this mode.</td></tr>
+      <tr><td>Use MB/s instead of MiB/s notation</td><td>Decimal (1 MB = 1,000,000 bytes) rather than binary (1 MiB = 1,048,576 bytes) for speed and size labels.</td></tr>
+      <tr><td>Confirm before executing</td><td>Show a confirmation dialog before every transfer starts.</td></tr>
+      <tr><td>Ctrl+Execute shows the confirm dialog</td><td>Hold Ctrl when starting to force the confirmation even when the previous field is off.</td></tr>
+      <tr><td>Shows current speed in TransRate</td><td>Selects what the speed readout represents. † The 1.0.0 status strip always shows aggregate throughput; the Src/Dest/Src+Dest sub-options are saved only.</td></tr>
+      <tr><td>Info Update Span</td><td>How often the interface refreshes progress (250, 500, or 1000 ms).</td></tr>
+      <tr><td>Balloon Notification at Finish (if minimized)</td><td>Show a tray balloon when a job ends while the window is minimised. †</td></tr>
+      <tr><td>Add test creation mode (experiment/need to restart)</td><td>Developer experiment. † Leave it off.</td></tr>
+      <tr><td>Console</td><td>Opens a diagnostic console window for the current process. Useful when a network transfer fails and you want the protocol trace.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.2 Transfer</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Workers (0 = Auto)</td><td>Parallel file copy threads. Auto uses the logical CPU count capped at 32. Free editions allow automatic or up to 2 manual workers; higher manual values prompt for Pro.</td></tr>
+      <tr><td>Buffer size (MiB)</td><td>Streaming chunk size, 1–64 MiB. Superseded by the I/O unit when that field is non-zero (it is by default).</td></tr>
+      <tr><td>Small-file threshold (KiB)</td><td>Files at or below this size use the one-call fast path for Copy jobs without verification. 0 disables.</td></tr>
+      <tr><td>I/O unit (MB)</td><td>Actual streaming chunk size when non-zero, 1–64 MB, default 2 MB. Takes precedence over Buffer size.</td></tr>
+      <tr><td>OverLap I/O Num</td><td>FastCopy-parity overlap request count. † The engine issues one synchronous read and write per chunk in this build.</td></tr>
+      <tr><td>For SD cards / removable drives, don't use OverLap I/O</td><td>Removable-media variant of the overlap option. †</td></tr>
+      <tr><td>Retry count</td><td>Extra attempts after a transient read or write failure, 0–100, default 3.</td></tr>
+      <tr><td>Network timeout (seconds)</td><td>Upper bound for a network operation, 1–3600, default 30.</td></tr>
+      <tr><td>Direct I/O (Bypass OS Cache)</td><td>Requests unbuffered I/O. † Stored but not applied in 1.0.0.</td></tr>
+      <tr><td>Direct I/O threshold (MiB)</td><td>File-size threshold for Direct I/O. † Stored but not applied.</td></tr>
+      <tr><td>Write-Through (Immediate flush)</td><td>Flush every write to the device instead of caching it. Applied to streaming copies; usually slower.</td></tr>
+      <tr><td>Speed limit (MB/s, 0 = unlimited)</td><td>Throttles the copy by delaying between chunks. 0 is unlimited.</td></tr>
+      <tr><td>Always use Low I/O</td><td>Lowers worker CPU priority so foreground programs stay responsive.</td></tr>
+      <tr><td>CPU Affinity</td><td>None, assign read/write to one logical CPU, or assign read/write to separate logical CPUs. Applied to worker threads.</td></tr>
+      <tr><td>Verify after copy (SHA-256)</td><td>Reads each copy back and compares hashes. The label is historical; the algorithm is chosen in the next field.</td></tr>
+      <tr><td>Hash mode</td><td>xxHash64, MD5, SHA-1, SHA-256, SHA-512, SHA3-256, or SHA3-512. xxHash64 is the default.</td></tr>
+      <tr><td>Verify mode</td><td>Conventional Verify (implemented) or Perfect Verify (re-read both). † Perfect mode is saved but not distinguished by the engine.</td></tr>
+      <tr><td>At Verify Error</td><td>Rename to <span class="path">.sc_verify_err</span>, delete the destination, set the timestamp to 1980-01-01, or take no action.</td></tr>
+      <tr><td>Set timestamp to 1980 until verification complete</td><td>Marks a destination file with a 1980 date while it is unverified; a later run can recognise and retry it.</td></tr>
+      <tr><td>Files dated 1980 can be resumed from verification error</td><td>Lets verification resume a file that carries the 1980 mark.</td></tr>
+      <tr><td>Add verifyInfo (AltStream :sc_verify)</td><td>Writes the algorithm and hash into a named stream on the destination after a successful verification.</td></tr>
+      <tr><td>If not verifying, record the src hash value in the file log</td><td>Hashes the source for the log even when verification is off. †</td></tr>
+      <tr><td>TransRate includes verify speed</td><td>Counts verification bytes in the displayed throughput.</td></tr>
+      <tr><td>Timestamp tolerance (ms)</td><td>Allows a small difference when comparing timestamps, 0–3,600,000 ms. Default 0.</td></tr>
+      <tr><td>DST mode</td><td>Disallow daylight-saving grace, allow it for FAT/exFAT only, or always allow 60 minutes.</td></tr>
+      <tr><td>Allow DST grace time (60 min)</td><td>Shorthand for enabling the DST allowance; interacts with the mode above.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.3 Filters</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Include files</td><td>Semicolon/comma-separated wildcard whitelist. Default <span class="path">*</span>.</td></tr>
+      <tr><td>Exclude files</td><td>Wildcard blacklist, applied before inclusion. Default temporary and thumbnail names.</td></tr>
+      <tr><td>Exclude folders</td><td>Folder names whose subtrees are skipped entirely. Default VCS and build folders.</td></tr>
+      <tr><td>Min file size (KiB, 0 = none)</td><td>Lower size bound; 0 disables.</td></tr>
+      <tr><td>Max file size (MiB, 0 = none)</td><td>Upper size bound; 0 disables.</td></tr>
+      <tr><td>Only files modified on or after</td><td>Lower last-write date bound, <span class="path">YYYY-MM-DD</span>.</td></tr>
+      <tr><td>Only files modified on or before</td><td>Upper last-write date bound, <span class="path">YYYY-MM-DD</span>.</td></tr>
+      <tr><td>Don't create empty directories when filter is active</td><td>Suppresses destination folders that contain no selected files.</td></tr>
+      <tr><td>Try to delete directory, even if Filter is checked</td><td>Allows directory cleanup during Delete/Sync even when a filter is active.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.4 Filesystem</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Preserve timestamps</td><td>Applies source creation, access, and modification times to the copy. Default on.</td></tr>
+      <tr><td>Preserve attributes</td><td>Applies read-only, hidden, system, archive, and similar flags. Default on.</td></tr>
+      <tr><td>Force overwrite read-only files</td><td>Clears the read-only flag before replacing a destination, then restores it. Default on.</td></tr>
+      <tr><td>Preserve NTFS Alternate Data Streams (ADS)</td><td>Copies named streams. Default off.</td></tr>
+      <tr><td>Copy Access Control Lists (ACL)</td><td>Copies the security descriptor. Pro. Default off; usually needs elevation.</td></tr>
+      <tr><td>Copy file owner</td><td>Copies owner and primary group. Pro. Default off; needs elevation.</td></tr>
+      <tr><td>Pre-allocate destination disk space</td><td>Reserves the file size before writing. Default on.</td></tr>
+      <tr><td>Symlinks / Junctions</td><td>Skip, copy as link, or follow. † The 1.0.0 engine always skips reparse points; the choice is saved but not applied.</td></tr>
+      <tr><td>Reproduce Hardlink</td><td>Recreates hard-link relationships on NTFS destinations when the source files share an inode. Default off.</td></tr>
+      <tr><td>Shared open Dest on Copy/Move</td><td>Opens the destination with a sharing mode that lets another process read or write it during the copy. Off by default; can expose a half-written file.</td></tr>
+      <tr><td>Wipe &amp; Delete</td><td>Overwrites file data with zeros (one pass) before deleting during Move, Delete, and Sync cleanup. Default off.</td></tr>
+      <tr><td>Use NSA method for Wipe &amp; Delete</td><td>Three-pass overwrite (random, complement, random) instead of one zero pass. Slow and reserved for sensitive media.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.5 Behavior</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Minimize to notification area</td><td>The minimise button hides the window to the tray instead of the taskbar.</td></tr>
+      <tr><td>Close button hides to notification area</td><td>The close button hides instead of exiting. A running job keeps going.</td></tr>
+      <tr><td>Show notifications</td><td>Show a visual tray notification when a job completes or fails. No sound is used.</td></tr>
+      <tr><td>Action on completion</td><td>Do nothing, show a notification, put the computer to sleep, or shut it down after the queue finishes.</td></tr>
+      <tr><td>Confirm before Move</td><td>Ask before a Move starts, because the source will be deleted.</td></tr>
+      <tr><td>Confirm before Sync deletion</td><td>Ask before a Sync removes destination-only files.</td></tr>
+      <tr><td>Move one-by-one (delete source immediately after each copy)</td><td>Deletes each source as soon as its file is safely written, instead of waiting for the whole job. Reduces peak space use.</td></tr>
+      <tr><td>Change Move(Overwrite) to Move(Size/Date)</td><td>Treats Move (Overwrite) as a size/date move: skip a source when the destination already matches.</td></tr>
+      <tr><td>Move one by one (verify before delete)</td><td>Verifies each copy before deleting its source during a Move.</td></tr>
+      <tr><td>Delete before copying in Sync mode</td><td>Removes orphan destination files before copying new ones, freeing space early.</td></tr>
+      <tr><td>Use a modified name, if destdir same as src’s parent</td><td>When source and destination folders are the same, rename instead of overwriting the file with itself.</td></tr>
+      <tr><td>Prevent system sleep during transfers</td><td>Keeps the PC awake while a job is running. Default on.</td></tr>
+      <tr><td>Execute command on completion</td><td>Runs a command or script after a fully successful job. Runs hidden; the exit code is not surfaced in the UI.</td></tr>
+      <tr><td>WebHook notification URL</td><td>POSTs a small JSON payload to the URL after a completed job. Useful for Slack, Discord, Teams, or a NAS monitor.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.6 Integration</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Enable</td><td>Turns the Explorer integration on or off and installs/removes the verbs immediately.</td></tr>
+      <tr><td>Elevate</td><td>Reopens the Settings dialog with administrator rights, for environments where registry or policy access requires it.</td></tr>
+      <tr><td>For the current user (note)</td><td>The verbs are written under HKEY_CURRENT_USER. This note explains the scope.</td></tr>
+      <tr><td>Right click Menu: Copy / Delete / Paste</td><td>Which verbs appear on the file, folder, background, and drive menus.</td></tr>
+      <tr><td>Right click Menu: Use sub menu</td><td>Collapse the verbs into a submenu. † Saved but not applied to the registry layout in 1.0.0.</td></tr>
+      <tr><td>Drag/Drop Menu: Copy / Move</td><td>Adds drag-and-drop verbs for copy and move.</td></tr>
+      <tr><td>Drag/Drop Menu: Use sub menu</td><td>Collapse drag-and-drop verbs. †</td></tr>
+      <tr><td>Hook default D&amp;D</td><td>Intercept the shell’s default drag-and-drop. †</td></tr>
+      <tr><td>Confirm every time</td><td>Ask on each drag-and-drop operation. †</td></tr>
+      <tr><td>Shell right click Copy mode</td><td>Which transfer mode a shell Copy uses. † The installed verb currently starts the default copy mode.</td></tr>
+      <tr><td>Auto close, if no error</td><td>Adds <span class="path">--auto-close</span> to the verb. † 1.0.0 parses the flag but does not close the window.</td></tr>
+      <tr><td>Don't confirm Delete (danger)</td><td>Adds <span class="path">--delete --no-confirm-del</span>. † The Delete verb and both flags are not applied in 1.0.0.</td></tr>
+      <tr><td>Don't confirm in Copy(drag&amp;drop) / Move / Paste</td><td>Suppresses the shell-operation confirmations. †</td></tr>
+      <tr><td>Don't display in top level menu for Win11</td><td>Keeps the verbs out of the Windows 11 top-level menu. †</td></tr>
+      <tr><td>"Move" uses "Move (No overwrite)" (Pro only)</td><td>Registers the move verb with <span class="path">--move-no-overwrite</span>. † The verb starts a Move, but the no-overwrite rule is not applied in 1.0.0.</td></tr>
+      <tr><td>Run in tasktray</td><td>Adds <span class="path">--tray</span> to the verb. † 1.0.0 parses the flag but does not start minimised.</td></tr>
+      <tr><td>Install shell extension / Uninstall shell extension</td><td>Writes or removes the HKCU verbs and the SendTo shortcut. A status line reports whether the menu is currently installed.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.7 Advanced</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">Field</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Physical Drive Topology Mode</td><td>Auto, Same HDD, or Diff HDD. See Chapter 5.</td></tr>
+      <tr><td>Drives that are always run in parallel</td><td>Letters whose jobs skip same-disk serialisation, for example <span class="path">CE</span>.</td></tr>
+      <tr><td>Manual settings of physical drive group</td><td>Groups of letters that share one device, for example <span class="path">CD,EF</span>.</td></tr>
+      <tr><td>Detected drives</td><td>Live list of current letters with label, file system, size, physical disk, and HDD/SSD. Re-scans on entry and on Refresh.</td></tr>
+      <tr><td>Add to parallel / Add as one group / Refresh</td><td>Applies the selected letters to the two fields above, or re-enumerates the drives. See 5.6.</td></tr>
+      <tr><td>Physical drive group decision policy of network drive</td><td>Same UNC share, same server, or all UNC paths treated as one group.</td></tr>
+      <tr><td>Max number of running SuperCopy procs</td><td>Intended cap on concurrent instances. † Not enforced in 1.0.0.</td></tr>
+      <tr><td>Don't wait for other running SuperCopy to finish</td><td>Intended scheduling switch. † Not enforced.</td></tr>
+      <tr><td>Log file path</td><td>Where the transfer summary is appended. Empty uses <span class="path">%LOCALAPPDATA%\SuperCopy\logs\supercopy.log</span>.</td></tr>
+      <tr><td>Open FileLog Dir</td><td>Opens the log folder in Explorer, creating it if needed.</td></tr>
+      <tr><td>Log verbosity</td><td>Stored level 0–3. † In 1.0.0 the file log always receives one summary line per finished job.</td></tr>
+      <tr><td>Write transfer summary to the file log</td><td>Enables that summary line. On by default.</td></tr>
+      <tr><td>Write to Error Log / ACL errors / AltStream errors</td><td>Separate error-log switches. † No separate error log is written in 1.0.0.</td></tr>
+      <tr><td>Number of history items for Execution/Src/DestDir</td><td>Intended size of the path history lists. † The main window has no MRU dropdown in 1.0.0.</td></tr>
+      <tr><td>Keep main window always on top</td><td>Pins the window above other windows. Also available from the Option menu.</td></tr>
+      <tr><td>NonStop (continue on errors without aborting)</td><td>Intended “never stop for a failed file”. † The engine already continues with other files and does not abort the queue; this switch is not consulted.</td></tr>
+      <tr><td>Pre-scan estimation before copying</td><td>Intended upfront byte count for an accurate ETA. † Not used; the engine discovers sizes while it scans.</td></tr>
+      <tr><td>Windows Defender exclusion during transfer (Admin)</td><td>Adds a Defender process exclusion while the job runs and removes it at the end. Requires elevation; has no effect otherwise.</td></tr>
+      <tr><td>Directory Fetch: Enable Large fetch mode</td><td>Intended faster directory enumeration. † Not used in 1.0.0.</td></tr>
+      <tr><td>Check for updates on startup</td><td>Fetches the update feed in the background at startup. Offline failures are silent.</td></tr>
+      <tr><td>Update feed URL</td><td>Override for the update manifest location. Leave it empty to use the built-in feed.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.8 Settings saved but not yet enforced</h2>
+  <p>The following controls are stored in <span class="path">settings.json</span> and survive a
+  restart, but the 1.0.0 engine does not read them. They are listed so that you do not spend time
+  tuning a value that has no effect yet. This is not a promise of a future release.</p>
+  <table class="compact">
+    <thead><tr><th style="width:45%">Control</th><th>Effect in 1.0.0</th></tr></thead>
+    <tbody>
+      <tr><td>Direct I/O and Direct I/O threshold</td><td>No unbuffered I/O; buffered streaming is used.</td></tr>
+      <tr><td>OverLap I/O Num and removable-media variant</td><td>One synchronous read/write per chunk.</td></tr>
+      <tr><td>Perfect Verify mode</td><td>Conventional verification is always used.</td></tr>
+      <tr><td>Symlinks / Junctions policy</td><td>Reparse points are skipped.</td></tr>
+      <tr><td>NonStop</td><td>The queue already continues after per-file failures.</td></tr>
+      <tr><td>Pre-scan estimation</td><td>Sizes are discovered during the scan; no separate pre-scan.</td></tr>
+      <tr><td>Large fetch</td><td>Normal directory enumeration is used.</td></tr>
+      <tr><td>Max parallel processes and “don’t wait”</td><td>Instances are not limited or coordinated.</td></tr>
+      <tr><td>Log verbosity</td><td>One summary line per job is written.</td></tr>
+      <tr><td>Error log, ACL errors, AltStream errors</td><td>No separate error log.</td></tr>
+      <tr><td>History items count</td><td>No MRU history list in the main window.</td></tr>
+      <tr><td>Speed display mode and the three speed checkboxes</td><td>Aggregate throughput is shown.</td></tr>
+      <tr><td>Balloon notification at finish</td><td>Completion notifications follow <em>Show notifications</em>.</td></tr>
+      <tr><td>Test creation mode</td><td>No effect.</td></tr>
+      <tr><td>Explorer Delete and Paste verbs</td><td>Registered, but their flags are not applied; Copy and Move are the working verbs.</td></tr>
+      <tr><td><span class="path">--delete</span>, <span class="path">--no-confirm-del</span></td><td>Parsed, not applied; the window keeps its current mode.</td></tr>
+      <tr><td><span class="path">--auto-close</span>, <span class="path">--tray</span></td><td>Parsed, not applied; the window stays open and visible.</td></tr>
+      <tr><td><span class="path">--move-no-overwrite</span></td><td>The Move starts, but the no-overwrite rule is not applied.</td></tr>
+      <tr><td>Explorer submenu, hook default drag-and-drop, confirm every time, no-confirm shell operations, Win11 top-level switch, shell copy mode</td><td>The registry verbs are written in their standard layout with the documented command lines.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================== 9 ============================== -->
+<section class="chapter" id="ch9">
+  <h1><span class="n">9</span>Licensing</h1>
+
+  <p class="lead">SuperCopy runs without a licence as the Free edition. A Pro key unlocks the
+  additional capabilities listed below. The key is issued for one computer and works offline.</p>
+
+  <h2>9.1 Free and Pro</h2>
+  <table>
+    <thead><tr><th style="width:38%">Capability</th><th style="width:12%">Free</th><th>Pro</th></tr></thead>
+    <tbody>
+      <tr><td>Local copy, move, delete, sync, verify</td><td>Yes</td><td>Yes</td></tr>
+      <tr><td>Filters, conflict policy, metadata, verification</td><td>Yes</td><td>Yes</td></tr>
+      <tr><td>FTP and FTPS (explicit and implicit)</td><td>Yes</td><td>Yes</td></tr>
+      <tr><td>WebDAV and WebDAVS</td><td>No</td><td>Yes</td></tr>
+      <tr><td>Worker threads</td><td>Automatic, or up to 2 manual</td><td>Up to 32 manual</td></tr>
+      <tr><td>NTFS ACL and owner preservation</td><td>No</td><td>Yes</td></tr>
+      <tr><td>Create a Windows scheduled task from Job Management</td><td>No</td><td>Yes</td></tr>
+      <tr><td>SFTP</td><td>No</td><td>Listed, but not included in this build</td></tr>
+      <tr><td>Shell integration, jobs, portable use</td><td>Yes</td><td>Yes</td></tr>
+    </tbody>
+  </table>
+  <p>“Free” is a full copy and move tool, not a trial with a time limit or a file-count limit. The Pro
+  prompt appears when you select a gated control, and you can dismiss it and continue with the Free
+  behaviour.</p>
+
+  <h2>9.2 The offline, machine-locked key</h2>
+  <p>This build uses an offline key. There is no account, no e-mail field, and no activation server.
+  The program derives a <strong>Machine ID</strong> from stable hardware and system identifiers
+  (the system volume serial number and the Windows Machine GUID). The ID has the form
+  <span class="path">SC-XXXX-XXXX-XXXX-XXXX</span>. A licence key is cryptographically signed for that
+  ID and has the form <span class="path">SCPRO-XXXX-XXXX-XXXX-XXXX-XXXX</span>.</p>
+  <p>Because the key is bound to the ID, it cannot be copied to another PC. A key issued for one
+  machine is rejected on another with <em>Invalid License Key for this Machine ID.</em> If Windows is
+  reinstalled, the system volume is replaced, or the Machine GUID is reset, the ID changes and a new
+  key is required. Keep the key with your purchase records.</p>
+
+  <h2>9.3 Activate Pro</h2>
+  <ol class="steps">
+    <li>Choose <strong>Help → Pro Registration</strong> (or press <span class="kbd">Ctrl+L</span>). The dialog shows the current edition and the <strong>Machine ID (Locked)</strong> field.</li>
+    <li>Click <strong>Copy Machine ID</strong>. The ID is placed on the clipboard.</li>
+    <li>Send that ID to the supplier or reseller you obtained SuperCopy from, and receive a key for it. The manual deliberately does not include a key-generation procedure.</li>
+    <li>Paste the key into the <strong>License Key</strong> field.</li>
+    <li>Click <strong>Activate Pro</strong>. A valid key changes the status to <em>Pro Edition Activated</em> and shows the tier name.</li>
+    <li>Close the dialog. The title bar changes to <strong>SuperCopy Pro [Activated]</strong>, and the key is saved in <span class="path">%APPDATA%\SuperCopy\settings.json</span>.</li>
+  </ol>
+  <p>Activation is immediate; restarting is not required. If the dialog reports an invalid key, check
+  that the key belongs to the ID currently displayed, that all characters are present, and that the
+  key was not truncated by the clipboard or the message. The status line appends the specific reason,
+  for example a machine mismatch or a format error.</p>
+
+  <h2>9.4 Moving to another PC</h2>
+  <p>A Pro key is not transferable by editing <span class="path">settings.json</span>. On the new PC,
+  open <strong>Help → Pro Registration</strong>, copy the new Machine ID, and obtain a key for it. The
+  old key remains valid on the old PC, but it is not portable.</p>
+
+  <h2>9.5 Coming later</h2>
+  <p>An optional online activation flow — where the licence e-mail or order reference is checked
+  against a server and the key is delivered or confirmed online — is planned but is <strong>not part
+  of version 1.0.0</strong>. There is no e-mail field, no account, and no server endpoint in this
+  build, and no date is promised for that mode. The offline path described above is the complete
+  licensing flow for this release. Until an online mode ships, nothing about activation requires an
+  internet connection.</p>
+
+  <div class="note">
+    <strong>Privacy of the Machine ID</strong>
+    The ID is derived locally and is not transmitted anywhere during normal use. It appears in the
+    registration dialog only. The optional update check contacts the update feed; it does not send
+    the Machine ID or the licence key.
+  </div>
+</section>
+
+<!-- ============================== 10 ============================== -->
+<section class="chapter" id="ch10">
+  <h1><span class="n">10</span>Command line</h1>
+
+  <p class="lead">The portable executable accepts a small, stable set of switches. They are intended
+  for Explorer integration, scheduled jobs, and diagnostics. Options are case-sensitive and may be
+  written with either a forward slash or two hyphens only where the table says so.</p>
+
+  <h2>10.1 Accepted switches and their 1.0.0 behaviour</h2>
+  <table class="tight">
+    <thead><tr><th style="width:27%">Switch</th><th style="width:20%">Argument</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">--sources</span></td><td>One or more paths</td><td>Preloads the source list. Every following argument that does not start with <span class="path">--</span> is treated as a path, so put other options before or after the whole block.</td></tr>
+      <tr><td><span class="path">--move</span></td><td>None</td><td>Uses Move for the preloaded sources instead of Copy.</td></tr>
+      <tr><td><span class="path">--move-no-overwrite</span></td><td>None</td><td>Parsed. Starts a Move, but the no-overwrite rule is not applied in 1.0.0; the current <em>If exists</em> policy is used.</td></tr>
+      <tr><td><span class="path">--delete</span></td><td>None</td><td>Parsed but not applied in 1.0.0. The preloaded sources stay in the current Copy/Move mode.</td></tr>
+      <tr><td><span class="path">--no-confirm-del</span></td><td>None</td><td>Parsed but not applied in 1.0.0 (it only matters with the unwired Delete path).</td></tr>
+      <tr><td><span class="path">--auto-close</span></td><td>None</td><td>Parsed but not applied in 1.0.0; the window stays open after the job.</td></tr>
+      <tr><td><span class="path">--tray</span></td><td>None</td><td>Parsed but not applied in 1.0.0; the window opens normally.</td></tr>
+      <tr><td><span class="path">/job=&lt;name&gt;</span>, <span class="path">--job=&lt;name&gt;</span>, <span class="path">--job &lt;name&gt;</span></td><td>Job name</td><td>Loads a registered job: source, destination, and mode. The task scheduler uses this form.</td></tr>
+      <tr><td><span class="path">--install</span></td><td>None</td><td>Copies the executable to <span class="path">%LOCALAPPDATA%\Programs\SuperCopy</span> and installs the Explorer menu, then exits.</td></tr>
+      <tr><td><span class="path">--uninstall</span></td><td>None</td><td>Removes the Explorer menu and deletes that installed folder, then exits. Settings and logs are not removed.</td></tr>
+      <tr><td><span class="path">--install-shell</span></td><td>None</td><td>Hidden maintenance entry point: installs the Explorer verbs only. Exit code 0 on success, 1 on failure.</td></tr>
+      <tr><td><span class="path">--uninstall-shell</span></td><td>None</td><td>Hidden maintenance entry point: removes the Explorer verbs only.</td></tr>
+      <tr><td><span class="path">--selftest</span>, <span class="path">--self-test</span></td><td>None</td><td>Runs the headless render/copy self-test and exits. For diagnostics, not for normal use.</td></tr>
+      <tr><td><span class="path">--copy-src</span></td><td>Path</td><td>Self-test copy source. Used with <span class="path">--selftest</span>.</td></tr>
+      <tr><td><span class="path">--copy-dst</span></td><td>Path</td><td>Self-test copy destination. Used with <span class="path">--selftest</span>.</td></tr>
+      <tr><td><span class="path">--settings-dialog</span></td><td>None</td><td>Hidden verification flag: opens Settings at startup.</td></tr>
+      <tr><td><span class="path">--fail-render</span></td><td>None</td><td>Hidden developer flag used with <span class="path">--selftest</span> to prove that the self-test can fail.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>10.2 Examples</h2>
+  <div class="mono-block">SuperCopy.exe --sources "D:\Photos" "D:\Docs" --move
+SuperCopy.exe --sources "\\nas\media\2025" --move
+SuperCopy.exe /job="DailyBackup"
+SuperCopy.exe --selftest --copy-src "D:\test-src" --copy-dst "D:\test-dst"</div>
+  <p>Quote any path that contains a space. In PowerShell, the call operator <span class="path">&amp;</span>
+  is needed when the executable path itself is quoted:</p>
+  <div class="mono-block">&amp; "C:\Tools\SuperCopy\SuperCopy.exe" --sources "D:\Photos" --move</div>
+  <p>Exit code 0 means the process completed normally. A non-zero code means the window could not be
+  created, a shutdown/render failure occurred, or a self-test failed. A normal copy that finishes with
+  per-file errors still exits 0; the errors are reported in the window and the log, because the
+  process itself did complete.</p>
+
+  <h2>10.3 Arguments written by the shell integration</h2>
+  <p>The Explorer verbs and the elevation command write the following arguments. They are listed here
+  so that a script author does not mistake them for supported public switches.</p>
+  <table class="compact">
+    <thead><tr><th style="width:26%">Argument</th><th>Written by</th><th>Status in 1.0.0</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">--paste</span></td><td>SuperPaste verb</td><td>Not parsed. The verb opens the window without a paste operation.</td></tr>
+      <tr><td><span class="path">--dest "&lt;folder&gt;"</span></td><td>SuperPaste verb; elevation relaunch</td><td>Not parsed. Use <span class="path">--sources</span> and set the destination in the window.</td></tr>
+    </tbody>
+  </table>
+  <p>Shell copy, move, and delete verbs use the supported switches and do work. Paste does not; this
+  is a known gap in this build.</p>
+</section>
+
+<!-- ============================== 11 ============================== -->
+<section class="chapter" id="ch11">
+  <h1><span class="n">11</span>Troubleshooting</h1>
+
+  <p class="lead">Most failures are one of: a permission, a path, a network route, a certificate, or a
+  filter that excluded everything. The table quotes the actual text the program can show and gives the
+  shortest reliable fix.</p>
+
+  <table class="tight">
+    <thead><tr><th style="width:31%">Message or symptom</th><th style="width:27%">Likely cause</th><th>What to do</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Settings could not be saved.</strong><br><span class="small">with “settings could not be written: run SuperCopy normally, not from a restricted/sandboxed shell, or delete %APPDATA%\\SuperCopy\\settings.json so it is re-created”</span></td><td>The profile folder is read-only, the file is owned by an administrator from an elevated run, or the program is running inside a restricted shell.</td><td>Close the elevated instance. Run SuperCopy normally and save again. If it still fails, delete <span class="path">%APPDATA%\SuperCopy\settings.json</span> and restart; settings return to defaults.</td></tr>
+      <tr><td><strong>Tray icon unavailable</strong></td><td>Explorer is not running, the notification area is disabled by policy, or the shell is restarting.</td><td>The copy still works. Restart Explorer or sign out and in. Avoid relying on minimise-to-tray until the icon returns.</td></tr>
+      <tr><td><strong>Access is denied.</strong> (Win32 5)</td><td>The account lacks read permission on the source, write permission on the destination, or the file is locked by another process.</td><td>Close the program holding the file. Run SuperCopy elevated if the folder is protected. Check the destination folder’s security. For a read-only destination, see the next row.</td></tr>
+      <tr><td>Destination file will not overwrite; it is read-only</td><td>The destination has the read-only attribute and <em>Force overwrite read-only files</em> is off.</td><td>Turn that option on in <strong>Settings → Filesystem</strong>, or clear the attribute in Explorer and retry.</td></tr>
+      <tr><td><strong>The filename or extension is too long.</strong> (Win32 206)</td><td>The full path exceeds the extended-length limit even after the <span class="path">\\?\</span> prefix is applied.</td><td>Shorten the destination folder or the file name. SuperCopy prefixes long paths automatically, but a path beyond the Windows limit cannot be opened by any program.</td></tr>
+      <tr><td><strong>Checksum mismatch (SHA-256): source and destination differ</strong></td><td>The copy was altered in transit or on disk: failing cable, bad sector, aggressive antivirus, or a network write that did not reach the server.</td><td>Re-run the copy for the failed file. Try another cable/port, enable <em>Write-Through</em>, and test the destination disk. If the source itself is failing, read errors appear before verification.</td></tr>
+      <tr><td><strong>Size mismatch: source is X bytes, destination is Y bytes</strong></td><td>The destination was truncated: full disk, interrupted write, or a filter/agent that changed the file.</td><td>Free space on the destination and re-run. <em>Pre-allocate destination disk space</em> surfaces a full disk before writing.</td></tr>
+      <tr><td><strong>Checksum verification could not be completed: …</strong></td><td>The destination could not be read back (permission, disconnect, removable media removed).</td><td>Reconnect the media, confirm the file exists, and verify again. Check the appended Win32 message for the exact reason.</td></tr>
+      <tr><td><strong>連線逾時 (Winsock: 10060 / WSAETIMEDOUT)</strong></td><td>No route to the FTP server, a firewall drop, a sleeping NAS, or the wrong port.</td><td>Ping the host, confirm the port (21, 990, 80, or 443), check VPN/firewall, and retry. Try passive mode if active mode was selected.</td></tr>
+      <tr><td><strong>連線被拒絕 (Winsock: 10061 / WSAECONNREFUSED)</strong></td><td>Nothing is listening on that port, or the service is bound to another interface.</td><td>Confirm the FTP/WebDAV service is running and the port is correct. Port 22 is SSH, not FTP.</td></tr>
+      <tr><td><strong>TLS 憑證根授權單位不受信任 (0x80090325 / SEC_E_UNTRUSTED_ROOT)</strong></td><td>The server uses a self-signed certificate or a private CA that Windows does not trust.</td><td>Tick <strong>Accept Untrusted / Self-signed Certs</strong> for that site, or install the CA certificate in Windows. Prefer a proper certificate for anything beyond a lab.</td></tr>
+      <tr><td><strong>TLS 伺服器主機名稱不符 (0x80090322 / SEC_E_WRONG_PRINCIPAL)</strong></td><td>You connected by IP address, but the certificate names a DNS host.</td><td>Use the certificate’s DNS name, or accept the untrusted certificate for that site.</td></tr>
+      <tr><td><strong>FTPS 錯誤：伺服器拒絕 AUTH TLS/SSL</strong></td><td>Explicit TLS was requested but the server only supports plain FTP or implicit FTPS.</td><td>Switch the protocol to FTPS implicit (port 990) if the server requires it, or to plain FTP only if the network is trusted.</td></tr>
+      <tr><td><strong>SFTP 需要完整 SSH2 傳輸層，此版本未包含…</strong></td><td>SFTP is listed in the protocol selector but is not implemented in this build.</td><td>Use FTPS (explicit, port 21), WebDAV, or WebDAVS. SFTP is not a configuration problem you can fix.</td></tr>
+      <tr><td><strong>【Pro 專屬功能】…需要 SuperCopy Pro 授權</strong></td><td>A Pro-only protocol or the Task Scheduler registration was used without a valid key.</td><td>Activate Pro (Chapter 9), or use FTP/FTPS and a manual job in the Free edition.</td></tr>
+      <tr><td><strong>Engine could not start</strong></td><td>The engine could not be created: destination invalid, no items selected, or a resource failure.</td><td>Check that at least one item is selected and the destination is valid. Clear the list and add the items again. Restart the program if it persists.</td></tr>
+      <tr><td><strong>Nothing to copy: the selected items no longer exist or were excluded by filters.</strong></td><td>Every item was deleted/moved since it was added, or the Filters page excluded all of them.</td><td>Clear the view filter (<span class="kbd">Esc</span>), check <strong>Settings → Filters</strong>, and re-add the source.</td></tr>
+      <tr><td><strong>Source and destination refer to the same file</strong></td><td>The destination resolves to the source itself.</td><td>Choose a different destination folder. For an in-place update, use a temporary destination and then replace.</td></tr>
+      <tr><td><strong>Disk is full</strong></td><td>No free space for the current file or for pre-allocation.</td><td>Free space, or disable pre-allocation to copy smaller files first. A Sync with delete-first can release space earlier.</td></tr>
+      <tr><td><strong>Scheduler error: schtasks failed: …</strong></td><td>Task Scheduler refused the task: insufficient rights, the service is disabled, or the task name already exists with different security.</td><td>Open <strong>JobMng → Windows Task Scheduler…</strong> and inspect the task. Run SuperCopy as the account that should own the task. Pro is required.</td></tr>
+      <tr><td><strong>The Explorer menu could not be installed.</strong></td><td>The HKCU registry key could not be written, usually because of policy or security software.</td><td>Retry from a normal (non-sandboxed) session. Check with your administrator whether shell verbs are blocked. The rest of the program is unaffected.</td></tr>
+      <tr><td><strong>WebDAV: … 401 / 403 / 404 / 507</strong></td><td>Wrong credentials, no permission on the collection, wrong path, or the server is out of space.</td><td>Fix the credential or path in the site, create the parent collection, and free server space. The numeric HTTP status is included in the message.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="tip">
+    <strong>Get a better diagnosis</strong>
+    Open <strong>Settings → General → Console</strong> before reproducing a remote failure. The
+    console prints the FTP conversation and the TLS error codes. For a local failure, the status
+    detail line always carries the first Win32 message; the transfer summary in the log carries the
+    counts.
+  </div>
+</section>
+
+<!-- ============================== 12 ============================== -->
+<section class="chapter" id="ch12">
+  <h1><span class="n">12</span>Keyboard and accessibility</h1>
+
+  <p class="lead">The main window and every dialog are operable without a mouse. Focus is always
+  visible when it was reached from the keyboard, and the tab order follows the visual order.</p>
+
+  <h2>12.1 Main-window shortcuts</h2>
+  <table class="compact">
+    <thead><tr><th style="width:26%">Keys</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td><span class="kbd">Tab</span> / <span class="kbd">Shift+Tab</span></td><td>Move focus through the currently visible controls.</td></tr>
+      <tr><td><span class="kbd">Space</span> / <span class="kbd">Enter</span></td><td>Activate the focused button, checkbox, or mode.</td></tr>
+      <tr><td><span class="kbd">↑</span> <span class="kbd">↓</span> <span class="kbd">Home</span> <span class="kbd">End</span> <span class="kbd">PgUp</span> <span class="kbd">PgDn</span></td><td>Move the focused row in the file grid; add <span class="kbd">Shift</span> to extend the selection.</td></tr>
+      <tr><td><span class="kbd">Ctrl+O</span></td><td>Add Files.</td></tr>
+      <tr><td><span class="kbd">Ctrl+Shift+O</span></td><td>Add Folder.</td></tr>
+      <tr><td><span class="kbd">Ctrl+,</span></td><td>Open Settings.</td></tr>
+      <tr><td><span class="kbd">Ctrl+F</span></td><td>Filter the file grid.</td></tr>
+      <tr><td><span class="kbd">Ctrl+W</span></td><td>Swap source and destination.</td></tr>
+      <tr><td><span class="kbd">Ctrl+Z</span> / <span class="kbd">Ctrl+Y</span></td><td>Undo / redo a list edit such as add or clear.</td></tr>
+      <tr><td><span class="kbd">Ctrl+A</span></td><td>Select all rows.</td></tr>
+      <tr><td><span class="kbd">Ctrl+C</span> / <span class="kbd">Ctrl+X</span> / <span class="kbd">Ctrl+V</span></td><td>Copy, cut, or paste file paths in the list.</td></tr>
+      <tr><td><span class="kbd">Ctrl+D</span></td><td>Clear the list.</td></tr>
+      <tr><td><span class="kbd">Ctrl+J</span></td><td>Open Job Management.</td></tr>
+      <tr><td><span class="kbd">Ctrl+R</span></td><td>Open the remote-site manager for the source.</td></tr>
+      <tr><td><span class="kbd">Ctrl+L</span></td><td>Open Pro Registration.</td></tr>
+      <tr><td><span class="kbd">Ctrl+T</span></td><td>Open Font &amp; Typography Settings.</td></tr>
+      <tr><td><span class="kbd">F1</span></td><td>About SuperCopy.</td></tr>
+      <tr><td><span class="kbd">F5</span> / <span class="kbd">F6</span></td><td>Start a Copy / Start a Move.</td></tr>
+      <tr><td><span class="kbd">Space</span> (while running)</td><td>Pause or resume the job.</td></tr>
+      <tr><td><span class="kbd">Delete</span></td><td>Remove the selected rows from the list.</td></tr>
+      <tr><td><span class="kbd">Esc</span></td><td>Clear the view filter. It does not cancel a running copy.</td></tr>
+      <tr><td><span class="kbd">Alt+F4</span></td><td>Exit. If a job is running, the close guard appears first.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>12.2 Tab order and focus</h2>
+  <p>The focus order is built from the controls that are visible at that moment, so a disabled
+  destination or an empty list is skipped. The normal order is: Add Files → Add Folder → Remove →
+  Clear → Source → Swap → DestDir → Browse → Copy/Move → If-exists policy → Verify → Timestamps →
+  Attributes → ACL → Workers −/+ → file grid → action buttons. When the list is empty, the empty-state
+  Add Files/Add Folder buttons take part instead of the grid.</p>
+  <p>A keyboard-reached control shows a two-tone focus ring. The list keeps a separate focused row
+  from the selected rows, so you can move the focus without changing the selection. The destination
+  field shows a danger frame when invalid, and that frame remains distinct from the focus ring.</p>
+
+  <h2>12.3 Dialogs</h2>
+  <ul>
+    <li><span class="kbd">Tab</span> / <span class="kbd">Shift+Tab</span> move between dialog controls.</li>
+    <li><span class="kbd">Enter</span> activates the default button (Save, OK, or the non-destructive choice).</li>
+    <li><span class="kbd">Esc</span> cancels the dialog, except where the dialog has no cancel action.</li>
+    <li>Arrow keys change combo-box values; <span class="kbd">Home</span>/<span class="kbd">End</span> jump to the first/last item.</li>
+    <li>The close-while-running guard defaults to the non-destructive choice, so a stray <span class="kbd">Enter</span> does not cancel the job.</li>
+  </ul>
+
+  <h2>12.4 High contrast and reduced motion</h2>
+  <p>When a Windows high-contrast theme is active, the main window and Settings dialog map their
+  colours to the system palette. Borders and focus rings remain visible; the interface does not rely
+  on colour alone to distinguish the selected row, because it also draws a focus ring and a state bar.
+  If Windows reports that client-area animations are disabled, the progress fill and other motion
+  snap instead of easing.</p>
+
+  <h2>12.5 Per-monitor DPI</h2>
+  <p>The application manifest declares Per-Monitor V2 DPI awareness, with a per-monitor fallback for
+  older Windows. The main window re-applies its DPI when it is moved to a monitor with a different
+  scale factor. The Settings dialog also handles a DPI change. Text and controls are laid out in
+  device-independent pixels, so 125%, 150%, and 200% scaling stay legible. The window has a minimum
+  size and reflows the destination, actions, and status strip so they remain on-screen on a small
+  work area.</p>
+
+  <h2>12.6 Screen readers</h2>
+  <p>The main window exposes its buttons through native Win32 controls and standard window messages.
+  The Settings dialog is a hybrid: its page is custom-painted, while the fields are native controls.
+  Labels are drawn as sibling static text, not programmatically associated with each edit box in this
+  build, so a screen reader may announce an unnamed edit field. Keyboard focus and the visible label
+  still identify the field. This limitation is recorded here rather than hidden; if a screen reader is
+  required, use the tab order and the visible label together.</p>
+
+  <h2>12.7 No sound</h2>
+  <p>SuperCopy never uses sound for prompts or notifications. Every warning is visual: a dialog, a
+  status line, a row state, or a tray balloon. This is intentional for shared and accessibility
+  environments.</p>
+</section>
+
+<!-- ============================== 13 ============================== -->
+<section class="chapter" id="ch13">
+  <h1><span class="n">13</span>FAQ</h1>
+
+  <div class="faq-q">Is SuperCopy free?</div>
+  <p class="faq-a">Yes, the Free edition is a complete copy/move/delete/verify tool with FTP/FTPS and
+  filters. Pro adds WebDAV, more than two manual worker threads, ACL/owner preservation, and scheduled
+  task creation. See Chapter 9.</p>
+
+  <div class="faq-q">Do I need to install anything?</div>
+  <p class="faq-a">No. Run <span class="path">SuperCopy.exe</span> from any folder. The optional
+  <span class="path">--install</span> switch copies it to LocalAppData and installs the Explorer menu;
+  it is not required.</p>
+
+  <div class="faq-q">Does it work on Windows 7?</div>
+  <p class="faq-a">Yes, with Service Pack 1 and the Platform Update KB2670838. Windows 7 is out of
+  support and is best-effort. Windows 8 and later need no extra update.</p>
+
+  <div class="faq-q">Can it copy a file that another program has open?</div>
+  <p class="faq-a">Only if the other program opened it with a sharing mode that permits reading. A file
+  locked for exclusive access fails with a sharing violation after the retry count. Close the other
+  program, or use a backup tool that supports volume shadow copies; SuperCopy does not implement VSS.</p>
+
+  <div class="faq-q">Does it support long paths?</div>
+  <p class="faq-a">Yes. Paths at or beyond the legacy 248-character threshold are prefixed with
+  <span class="path">\\?\</span> (or <span class="path">\\?\UNC\</span>) automatically. The Windows
+  limit of roughly 32,767 characters still applies.</p>
+
+  <div class="faq-q">Can it copy from one FTP server to another?</div>
+  <p class="faq-a">No. Remote-to-remote transfer is not implemented in this build. Download to a local
+  folder, then upload.</p>
+
+  <div class="faq-q">Does Move delete the source?</div>
+  <p class="faq-a">Yes, after the file has been written successfully. On the same volume it is a
+  rename, which is instant. On different volumes it copies, optionally verifies, then deletes. A
+  failed copy does not delete the source.</p>
+
+  <div class="faq-q">Why is the speed lower than the disk specification?</div>
+  <p class="faq-a">Check whether source and destination share one physical disk (the detail line says
+  Same HDD), whether verification is on, whether a speed limit is set, and whether the job is many
+  small files. A single mechanical disk copying to itself is limited by head movement, not by the
+  interface.</p>
+
+  <div class="faq-q">Why does the buffer setting seem to do nothing?</div>
+  <p class="faq-a">The <strong>I/O unit (MB)</strong> on the Transfer page takes precedence and is
+  non-zero by default. Change that field to change the streaming chunk. See 3.2.</p>
+
+  <div class="faq-q">Where are my settings and saved sites?</div>
+  <p class="faq-a"><span class="path">%APPDATA%\SuperCopy\settings.json</span> for settings and jobs,
+  and <span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span> for sites. The default log is
+  under <span class="path">%LOCALAPPDATA%\SuperCopy\logs\</span>.</p>
+
+  <div class="faq-q">Does it send telemetry?</div>
+  <p class="faq-a">No telemetry is implemented. The optional update check fetches a JSON feed; it does
+  not send the Machine ID, the licence key, or file names.</p>
+
+  <div class="faq-q">Can I run two copies at once?</div>
+  <p class="faq-a">Yes. Start a second instance. The “maximum parallel processes” setting is not
+  enforced in this build, so Windows is the only limit. Running two jobs on one spinning disk will
+  make both slower.</p>
+
+  <div class="faq-q">Why is there no “Diff (Older)” mode?</div>
+  <p class="faq-a">The comparison rules implemented here are the twelve listed in 2.3. To copy older
+  files over newer ones, reverse the paths and use Diff (Newer), or use Copy (Overwrite) with a
+  filter that selects the intended set.</p>
+
+  <div class="faq-q">How do I remove the Explorer menu?</div>
+  <p class="faq-a">Choose <strong>Option → Remove Explorer menu</strong>, or use
+  <strong>Settings → Integration → Uninstall shell extension</strong>. The registry keys are under
+  HKCU; no elevation is required.</p>
+</section>
+
+<!-- ============================== 14 ============================== -->
+<section class="chapter" id="ch14">
+  <h1><span class="n">14</span>Glossary</h1>
+
+  <dl class="glossary">
+    <dt>ACL (Access Control List)</dt>
+    <dd>A Windows security descriptor that lists who may read, write, or change a file. Copying it
+    keeps the source permissions instead of inheriting the destination folder’s permissions.</dd>
+
+    <dt>ADS (Alternate Data Stream)</dt>
+    <dd>A named data stream attached to an NTFS file, such as the <span class="path">Zone.Identifier</span>
+    mark that records where a download came from.</dd>
+
+    <dt>Buffer / I/O unit</dt>
+    <dd>The block of memory used for one read and write. Larger blocks reduce call overhead; smaller
+    blocks use less memory.</dd>
+
+    <dt>Checksum / hash</dt>
+    <dd>A fixed-size fingerprint of a file’s bytes. If two files have the same hash with a strong
+    algorithm, their contents are almost certainly identical.</dd>
+
+    <dt>Diff</dt>
+    <dd>A comparison mode: copy only when the source and destination differ by the stated rule.</dd>
+
+    <dt>Direct I/O</dt>
+    <dd>Unbuffered file I/O that bypasses the Windows file cache. Supported by the API, but not yet
+    applied to transfers in this build.</dd>
+
+    <dt>Elevated</dt>
+    <dd>Running with administrator rights after a UAC consent prompt. Needed for protected folders and
+    for ACL/owner work.</dd>
+
+    <dt>ETA</dt>
+    <dd>Estimated time remaining, calculated from the bytes left and the recent transfer speed.</dd>
+
+    <dt>FTPS explicit / implicit</dt>
+    <dd>FTP over TLS. Explicit starts on port 21 and upgrades with AUTH TLS; implicit starts TLS
+    immediately, conventionally on port 990.</dd>
+
+    <dt>Job</dt>
+    <dd>A named source/destination/mode/time entry in Job Management. It is not a background service;
+    it runs when loaded or started by Task Scheduler.</dd>
+
+    <dt>Machine ID</dt>
+    <dd>A local fingerprint of the machine, used to bind an offline Pro key to one PC.</dd>
+
+    <dt>Move</dt>
+    <dd>Copy the data, then delete the source after success. Same-volume moves are renames.</dd>
+
+    <dt>Portable</dt>
+    <dd>Runs from a single executable without an installer or runtime. Data files live in the user
+    profile.</dd>
+
+    <dt>Reparse point</dt>
+    <dd>A file-system object that redirects to another path: a symbolic link, junction, or cloud
+    placeholder. This build skips them during a copy.</dd>
+
+    <dt>Sync</dt>
+    <dd>Diff plus deletion of destination items that are absent from the source. It makes the
+    destination mirror the source for the selected rules.</dd>
+
+    <dt>UNC path</dt>
+    <dd>A network path of the form <span class="path">\\server\share\folder</span>. It is handled by
+    the normal Windows file APIs; no separate network client is involved.</dd>
+
+    <dt>Verify</dt>
+    <dd>Read the written file back and compare its hash with the source. Different from the copy’s
+    final size check, which is always performed.</dd>
+
+    <dt>WebDAV</dt>
+    <dd>HTTP-based file access. SuperCopy uses the native WinHTTP stack for PROPFIND, GET, PUT, MKCOL,
+    DELETE, and MOVE.</dd>
+
+    <dt>Worker</dt>
+    <dd>One of the threads that copies files in parallel. Each worker streams one file at a time.</dd>
+
+    <dt>Write-through</dt>
+    <dd>A write mode that asks the device to commit each write instead of caching it. Safer against
+    power loss, usually slower.</dd>
+  </dl>
+
+  <div class="footer-note">
+    SuperCopy 1.0.0 · User Manual · 10 November 2026. This manual describes the build shipped with
+    version 1.0.0. Where the interface and the engine differ, the manual says so explicitly. Product
+    names and Windows terms belong to their respective owners.
+  </div>
+</section>
+
+</body>
+</html>

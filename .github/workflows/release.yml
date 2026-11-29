@@ -1,0 +1,165 @@
+name: Release (x64 / x86 / ARM64 + Installer)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_label:
+        description: 'Optional artifact label (defaults to Cargo.toml version or ref name)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-matrix:
+    name: Build ${{ matrix.arch_label }} (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_label: win-x64
+            target: x86_64-pc-windows-msvc
+            run_selftest: true
+          - arch_label: win-x86
+            target: i686-pc-windows-msvc
+            run_selftest: true
+          - arch_label: win-arm64
+            target: aarch64-pc-windows-msvc
+            run_selftest: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust target (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build portable & installer binaries (${{ matrix.arch_label }})
+        shell: pwsh
+        run: |
+          cargo build --release --target ${{ matrix.target }} --bin supercopy --bin setup --bin uninstaller --bin keygen
+
+      - name: Run selftest (x64 / x86)
+        if: matrix.run_selftest == true
+        shell: pwsh
+        run: |
+          .\target\${{ matrix.target }}\release\supercopy.exe --selftest
+
+      - name: Package artifacts (${{ matrix.arch_label }})
+        shell: pwsh
+        run: |
+          $arch = "${{ matrix.arch_label }}"
+          $relDir = "target\${{ matrix.target }}\release"
+          $outDir = "dist\$arch"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Copy-Item "$relDir\supercopy.exe"   "$outDir\SuperCopy-$arch.exe" -Force
+          Copy-Item "$relDir\setup.exe"       "$outDir\SuperCopy-Setup-$arch.exe" -Force
+          Copy-Item "$relDir\uninstaller.exe" "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
+          Copy-Item "$relDir\keygen.exe"      "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
+
+          Compress-Archive -Path "$outDir\SuperCopy-$arch.exe", "$outDir\SuperCopy-Setup-$arch.exe", "$outDir\SuperCopy-Uninstaller-$arch.exe" -DestinationPath "$outDir\SuperCopy-$arch.zip" -Force
+
+      - name: Upload ${{ matrix.arch_label }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: supercopy-${{ matrix.arch_label }}
+          path: dist/${{ matrix.arch_label }}/
+
+  build-inno-installer:
+    name: Build Inno Setup Installer (win-x64)
+    needs: build-matrix
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download win-x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: supercopy-win-x64
+          path: dist/win-x64
+
+      - name: Prepare dist\ layout for SuperCopy.iss
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "dist\win-x64\SuperCopy-win-x64.exe" "dist\SuperCopy.exe" -Force
+          Copy-Item "dist\win-x64\SuperCopy-Uninstaller-win-x64.exe" "dist\uninstaller.exe" -Force
+          if (Test-Path "dist\win-x64\SuperCopy-KeyGen-win-x64.exe") {
+            Copy-Item "dist\win-x64\SuperCopy-KeyGen-win-x64.exe" "dist\SuperCopyKeyGen.exe" -Force
+          }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $env:PATH += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          if (Test-Path "installer\SuperCopy.iss") {
+            iscc "installer\SuperCopy.iss"
+            New-Item -ItemType Directory -Force -Path "dist\inno" | Out-Null
+            Get-ChildItem -Path "dist", "installer" -Filter "*Setup*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch "win-x64|win-x86|win-arm64" } |
+              Select-Object -First 1 |
+              ForEach-Object { Copy-Item $_.FullName "dist\inno\SuperCopy-InnoSetup-win-x64.exe" -Force }
+          }
+
+      - name: Upload Inno Setup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supercopy-inno-x64
+          path: dist/inno/
+          if-no-files-found: warn
+
+  publish-release:
+    name: Checksums & Publish GitHub Release
+    needs: [ build-matrix, build-inno-installer ]
+    runs-on: windows-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+
+      - name: Flatten release assets & compute SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path publish | Out-Null
+          Get-ChildItem -Path release-files -File -Recurse | ForEach-Object {
+            Copy-Item $_.FullName "publish\$($_.Name)" -Force
+          }
+          Get-ChildItem -Path publish -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path "publish\SHA256SUMS.txt" -Encoding UTF8
+          Get-Content "publish\SHA256SUMS.txt"
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: supercopy-release-all
+          path: publish/
+
+      - name: Create GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: publish/*

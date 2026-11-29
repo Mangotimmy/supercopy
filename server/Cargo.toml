@@ -1,0 +1,30 @@
+[package]
+name = "supercopy-license"
+version = "1.0.0"
+edition = "2021"
+description = "Multi-product licence/activation and update-entitlement server for SuperCopy and sibling apps"
+license = "MIT"
+publish = false
+
+[lib]
+name = "supercopy_license"
+path = "src/lib.rs"
+
+[[bin]]
+name = "supercopy-license"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+
+[profile.release]
+opt-level = 2

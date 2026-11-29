@@ -1,0 +1,2022 @@
+//! Shared Fluent message dialog used by the simple application prompts.
+//!
+//! This is the first piece of the shared Fluent dialog engine: a native, dark, DPI-aware modal
+//! with a measured multi-line message and owner-drawn primary/secondary buttons. It replaces the
+//! legacy `MessageBoxW` paths (`show_info`, `show_warning`, `show_error`, `confirm`) and is the
+//! host that the remaining dialogs will migrate onto. Text inputs/list editors are added by the
+//! following milestones through the same window class/state.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_WORDBREAK, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
+    HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetActiveWindow, SetFocus, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::WindowsAndMessaging::HMENU;
+
+use crate::ui::accessibility;
+use crate::ui::theme::{self, draw_fluent_button, ColorToken};
+
+const CLASS_NAME: &str = "SuperCopyFluentMessageDialog";
+const MODAL_HOST_CLASS_NAME: &str = "SuperCopyFluentModalHost";
+const ID_FIRST_BUTTON: i32 = 100;
+const ID_FIRST_FIELD: i32 = 1000;
+
+static UI_DARK_MODE: AtomicBool = AtomicBool::new(true);
+static UI_SOUNDS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Updates the active UI dark-mode flag used by shared message/confirm dialogs.
+pub fn set_ui_dark_mode(is_dark: bool) {
+    UI_DARK_MODE.store(is_dark, Ordering::Relaxed);
+}
+
+/// Returns the active UI dark-mode flag for shared message/confirm dialogs.
+pub fn current_ui_dark_mode() -> bool {
+    UI_DARK_MODE.load(Ordering::Relaxed)
+}
+
+/// Updates whether scoped Windows warning/notification sounds are enabled (`settings.play_sounds`).
+pub fn set_ui_sounds_enabled(enabled: bool) {
+    UI_SOUNDS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether scoped Windows warning/notification sounds are enabled.
+pub fn ui_sounds_enabled() -> bool {
+    UI_SOUNDS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Plays the Windows warning sound for warning/error action dialogs when `play_sounds` is enabled.
+pub fn play_warning_sound() {
+    if ui_sounds_enabled() {
+        unsafe {
+            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                windows::Win32::UI::WindowsAndMessaging::MB_ICONEXCLAMATION,
+            );
+        }
+    }
+}
+
+/// One owner-drawn action button.
+#[derive(Debug, Clone)]
+pub struct FluentButton {
+    pub label: String,
+    pub primary: bool,
+}
+
+/// Optional single-line text input shown below the message.
+#[derive(Debug, Clone)]
+pub struct FluentInput {
+    pub initial: String,
+}
+
+/// Result of a Fluent dialog: clicked button index plus the input text (empty when none).
+#[derive(Debug, Clone, Default)]
+pub struct FluentDialogResult {
+    pub button_index: usize,
+    pub input: String,
+}
+
+/// Message dialog description. `message` may contain `\n`; it is measured and word-wrapped.
+#[derive(Debug, Clone)]
+pub struct FluentDialogSpec {
+    pub title: String,
+    pub message: String,
+    pub buttons: Vec<FluentButton>,
+    pub input: Option<FluentInput>,
+}
+
+impl FluentDialogSpec {
+    pub fn new(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            buttons: Vec::new(),
+            input: None,
+        }
+    }
+
+    pub fn button(mut self, label: impl Into<String>, primary: bool) -> Self {
+        self.buttons.push(FluentButton {
+            label: label.into(),
+            primary,
+        });
+        self
+    }
+
+    pub fn input(mut self, initial: impl Into<String>) -> Self {
+        self.input = Some(FluentInput {
+            initial: initial.into(),
+        });
+        self
+    }
+}
+
+/// Shows a Fluent modal and returns the clicked button index (primary/OK is last by convention).
+pub fn show_fluent_message(
+    owner: HWND,
+    spec: &FluentDialogSpec,
+    is_dark: bool,
+    dpi: u32,
+) -> Option<usize> {
+    show_fluent_dialog(owner, spec, is_dark, dpi).map(|result| result.button_index)
+}
+
+/// Shows a Fluent modal (message + optional single-line input) and returns the result.
+pub fn show_fluent_dialog(
+    owner: HWND,
+    spec: &FluentDialogSpec,
+    is_dark: bool,
+    dpi: u32,
+) -> Option<FluentDialogResult> {
+    if spec.buttons.is_empty() {
+        return None;
+    }
+    const DIP_W: i32 = 460;
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let px = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
+    let pal = if is_dark {
+        theme::make_dark_palette()
+    } else {
+        theme::make_light_palette()
+    };
+    let to_cr = |c: theme::Color| -> COLORREF {
+        COLORREF(
+            ((c.rgb >> 16) & 0xFF) | (((c.rgb >> 8) & 0xFF) << 8) | ((c.rgb & 0xFF) << 16),
+        )
+    };
+    let canvas_color = to_cr(pal.colors[ColorToken::Canvas as usize]);
+    let sunken_color = to_cr(pal.colors[ColorToken::SurfaceSunken as usize]);
+    let text_color = to_cr(pal.colors[ColorToken::TextPrimary as usize]);
+    let canvas_brush = unsafe { CreateSolidBrush(canvas_color) };
+    let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
+
+    let mk_font = |weight: i32| -> HFONT {
+        let fam = to_wide("Segoe UI");
+        let h = -(13 * dpi as i32 / 72);
+        unsafe {
+            CreateFontW(
+                h,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR::from_raw(fam.as_ptr()),
+            )
+        }
+    };
+    let font = mk_font(FW_NORMAL.0 as i32);
+    let bold_font = mk_font(FW_SEMIBOLD.0 as i32);
+
+    // Measure the message with the real font so the bottom line is never clipped.
+    let message_wide = to_wide(&spec.message);
+    let mut measure_text = message_wide.clone();
+    let measure_height = unsafe {
+        let screen = GetDC(None);
+        let mem = windows::Win32::Graphics::Gdi::CreateCompatibleDC(screen);
+        let old = SelectObject(mem, HGDIOBJ(font.0));
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: px(DIP_W - 40),
+            bottom: 0,
+        };
+        let _ = DrawTextW(mem, &mut measure_text, &mut rc, DT_CALCRECT | DT_WORDBREAK);
+        let h = (rc.bottom - rc.top).max(px(20));
+        SelectObject(mem, old);
+        let _ = windows::Win32::Graphics::Gdi::DeleteDC(mem);
+        let _ = ReleaseDC(None, screen);
+        h
+    };
+    let message_h = measure_height.min(px(360));
+    let button_h = px(32);
+    let input = spec.input.clone();
+    let input_block = if input.is_some() {
+        px(10) + px(28)
+    } else {
+        0
+    };
+    let client_h = px(20) + message_h + input_block + px(18) + button_h + px(16);
+    let buttons = spec.buttons.clone();
+
+    struct State {
+        is_dark: bool,
+        canvas_brush: HBRUSH,
+        sunken_brush: HBRUSH,
+        canvas_color: COLORREF,
+        sunken_color: COLORREF,
+        text_color: COLORREF,
+        font: HFONT,
+        bold_font: HFONT,
+        buttons: Vec<FluentButton>,
+        result: Option<usize>,
+        edit: HWND,
+        input_text: String,
+    }
+    let mut state = Box::new(State {
+        is_dark,
+        canvas_brush,
+        sunken_brush,
+        canvas_color,
+        sunken_color,
+        text_color,
+        font,
+        bold_font,
+        buttons,
+        result: None,
+        edit: HWND::default(),
+        input_text: String::new(),
+    });
+
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
+        match msg {
+            WM_CREATE => {
+                let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let mut client = RECT::default();
+                    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                    unsafe {
+                        FillRect(HDC(wparam.0 as *mut _), &client, st.canvas_brush);
+                    }
+                    return LRESULT(1);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CTLCOLORSTATIC => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let hdc = HDC(wparam.0 as *mut _);
+                    unsafe {
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetBkColor(hdc, st.canvas_color);
+                        SetTextColor(hdc, st.text_color);
+                    }
+                    return LRESULT(st.canvas_brush.0 as isize);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CTLCOLOREDIT => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let hdc = HDC(wparam.0 as *mut _);
+                    unsafe {
+                        SetBkColor(hdc, st.sunken_color);
+                        SetTextColor(hdc, st.text_color);
+                    }
+                    return LRESULT(st.sunken_brush.0 as isize);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DRAWITEM => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                    let index = dis.CtlID as i32 - ID_FIRST_BUTTON;
+                    if index >= 0 && (index as usize) < st.buttons.len() {
+                        let button = &st.buttons[index as usize];
+                        let pressed = (dis.itemState.0 & 0x0001) != 0;
+                        let disabled = (dis.itemState.0 & 0x0004) != 0;
+                        draw_fluent_button(
+                            dis.hDC,
+                            &dis.rcItem,
+                            &button.label,
+                            button.primary,
+                            pressed,
+                            disabled,
+                            st.is_dark,
+                            if button.primary { st.bold_font } else { st.font },
+                        );
+                        return LRESULT(1);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_COMMAND => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    let id = (wparam.0 & 0xFFFF) as i32;
+                    let index = id - ID_FIRST_BUTTON;
+                    if index >= 0 && (index as usize) < st.buttons.len() {
+                        st.result = Some(index as usize);
+                        if !st.edit.is_invalid() {
+                            st.input_text = window_text(st.edit);
+                        }
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        return LRESULT(0);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_GETOBJECT => {
+                if let Some(res) = accessibility::dialog_wm_getobject(hwnd, wparam, lparam) {
+                    return res;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    static REGISTER: Once = Once::new();
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let class_wide = to_wide(CLASS_NAME);
+    REGISTER.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: hinstance.into(),
+            lpszClassName: PCWSTR::from_raw(class_wide.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+
+    let mut owner_rect = RECT::default();
+    if !owner.is_invalid() {
+        unsafe {
+            let _ = GetWindowRect(owner, &mut owner_rect);
+        }
+    }
+    let mut win_rc = RECT {
+        left: 0,
+        top: 0,
+        right: px(DIP_W),
+        bottom: client_h,
+    };
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut win_rc, style, false, ex_style);
+    }
+    let dlg_w = win_rc.right - win_rc.left;
+    let dlg_h = win_rc.bottom - win_rc.top;
+    let dlg_x = if owner_rect.right > owner_rect.left {
+        owner_rect.left + (owner_rect.right - owner_rect.left - dlg_w) / 2
+    } else {
+        CW_USEDEFAULT
+    };
+    let dlg_y = if owner_rect.bottom > owner_rect.top {
+        owner_rect.top + (owner_rect.bottom - owner_rect.top - dlg_h) / 2
+    } else {
+        CW_USEDEFAULT
+    };
+
+    let state_ptr = &mut *state as *mut State as *const core::ffi::c_void;
+    let title_wide = to_wide(&spec.title);
+    let created = unsafe {
+        CreateWindowExW(
+            ex_style,
+            PCWSTR::from_raw(class_wide.as_ptr()),
+            PCWSTR::from_raw(title_wide.as_ptr()),
+            style,
+            dlg_x,
+            dlg_y,
+            dlg_w,
+            dlg_h,
+            Some(&owner),
+            None,
+            hinstance,
+            Some(state_ptr),
+        )
+    };
+    let Ok(dlg) = created else {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(canvas_brush.0));
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteObject(HGDIOBJ(bold_font.0));
+        }
+        return None;
+    };
+    crate::ui::main_window::update_window_dark_mode(dlg, is_dark);
+
+    let static_class = to_wide("STATIC");
+    let button_class = to_wide("BUTTON");
+    let msg_wide = to_wide(&spec.message);
+    let lbl = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR::from_raw(static_class.as_ptr()),
+            PCWSTR::from_raw(msg_wide.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            px(20),
+            px(16),
+            px(DIP_W - 40),
+            message_h,
+            Some(&dlg),
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    unsafe {
+        SendMessageW(lbl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    }
+
+    let mut edit_hwnd = HWND::default();
+    if let Some(input) = &input {
+        let edit_class = to_wide("EDIT");
+        let initial = to_wide(&input.initial);
+        edit_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(edit_class.as_ptr()),
+                PCWSTR::from_raw(initial.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                px(20),
+                px(20) + message_h + px(10),
+                px(DIP_W - 40),
+                px(28),
+                Some(&dlg),
+                None,
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        unsafe {
+            SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            SendMessageW(edit_hwnd, 0x00B1, WPARAM(0), LPARAM(-1));
+        }
+        state.edit = edit_hwnd;
+    }
+
+    let count = spec.buttons.len();
+    let gap = px(8);
+    let btn_widths: Vec<i32> = spec
+        .buttons
+        .iter()
+        .map(|b| {
+            let est_dip: i32 = b
+                .label
+                .chars()
+                .map(|c| if c as u32 > 0x7F { 15 } else { 8 })
+                .sum::<i32>()
+                + 28;
+            px(est_dip.max(96))
+        })
+        .collect();
+    let total: i32 = btn_widths.iter().sum::<i32>() + (count.saturating_sub(1) as i32) * gap;
+    // Widen the dialog automatically if the button row needs more horizontal room.
+    let min_client_w = total + px(40);
+    let eff_client_w = px(DIP_W).max(min_client_w);
+    if eff_client_w > px(DIP_W) {
+        let mut new_rc = RECT {
+            left: 0,
+            top: 0,
+            right: eff_client_w,
+            bottom: client_h,
+        };
+        unsafe {
+            let _ = AdjustWindowRectEx(&mut new_rc, style, false, ex_style);
+            let nw = new_rc.right - new_rc.left;
+            let nh = new_rc.bottom - new_rc.top;
+            let nx = if owner_rect.right > owner_rect.left {
+                owner_rect.left + (owner_rect.right - owner_rect.left - nw) / 2
+            } else {
+                dlg_x
+            };
+            let _ = SetWindowPos(dlg, None, nx, dlg_y, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(lbl, None, px(20), px(16), eff_client_w - px(40), message_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    let mut cur_x = eff_client_w - px(20) - total;
+    let btn_y = px(20) + message_h + input_block + px(18);
+    let mut handles = Vec::with_capacity(count);
+    for (i, button) in spec.buttons.iter().enumerate() {
+        let bw = btn_widths[i];
+        let wide = to_wide(&button.label);
+        let h = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(button_class.as_ptr()),
+                PCWSTR::from_raw(wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                cur_x,
+                btn_y,
+                bw,
+                button_h,
+                Some(&dlg),
+                Some(&HMENU((ID_FIRST_BUTTON + i as i32) as isize as *mut _)),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        cur_x += bw + gap;
+        unsafe {
+            SendMessageW(
+                h,
+                WM_SETFONT,
+                WPARAM(if button.primary { bold_font } else { font }.0 as usize),
+                LPARAM(1),
+            );
+        }
+        handles.push(h);
+    }
+
+    if !owner.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(owner, false);
+        }
+    }
+    unsafe {
+        if AnimateWindow(dlg, 130, AW_BLEND).is_err() {
+            let _ = ShowWindow(dlg, SW_SHOW);
+        }
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(dlg, None, true);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(dlg);
+        if !edit_hwnd.is_invalid() {
+            let _ = SetFocus(edit_hwnd);
+        } else if let Some(last) = handles.last() {
+            let _ = SetFocus(*last);
+        }
+    }
+
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if !ret.as_bool() || ret.0 == -1 {
+            break;
+        }
+        if msg.message == WM_KEYDOWN {
+            if msg.wParam.0 == VK_ESCAPE.0 as usize {
+                unsafe {
+                    let _ = DestroyWindow(dlg);
+                }
+                break;
+            }
+            if msg.wParam.0 == VK_RETURN.0 as usize {
+                let focused = unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+                };
+                let focused_id = if !focused.is_invalid() {
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(focused) }
+                } else {
+                    0
+                };
+                let focused_btn_idx = if focused_id >= ID_FIRST_BUTTON
+                    && ((focused_id - ID_FIRST_BUTTON) as usize) < count
+                {
+                    Some((focused_id - ID_FIRST_BUTTON) as usize)
+                } else {
+                    None
+                };
+                state.result = focused_btn_idx.or_else(|| count.checked_sub(1));
+                if !state.edit.is_invalid() {
+                    state.input_text = window_text(state.edit);
+                }
+                unsafe {
+                    let _ = DestroyWindow(dlg);
+                }
+                break;
+            }
+        }
+        unsafe {
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+        if !unsafe { IsWindow(dlg) }.as_bool() {
+            break;
+        }
+    }
+
+    if !owner.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(owner, true);
+            let _ = SetActiveWindow(owner);
+        }
+    }
+    unsafe {
+        let _ = DestroyWindow(dlg);
+        let _ = DeleteObject(HGDIOBJ(canvas_brush.0));
+        let _ = DeleteObject(HGDIOBJ(sunken_brush.0));
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(bold_font.0));
+    }
+    state.result.map(|button_index| FluentDialogResult {
+        button_index,
+        input: state.input_text.clone(),
+    })
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    crate::core::path_utils::from_wide(&buf[..copied as usize])
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Shows a one-button Fluent information dialog using the current application theme.
+pub fn show_message(owner: HWND, title: &str, message: &str) -> Option<usize> {
+    show_message_themed(owner, title, message, current_ui_dark_mode())
+}
+
+/// Shows a one-button Fluent information dialog with an explicit light/dark palette.
+pub fn show_message_themed(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    is_dark: bool,
+) -> Option<usize> {
+    let dpi = unsafe { GetDpiForWindow(owner) };
+    let spec = FluentDialogSpec::new(title, message)
+        .button(crate::ui::i18n::t("settings.btn.ok"), true);
+    show_fluent_message(owner, &spec, is_dark, dpi)
+}
+
+/// Shows a Fluent OK/Cancel dialog using the current application theme; returns true when OK is clicked.
+pub fn confirm_message(owner: HWND, title: &str, message: &str) -> bool {
+    confirm_message_themed(owner, title, message, current_ui_dark_mode())
+}
+
+/// Shows a Fluent OK/Cancel dialog with an explicit light/dark palette; returns true when OK is clicked.
+pub fn confirm_message_themed(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    is_dark: bool,
+) -> bool {
+    let dpi = unsafe { GetDpiForWindow(owner) };
+    let spec = FluentDialogSpec::new(title, message)
+        .button(crate::ui::i18n::t("settings.btn.cancel"), false)
+        .button(crate::ui::i18n::t("settings.btn.ok"), true);
+    show_fluent_message(owner, &spec, is_dark, dpi) == Some(1)
+}
+
+// ============================================================================
+// Shared Fluent Form Engine (M1)
+// ============================================================================
+
+/// Kind of field rendered inside a [`FluentFormSpec`].
+#[derive(Debug, Clone)]
+pub enum FluentFieldKind {
+    Static {
+        text: String,
+    },
+    Text {
+        initial: String,
+        password: bool,
+        readonly: bool,
+    },
+    Combo {
+        items: Vec<String>,
+        selected: usize,
+    },
+    Checkbox {
+        checked: bool,
+    },
+    List {
+        items: Vec<String>,
+        selected: Option<usize>,
+        height_dip: i32,
+    },
+}
+
+/// One labeled form field in a [`FluentFormSpec`].
+#[derive(Debug, Clone)]
+pub struct FluentField {
+    pub id: String,
+    pub label: String,
+    pub kind: FluentFieldKind,
+    pub enabled: bool,
+}
+
+impl FluentField {
+    pub fn static_text(id: impl Into<String>, label: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FluentFieldKind::Static { text: text.into() },
+            enabled: true,
+        }
+    }
+
+    pub fn text(id: impl Into<String>, label: impl Into<String>, initial: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FluentFieldKind::Text {
+                initial: initial.into(),
+                password: false,
+                readonly: false,
+            },
+            enabled: true,
+        }
+    }
+
+    pub fn combo(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        items: Vec<String>,
+        selected: usize,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FluentFieldKind::Combo { items, selected },
+            enabled: true,
+        }
+    }
+
+    pub fn checkbox(id: impl Into<String>, label: impl Into<String>, checked: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FluentFieldKind::Checkbox { checked },
+            enabled: true,
+        }
+    }
+
+    pub fn list(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        items: Vec<String>,
+        selected: Option<usize>,
+        height_dip: i32,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: FluentFieldKind::List {
+                items,
+                selected,
+                height_dip: height_dip.max(60),
+            },
+            enabled: true,
+        }
+    }
+}
+
+/// Value returned for a field in [`FluentFormResult`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FluentFieldValue {
+    Text(String),
+    Index(Option<usize>),
+    Bool(bool),
+}
+
+/// Declarative multi-field Fluent form dialog description.
+#[derive(Debug, Clone)]
+pub struct FluentFormSpec {
+    pub title: String,
+    pub subtitle: String,
+    pub width_dip: i32,
+    pub fields: Vec<FluentField>,
+    pub buttons: Vec<FluentButton>,
+}
+
+impl FluentFormSpec {
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: String::new(),
+            width_dip: 480,
+            fields: Vec::new(),
+            buttons: Vec::new(),
+        }
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = subtitle.into();
+        self
+    }
+
+    pub fn width_dip(mut self, width_dip: i32) -> Self {
+        self.width_dip = width_dip.max(360);
+        self
+    }
+
+    pub fn field(mut self, field: FluentField) -> Self {
+        self.fields.push(field);
+        self
+    }
+
+    pub fn button(mut self, label: impl Into<String>, primary: bool) -> Self {
+        self.buttons.push(FluentButton {
+            label: label.into(),
+            primary,
+        });
+        self
+    }
+}
+
+/// Result returned by [`show_fluent_form`].
+#[derive(Debug, Clone, Default)]
+pub struct FluentFormResult {
+    pub button_index: usize,
+    pub values: HashMap<String, FluentFieldValue>,
+}
+
+impl FluentFormResult {
+    pub fn text(&self, id: &str) -> &str {
+        match self.values.get(id) {
+            Some(FluentFieldValue::Text(s)) => s.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn index(&self, id: &str) -> Option<usize> {
+        match self.values.get(id) {
+            Some(FluentFieldValue::Index(i)) => *i,
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self, id: &str) -> bool {
+        match self.values.get(id) {
+            Some(FluentFieldValue::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+}
+
+/// Shared RAII GDI theme resources (brushes + DPI-scaled Segoe UI fonts) for all Fluent dialogs.
+pub struct FluentThemeResources {
+    pub is_dark: bool,
+    pub dpi: u32,
+    pub canvas_color: COLORREF,
+    pub surface_color: COLORREF,
+    pub sunken_color: COLORREF,
+    pub text_color: COLORREF,
+    pub muted_color: COLORREF,
+    pub accent_color: COLORREF,
+    pub canvas_brush: HBRUSH,
+    pub surface_brush: HBRUSH,
+    pub sunken_brush: HBRUSH,
+    pub accent_brush: HBRUSH,
+    pub font: HFONT,
+    pub bold_font: HFONT,
+}
+
+impl FluentThemeResources {
+    pub fn new(is_dark: bool, dpi: u32) -> Self {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let pal = if is_dark {
+            theme::make_dark_palette()
+        } else {
+            theme::make_light_palette()
+        };
+        let to_cr = |c: theme::Color| -> COLORREF {
+            COLORREF(
+                ((c.rgb >> 16) & 0xFF) | (((c.rgb >> 8) & 0xFF) << 8) | ((c.rgb & 0xFF) << 16),
+            )
+        };
+        let canvas_color = to_cr(pal.colors[ColorToken::Canvas as usize]);
+        let surface_color = to_cr(pal.colors[ColorToken::Surface as usize]);
+        let sunken_color = to_cr(pal.colors[ColorToken::SurfaceSunken as usize]);
+        let text_color = to_cr(pal.colors[ColorToken::TextPrimary as usize]);
+        let muted_color = to_cr(pal.colors[ColorToken::TextSecondary as usize]);
+        let accent_color = to_cr(pal.colors[ColorToken::Accent as usize]);
+        let canvas_brush = unsafe { CreateSolidBrush(canvas_color) };
+        let surface_brush = unsafe { CreateSolidBrush(surface_color) };
+        let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
+        let accent_brush = unsafe { CreateSolidBrush(accent_color) };
+        let mk_font = |weight: i32| -> HFONT {
+            // Pick a CJK-capable system UI font when an East-Asian language is active so
+            // GDI never falls back to tofu boxes on stripped or non-CJK Windows locales.
+            let family = match crate::ui::i18n::current_language() {
+                crate::ui::i18n::Language::TraditionalChineseTw
+                | crate::ui::i18n::Language::TraditionalChineseHk => "Microsoft JhengHei UI",
+                crate::ui::i18n::Language::SimplifiedChinese => "Microsoft YaHei UI",
+                crate::ui::i18n::Language::Japanese => "Meiryo UI",
+                _ => "Segoe UI",
+            };
+            let fam = to_wide(family);
+            let h = -(13 * dpi as i32 / 72);
+            unsafe {
+                CreateFontW(
+                    h,
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                    PCWSTR::from_raw(fam.as_ptr()),
+                )
+            }
+        };
+        Self {
+            is_dark,
+            dpi,
+            canvas_color,
+            surface_color,
+            sunken_color,
+            text_color,
+            muted_color,
+            accent_color,
+            canvas_brush,
+            surface_brush,
+            sunken_brush,
+            accent_brush,
+            font: mk_font(FW_NORMAL.0 as i32),
+            bold_font: mk_font(FW_SEMIBOLD.0 as i32),
+        }
+    }
+
+    #[inline]
+    pub fn px(&self, dip: i32) -> i32 {
+        (dip * self.dpi as i32) / 96
+    }
+
+    /// Standard `WM_ERASEBKGND` / `WM_CTLCOLOR*` / `WM_GETOBJECT` handling shared by all Fluent modals.
+    pub unsafe fn handle_common_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_GETOBJECT => accessibility::dialog_wm_getobject(hwnd, wparam, lparam),
+            WM_ERASEBKGND => {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                FillRect(HDC(wparam.0 as *mut _), &client, self.canvas_brush);
+                Some(LRESULT(1))
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, self.canvas_color);
+                SetTextColor(hdc, self.text_color);
+                Some(LRESULT(self.canvas_brush.0 as isize))
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetBkColor(hdc, self.sunken_color);
+                SetTextColor(hdc, self.text_color);
+                Some(LRESULT(self.sunken_brush.0 as isize))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for FluentThemeResources {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.canvas_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.surface_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.sunken_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.accent_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.font.0));
+            let _ = DeleteObject(HGDIOBJ(self.bold_font.0));
+        }
+    }
+}
+
+/// Applies `DarkMode_Explorer` (or `Explorer` in light mode) to a Win32 control
+/// such as `LISTBOX`, `EDIT`, or `COMBOBOX` so its scrollbar matches the Fluent theme.
+pub fn apply_dark_scrollbar_theme(hwnd: HWND, is_dark: bool) {
+    type SetWindowThemeFn =
+        unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> windows::core::HRESULT;
+    unsafe {
+        let lib = to_wide("uxtheme.dll");
+        if let Ok(module) = windows::Win32::System::LibraryLoader::LoadLibraryW(PCWSTR::from_raw(lib.as_ptr())) {
+            if let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                module,
+                windows::core::PCSTR::from_raw(b"SetWindowTheme\0".as_ptr()),
+            ) {
+                let func: SetWindowThemeFn = std::mem::transmute(proc);
+                let theme_name = to_wide(if is_dark { "DarkMode_Explorer" } else { "Explorer" });
+                let _ = func(hwnd, PCWSTR::from_raw(theme_name.as_ptr()), PCWSTR::null());
+            }
+            let _ = windows::Win32::Foundation::FreeLibrary(module);
+        }
+    }
+}
+
+/// Applies Windows 11 rounded corners + dark/light titlebar attribute to any Fluent modal window.
+pub fn apply_fluent_window_chrome(hwnd: HWND, is_dark: bool) {
+    crate::ui::main_window::update_window_dark_mode(hwnd, is_dark);
+    unsafe {
+        let pref: u32 = 2; // DWMWCP_ROUND
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Runs a modal dialog on the single shared `SuperCopyFluentModalHost` window class.
+///
+/// The caller supplies a `handler` closure for custom messages (`WM_COMMAND`, `WM_DRAWITEM`,
+/// `WM_APP + ...`, etc.); `WM_ERASEBKGND`, `WM_CTLCOLOR*`, `WM_GETOBJECT`, rounded corners,
+/// dark-mode titlebar, parent disable/enable, DPI centering, and `IsDialogMessageW` are handled
+/// once here.
+pub fn run_fluent_modal<FInit, FMsg>(
+    owner: HWND,
+    title: &str,
+    width_dip: i32,
+    height_dip: i32,
+    is_dark: bool,
+    dpi: u32,
+    init: FInit,
+    on_msg: FMsg,
+) where
+    FInit: FnOnce(HWND, &FluentThemeResources),
+    FMsg: FnMut(HWND, u32, WPARAM, LPARAM, &FluentThemeResources) -> Option<LRESULT>,
+{
+    run_fluent_modal_ex(owner, title, width_dip, height_dip, is_dark, dpi, false, init, on_msg);
+}
+
+/// Runs a modal dialog on the single shared `SuperCopyFluentModalHost` window class, with optional
+/// resize frame (`resizable = true` adds `WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`).
+pub fn run_fluent_modal_ex<FInit, FMsg>(
+    owner: HWND,
+    title: &str,
+    width_dip: i32,
+    height_dip: i32,
+    is_dark: bool,
+    dpi: u32,
+    resizable: bool,
+    init: FInit,
+    mut on_msg: FMsg,
+) where
+    FInit: FnOnce(HWND, &FluentThemeResources),
+    FMsg: FnMut(HWND, u32, WPARAM, LPARAM, &FluentThemeResources) -> Option<LRESULT>,
+{
+    let theme = FluentThemeResources::new(is_dark, dpi);
+    let inst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let class_wide = to_wide(MODAL_HOST_CLASS_NAME);
+
+    struct ModalDispatch<'a> {
+        theme: &'a FluentThemeResources,
+        on_msg: &'a mut dyn FnMut(HWND, u32, WPARAM, LPARAM, &FluentThemeResources) -> Option<LRESULT>,
+    }
+
+    unsafe extern "system" fn modal_host_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CREATE {
+            let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            }
+            return LRESULT(0);
+        }
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ModalDispatch<'_>;
+        if !ptr.is_null() {
+            let dispatch = unsafe { &mut *ptr };
+            if let Some(res) = (dispatch.on_msg)(hwnd, msg, wparam, lparam, dispatch.theme) {
+                return res;
+            }
+            if let Some(res) =
+                unsafe { dispatch.theme.handle_common_message(hwnd, msg, wparam, lparam) }
+            {
+                return res;
+            }
+        }
+        if msg == WM_CLOSE {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    static REG_HOST: Once = Once::new();
+    REG_HOST.call_once(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(modal_host_proc),
+            hInstance: inst.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: PCWSTR::from_raw(class_wide.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+
+    let mut dispatch = ModalDispatch {
+        theme: &theme,
+        on_msg: &mut on_msg,
+    };
+
+    let client_w = theme.px(width_dip);
+    let client_h = theme.px(height_dip);
+    let style = if resizable {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN
+    } else {
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+    };
+    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    let _ = crate::ui::ffi_safety::adjust_window_rect_for_dpi(
+        &mut outer, style, false, ex_style, dpi,
+    );
+    let win_w = outer.right - outer.left;
+    let win_h = outer.bottom - outer.top;
+
+    let mut work_rc = RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+    };
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        let mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_invalid() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                work_rc = mi.rcWork;
+            }
+        }
+    }
+
+    let mut parent_rc = RECT::default();
+    let (raw_x, raw_y) =
+        if !owner.is_invalid() && unsafe { GetWindowRect(owner, &mut parent_rc) }.is_ok() {
+            (
+                (parent_rc.left + parent_rc.right - win_w) / 2,
+                (parent_rc.top + parent_rc.bottom - win_h) / 2,
+            )
+        } else {
+            (
+                (work_rc.left + work_rc.right - win_w) / 2,
+                (work_rc.top + work_rc.bottom - win_h) / 2,
+            )
+        };
+    let max_x = (work_rc.right - win_w).max(work_rc.left);
+    let max_y = (work_rc.bottom - win_h).max(work_rc.top);
+    let x = raw_x.clamp(work_rc.left, max_x);
+    let y = raw_y.clamp(work_rc.top, max_y);
+
+    let title_wide = to_wide(title);
+    let Ok(dlg) = (unsafe {
+        CreateWindowExW(
+            ex_style,
+            PCWSTR::from_raw(class_wide.as_ptr()),
+            PCWSTR::from_raw(title_wide.as_ptr()),
+            style,
+            x,
+            y,
+            win_w,
+            win_h,
+            if owner.is_invalid() { None } else { Some(&owner) },
+            None,
+            inst,
+            Some(&mut dispatch as *mut ModalDispatch<'_> as *const _),
+        )
+    }) else {
+        return;
+    };
+
+    apply_fluent_window_chrome(dlg, is_dark);
+    init(dlg, &theme);
+
+    let top_owner = unsafe {
+        if !owner.is_invalid() {
+            let root = windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                owner,
+                windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
+            );
+            if !root.is_invalid() { root } else { owner }
+        } else {
+            owner
+        }
+    };
+    if !top_owner.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(top_owner, false);
+        }
+    }
+    unsafe {
+        if AnimateWindow(dlg, 130, AW_BLEND).is_err() {
+            let _ = ShowWindow(dlg, SW_SHOW);
+        }
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(dlg, None, true);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(dlg);
+        let _ = SetForegroundWindow(dlg);
+    }
+
+    let mut msg = MSG::default();
+    let mut got_quit = false;
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if ret <= 0 {
+            if ret == 0 {
+                got_quit = true;
+            }
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+            unsafe {
+                let _ = DestroyWindow(dlg);
+            }
+            break;
+        }
+        unsafe {
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+        if !unsafe { IsWindow(dlg) }.as_bool() {
+            break;
+        }
+    }
+
+    if !top_owner.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(top_owner, true);
+            let _ = SetActiveWindow(top_owner);
+        }
+    }
+    unsafe {
+        if IsWindow(dlg).as_bool() {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                dlg,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            );
+            let _ = DestroyWindow(dlg);
+        }
+        if got_quit {
+            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+        }
+    }
+}
+
+/// Shows a declarative multi-field Fluent form dialog using the shared modal host.
+pub fn show_fluent_form(
+    owner: HWND,
+    spec: &FluentFormSpec,
+    is_dark: bool,
+    dpi: u32,
+) -> Option<FluentFormResult> {
+    if spec.buttons.is_empty() {
+        return None;
+    }
+    let dpi = if dpi == 0 { 96 } else { dpi };
+
+    // Calculate total vertical height in DIPs deterministically from the field list.
+    let mut y_dip = 18;
+    if !spec.subtitle.is_empty() {
+        y_dip += 28;
+    }
+    for field in &spec.fields {
+        match &field.kind {
+            FluentFieldKind::Static { .. } => y_dip += 26,
+            FluentFieldKind::Text { .. } => y_dip += 54,
+            FluentFieldKind::Combo { .. } => y_dip += 54,
+            FluentFieldKind::Checkbox { .. } => y_dip += 30,
+            FluentFieldKind::List { height_dip, .. } => y_dip += 22 + *height_dip + 10,
+        }
+    }
+    y_dip += 14 + 32 + 18; // gap + buttons + bottom margin
+
+    let field_hwnds: std::cell::RefCell<Vec<(String, FluentFieldKind, HWND)>> =
+        std::cell::RefCell::new(Vec::new());
+    let mut clicked_button: Option<usize> = None;
+    let mut captured_values: HashMap<String, FluentFieldValue> = HashMap::new();
+    let buttons = spec.buttons.clone();
+
+    let capture_all = |fields: &[(String, FluentFieldKind, HWND)]| -> HashMap<String, FluentFieldValue> {
+        let mut map = HashMap::new();
+        for (id, kind, h) in fields {
+            match kind {
+                FluentFieldKind::Static { .. } => {
+                    map.insert(id.clone(), FluentFieldValue::Text(window_text(*h)));
+                }
+                FluentFieldKind::Text { .. } => {
+                    map.insert(id.clone(), FluentFieldValue::Text(window_text(*h)));
+                }
+                FluentFieldKind::Combo { .. } => {
+                    let sel = unsafe { SendMessageW(*h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                    map.insert(
+                        id.clone(),
+                        FluentFieldValue::Index(if sel >= 0 { Some(sel as usize) } else { None }),
+                    );
+                }
+                FluentFieldKind::Checkbox { .. } => {
+                    let st = unsafe { SendMessageW(*h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as u32 };
+                    map.insert(id.clone(), FluentFieldValue::Bool(st == BST_CHECKED.0));
+                }
+                FluentFieldKind::List { .. } => {
+                    let sel = unsafe { SendMessageW(*h, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                    map.insert(
+                        id.clone(),
+                        FluentFieldValue::Index(if sel >= 0 { Some(sel as usize) } else { None }),
+                    );
+                }
+            }
+        }
+        map
+    };
+
+    run_fluent_modal(
+        owner,
+        &spec.title,
+        spec.width_dip,
+        y_dip,
+        is_dark,
+        dpi,
+        |dlg, theme| {
+            let inst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+            let pad = 20;
+            let content_w = spec.width_dip - pad * 2;
+            let mut cur_y = 18;
+
+            if !spec.subtitle.is_empty() {
+                let cls = to_wide("STATIC");
+                let txt = to_wide(&spec.subtitle);
+                if let Ok(h) = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR::from_raw(cls.as_ptr()),
+                        PCWSTR::from_raw(txt.as_ptr()),
+                        WS_CHILD | WS_VISIBLE,
+                        theme.px(pad),
+                        theme.px(cur_y),
+                        theme.px(content_w),
+                        theme.px(22),
+                        Some(&dlg),
+                        None,
+                        inst,
+                        None,
+                    )
+                } {
+                    unsafe {
+                        let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.bold_font.0 as usize), LPARAM(1));
+                    }
+                }
+                cur_y += 28;
+            }
+
+            let mut first_focus = HWND::default();
+            for (idx, field) in spec.fields.iter().enumerate() {
+                let ctrl_id = ID_FIRST_FIELD + idx as i32;
+                let cls_static = to_wide("STATIC");
+                match &field.kind {
+                    FluentFieldKind::Static { text } => {
+                        let full = if field.label.is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{}: {}", field.label, text)
+                        };
+                        let txt = to_wide(&full);
+                        if let Ok(h) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls_static.as_ptr()),
+                                PCWSTR::from_raw(txt.as_ptr()),
+                                WS_CHILD | WS_VISIBLE,
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(22),
+                                Some(&dlg),
+                                Some(&HMENU(ctrl_id as usize as *mut _)),
+                                inst,
+                                None,
+                            )
+                        } {
+                            apply_dark_scrollbar_theme(h, theme.is_dark);
+                            unsafe {
+                                let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                            }
+                            accessibility::label_control(h, &field.label, "");
+                            field_hwnds.borrow_mut().push((field.id.clone(), field.kind.clone(), h));
+                        }
+                        cur_y += 26;
+                    }
+                    FluentFieldKind::Text {
+                        initial,
+                        password,
+                        readonly,
+                    } => {
+                        let lbl = to_wide(&field.label);
+                        if let Ok(lh) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls_static.as_ptr()),
+                                PCWSTR::from_raw(lbl.as_ptr()),
+                                WS_CHILD | WS_VISIBLE,
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(18),
+                                Some(&dlg),
+                                None,
+                                inst,
+                                None,
+                            )
+                        } {
+                            unsafe {
+                                let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                            }
+                        }
+                        cur_y += 20;
+                        let cls = to_wide("EDIT");
+                        let init_w = to_wide(initial);
+                        let mut style = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32);
+                        if *password {
+                            style |= ES_PASSWORD as u32;
+                        }
+                        if *readonly {
+                            style |= ES_READONLY as u32;
+                        }
+                        if let Ok(h) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls.as_ptr()),
+                                PCWSTR::from_raw(init_w.as_ptr()),
+                                WINDOW_STYLE(style),
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(26),
+                                Some(&dlg),
+                                Some(&HMENU(ctrl_id as usize as *mut _)),
+                                inst,
+                                None,
+                            )
+                        } {
+                            apply_dark_scrollbar_theme(h, theme.is_dark);
+                            unsafe {
+                                let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                                if !field.enabled {
+                                    let _ = EnableWindow(h, false);
+                                }
+                            }
+                            accessibility::label_control(h, &field.label, "");
+                            if first_focus.is_invalid() && field.enabled && !*readonly {
+                                first_focus = h;
+                            }
+                            field_hwnds.borrow_mut().push((field.id.clone(), field.kind.clone(), h));
+                        }
+                        cur_y += 34;
+                    }
+                    FluentFieldKind::Combo { items, selected } => {
+                        let lbl = to_wide(&field.label);
+                        if let Ok(lh) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls_static.as_ptr()),
+                                PCWSTR::from_raw(lbl.as_ptr()),
+                                WS_CHILD | WS_VISIBLE,
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(18),
+                                Some(&dlg),
+                                None,
+                                inst,
+                                None,
+                            )
+                        } {
+                            unsafe {
+                                let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                            }
+                        }
+                        cur_y += 20;
+                        let cls = to_wide("COMBOBOX");
+                        let empty = to_wide("");
+                        if let Ok(h) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls.as_ptr()),
+                                PCWSTR::from_raw(empty.as_ptr()),
+                                WINDOW_STYLE(
+                                    WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | (CBS_DROPDOWNLIST as u32),
+                                ),
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(200),
+                                Some(&dlg),
+                                Some(&HMENU(ctrl_id as usize as *mut _)),
+                                inst,
+                                None,
+                            )
+                        } {
+                            apply_dark_scrollbar_theme(h, theme.is_dark);
+                            unsafe {
+                                let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                                for item in items {
+                                    let iw = to_wide(item);
+                                    let _ = SendMessageW(h, CB_ADDSTRING, WPARAM(0), LPARAM(iw.as_ptr() as isize));
+                                }
+                                if !items.is_empty() {
+                                    let _ = SendMessageW(h, CB_SETCURSEL, WPARAM((*selected).min(items.len() - 1)), LPARAM(0));
+                                }
+                                if !field.enabled {
+                                    let _ = EnableWindow(h, false);
+                                }
+                            }
+                            accessibility::label_control(h, &field.label, "");
+                            if first_focus.is_invalid() && field.enabled {
+                                first_focus = h;
+                            }
+                            field_hwnds.borrow_mut().push((field.id.clone(), field.kind.clone(), h));
+                        }
+                        cur_y += 34;
+                    }
+                    FluentFieldKind::Checkbox { checked } => {
+                        let cls = to_wide("BUTTON");
+                        let lbl = to_wide(&field.label);
+                        if let Ok(h) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls.as_ptr()),
+                                PCWSTR::from_raw(lbl.as_ptr()),
+                                WINDOW_STYLE(
+                                    WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_AUTOCHECKBOX as u32),
+                                ),
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(24),
+                                Some(&dlg),
+                                Some(&HMENU(ctrl_id as usize as *mut _)),
+                                inst,
+                                None,
+                            )
+                        } {
+                            apply_dark_scrollbar_theme(h, theme.is_dark);
+                            unsafe {
+                                let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                                let _ = SendMessageW(
+                                    h,
+                                    BM_SETCHECK,
+                                    WPARAM(if *checked { BST_CHECKED.0 as usize } else { BST_UNCHECKED.0 as usize }),
+                                    LPARAM(0),
+                                );
+                                if !field.enabled {
+                                    let _ = EnableWindow(h, false);
+                                }
+                            }
+                            accessibility::label_control(h, &field.label, "");
+                            if first_focus.is_invalid() && field.enabled {
+                                first_focus = h;
+                            }
+                            field_hwnds.borrow_mut().push((field.id.clone(), field.kind.clone(), h));
+                        }
+                        cur_y += 30;
+                    }
+                    FluentFieldKind::List {
+                        items,
+                        selected,
+                        height_dip,
+                    } => {
+                        let lbl = to_wide(&field.label);
+                        if let Ok(lh) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls_static.as_ptr()),
+                                PCWSTR::from_raw(lbl.as_ptr()),
+                                WS_CHILD | WS_VISIBLE,
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(18),
+                                Some(&dlg),
+                                None,
+                                inst,
+                                None,
+                            )
+                        } {
+                            unsafe {
+                                let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                            }
+                        }
+                        cur_y += 22;
+                        let cls = to_wide("LISTBOX");
+                        let empty = to_wide("");
+                        if let Ok(h) = unsafe {
+                            CreateWindowExW(
+                                WINDOW_EX_STYLE(0),
+                                PCWSTR::from_raw(cls.as_ptr()),
+                                PCWSTR::from_raw(empty.as_ptr()),
+                                WINDOW_STYLE(
+                                    WS_CHILD.0
+                                        | WS_VISIBLE.0
+                                        | WS_VSCROLL.0
+                                        | WS_TABSTOP.0
+                                        | (LBS_NOTIFY as u32)
+                                        | (LBS_OWNERDRAWFIXED as u32)
+                                        | (LBS_HASSTRINGS as u32)
+                                        | (LBS_NOINTEGRALHEIGHT as u32),
+                                ),
+                                theme.px(pad),
+                                theme.px(cur_y),
+                                theme.px(content_w),
+                                theme.px(*height_dip),
+                                Some(&dlg),
+                                Some(&HMENU(ctrl_id as usize as *mut _)),
+                                inst,
+                                None,
+                            )
+                        } {
+                            apply_dark_scrollbar_theme(h, theme.is_dark);
+                            unsafe {
+                                let _ = SendMessageW(h, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
+                                for item in items {
+                                    let iw = to_wide(item);
+                                    let _ = SendMessageW(h, LB_ADDSTRING, WPARAM(0), LPARAM(iw.as_ptr() as isize));
+                                }
+                                if let Some(sel) = *selected {
+                                    if sel < items.len() {
+                                        let _ = SendMessageW(h, LB_SETCURSEL, WPARAM(sel), LPARAM(0));
+                                    }
+                                }
+                                if !field.enabled {
+                                    let _ = EnableWindow(h, false);
+                                }
+                            }
+                            accessibility::label_control(h, &field.label, "");
+                            if first_focus.is_invalid() && field.enabled {
+                                first_focus = h;
+                            }
+                            field_hwnds.borrow_mut().push((field.id.clone(), field.kind.clone(), h));
+                        }
+                        cur_y += *height_dip + 10;
+                    }
+                }
+            }
+
+            // Footer buttons aligned right.
+            let btn_y = cur_y + 14;
+            let btn_w = 104;
+            let btn_gap = 10;
+            let mut right_x = spec.width_dip - pad;
+            let cls_btn = to_wide("BUTTON");
+            for (idx, btn) in buttons.iter().enumerate().rev() {
+                let x_dip = right_x - btn_w;
+                let lbl = to_wide(&btn.label);
+                if let Ok(bh) = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR::from_raw(cls_btn.as_ptr()),
+                        PCWSTR::from_raw(lbl.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_OWNERDRAW as u32)),
+                        theme.px(x_dip),
+                        theme.px(btn_y),
+                        theme.px(btn_w),
+                        theme.px(32),
+                        Some(&dlg),
+                        Some(&HMENU((ID_FIRST_BUTTON + idx as i32) as usize as *mut _)),
+                        inst,
+                        None,
+                    )
+                } {
+                    accessibility::label_control(bh, &btn.label, "");
+                    if first_focus.is_invalid() && btn.primary {
+                        first_focus = bh;
+                    }
+                }
+                right_x = x_dip - btn_gap;
+            }
+            if !first_focus.is_invalid() {
+                unsafe {
+                    let _ = SetFocus(first_focus);
+                }
+            }
+        },
+        |dlg, msg, wparam, lparam, theme| match msg {
+            WM_MEASUREITEM => {
+                let mis = unsafe { &mut *(lparam.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT) };
+                if mis.CtlType == windows::Win32::UI::Controls::ODT_LISTBOX {
+                    mis.itemHeight = theme.px(32).max(24) as u32;
+                    return Some(LRESULT(1));
+                }
+                None
+            }
+            WM_DRAWITEM => {
+                let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                if dis.CtlType == windows::Win32::UI::Controls::ODT_LISTBOX {
+                    let hdc = dis.hDC;
+                    let rc = dis.rcItem;
+                    let selected = (dis.itemState.0 & 0x0001) != 0;
+                    let item_text = if dis.itemID != u32::MAX {
+                        let len = unsafe {
+                            SendMessageW(
+                                dis.hwndItem,
+                                LB_GETTEXTLEN,
+                                WPARAM(dis.itemID as usize),
+                                LPARAM(0),
+                            )
+                            .0
+                        };
+                        if len > 0 && len < 1024 {
+                            let mut buf = vec![0u16; len as usize + 1];
+                            let n = unsafe {
+                                SendMessageW(
+                                    dis.hwndItem,
+                                    LB_GETTEXT,
+                                    WPARAM(dis.itemID as usize),
+                                    LPARAM(buf.as_mut_ptr() as isize),
+                                )
+                                .0
+                                .max(0) as usize
+                            };
+                            String::from_utf16_lossy(&buf[..n])
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let d2d_ok = crate::ui::dark_controls::with_d2d_dc(hdc, &rc, |rt, wf| unsafe {
+                        let w = (rc.right - rc.left).max(1) as f32;
+                        let h = (rc.bottom - rc.top).max(1) as f32;
+                        let bg = crate::ui::dark_controls::d2d_color_from_colorref(theme.sunken_color);
+                        rt.Clear(Some(&bg));
+                        if dis.itemID != u32::MAX {
+                            if selected {
+                                let pad_x = theme.px(4) as f32;
+                                let pad_y = theme.px(2) as f32;
+                                let pill = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: pad_x,
+                                    top: pad_y,
+                                    right: (w - pad_x).max(pad_x + 4.0),
+                                    bottom: (h - pad_y).max(pad_y + 4.0),
+                                };
+                                crate::ui::dark_controls::d2d_fill_rounded_rect(
+                                    rt,
+                                    pill,
+                                    6.0,
+                                    theme.accent_color,
+                                    None,
+                                );
+                            }
+                            if !item_text.is_empty() {
+                                let pad = theme.px(12) as f32;
+                                let trc = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: pad,
+                                    top: 0.0,
+                                    right: (w - pad).max(pad + 4.0),
+                                    bottom: h,
+                                };
+                                crate::ui::dark_controls::d2d_draw_text_with_font(
+                                    rt,
+                                    wf,
+                                    &item_text,
+                                    trc,
+                                    theme.font,
+                                    (h * 0.46).max(13.0),
+                                    selected,
+                                    false,
+                                    if selected { COLORREF(0x00FF_FFFF) } else { theme.text_color },
+                                );
+                            }
+                        }
+                    });
+                    if d2d_ok {
+                        return Some(LRESULT(1));
+                    }
+                    unsafe {
+                        FillRect(hdc, &rc, theme.sunken_brush);
+                        if dis.itemID != u32::MAX {
+                            if selected {
+                                let pen = windows::Win32::Graphics::Gdi::CreatePen(
+                                    windows::Win32::Graphics::Gdi::PS_SOLID,
+                                    1,
+                                    theme.accent_color,
+                                );
+                                let op = windows::Win32::Graphics::Gdi::SelectObject(hdc, HGDIOBJ(pen.0));
+                                let ob = windows::Win32::Graphics::Gdi::SelectObject(hdc, HGDIOBJ(theme.accent_brush.0));
+                                let pad_x = theme.px(4);
+                                let pad_y = theme.px(2);
+                                let rad = theme.px(6);
+                                let _ = windows::Win32::Graphics::Gdi::RoundRect(
+                                    hdc,
+                                    rc.left + pad_x,
+                                    rc.top + pad_y,
+                                    rc.right - pad_x,
+                                    rc.bottom - pad_y,
+                                    rad,
+                                    rad,
+                                );
+                                windows::Win32::Graphics::Gdi::SelectObject(hdc, op);
+                                windows::Win32::Graphics::Gdi::SelectObject(hdc, ob);
+                                let _ = DeleteObject(HGDIOBJ(pen.0));
+                            }
+                            let len = SendMessageW(dis.hwndItem, LB_GETTEXTLEN, WPARAM(dis.itemID as usize), LPARAM(0)).0;
+                            if len > 0 && len < 1024 {
+                                let mut buf = vec![0u16; len as usize + 1];
+                                let n = SendMessageW(
+                                    dis.hwndItem,
+                                    LB_GETTEXT,
+                                    WPARAM(dis.itemID as usize),
+                                    LPARAM(buf.as_mut_ptr() as isize),
+                                )
+                                .0
+                                .max(0) as usize;
+                                let old_f = windows::Win32::Graphics::Gdi::SelectObject(
+                                    hdc,
+                                    HGDIOBJ(if selected { theme.bold_font.0 } else { theme.font.0 }),
+                                );
+                                SetBkMode(hdc, TRANSPARENT);
+                                SetTextColor(
+                                    hdc,
+                                    if selected {
+                                        COLORREF(0x00FF_FFFF)
+                                    } else {
+                                        theme.text_color
+                                    },
+                                );
+                                let mut trc = RECT {
+                                    left: rc.left + theme.px(12),
+                                    top: rc.top,
+                                    right: rc.right - theme.px(12),
+                                    bottom: rc.bottom,
+                                };
+                                let _ = windows::Win32::Graphics::Gdi::DrawTextW(
+                                    hdc,
+                                    &mut buf[..n],
+                                    &mut trc,
+                                    windows::Win32::Graphics::Gdi::DT_LEFT
+                                        | windows::Win32::Graphics::Gdi::DT_VCENTER
+                                        | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                                        | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                                );
+                                windows::Win32::Graphics::Gdi::SelectObject(hdc, old_f);
+                            }
+                        }
+                    }
+                    return Some(LRESULT(1));
+                }
+                let index = dis.CtlID as i32 - ID_FIRST_BUTTON;
+                if index >= 0 && (index as usize) < buttons.len() {
+                    let button = &buttons[index as usize];
+                    let pressed = (dis.itemState.0 & 0x0001) != 0;
+                    let disabled = (dis.itemState.0 & 0x0004) != 0;
+                    draw_fluent_button(
+                        dis.hDC,
+                        &dis.rcItem,
+                        &button.label,
+                        button.primary,
+                        pressed,
+                        disabled,
+                        theme.is_dark,
+                        if button.primary { theme.bold_font } else { theme.font },
+                    );
+                    return Some(LRESULT(1));
+                }
+                None
+            }
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                // Double-clicking a list item confirms the primary button immediately.
+                if code == LBN_DBLCLK {
+                    let primary_idx = buttons
+                        .iter()
+                        .position(|b| b.primary)
+                        .unwrap_or_else(|| buttons.len().saturating_sub(1));
+                    clicked_button = Some(primary_idx);
+                    captured_values = capture_all(&field_hwnds.borrow());
+                    let _ = unsafe { DestroyWindow(dlg) };
+                    return Some(LRESULT(0));
+                }
+                let index = id - ID_FIRST_BUTTON;
+                if index >= 0 && (index as usize) < buttons.len() {
+                    clicked_button = Some(index as usize);
+                    captured_values = capture_all(&field_hwnds.borrow());
+                    let _ = unsafe { DestroyWindow(dlg) };
+                    return Some(LRESULT(0));
+                }
+                None
+            }
+            _ => None,
+        },
+    );
+
+    clicked_button.map(|button_index| FluentFormResult {
+        button_index,
+        values: captured_values,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_spec_keeps_button_order_and_primary_flag() {
+        let spec = FluentDialogSpec::new("Title", "Line one\nLine two")
+            .input("initial")
+            .button("Cancel", false)
+            .button("OK", true);
+        assert_eq!(spec.title, "Title");
+        assert_eq!(spec.message, "Line one\nLine two");
+        assert_eq!(spec.input.as_ref().unwrap().initial, "initial");
+        assert_eq!(spec.buttons.len(), 2);
+        assert_eq!(spec.buttons[0].label, "Cancel");
+        assert!(!spec.buttons[0].primary);
+        assert!(spec.buttons[1].primary);
+    }
+
+    #[test]
+    fn ui_dark_mode_flag_updates_for_light_and_dark_themes() {
+        set_ui_dark_mode(false);
+        assert!(!current_ui_dark_mode());
+        set_ui_dark_mode(true);
+        assert!(current_ui_dark_mode());
+    }
+
+    #[test]
+    fn form_spec_builds_typed_fields_and_result_helpers() {
+        let spec = FluentFormSpec::new("Quick Form")
+            .subtitle("Configure options")
+            .width_dip(520)
+            .field(FluentField::text("host", "Host", "nas.local"))
+            .field(FluentField::combo("proto", "Protocol", vec!["SMB".into(), "FTP".into()], 0))
+            .field(FluentField::checkbox("save", "Save", true))
+            .field(FluentField::list("hosts", "Discovered", vec!["192.168.1.10".into()], Some(0), 100))
+            .button("Cancel", false)
+            .button("OK", true);
+        assert_eq!(spec.fields.len(), 4);
+        assert_eq!(spec.buttons.len(), 2);
+
+        let mut values = HashMap::new();
+        values.insert("host".into(), FluentFieldValue::Text("10.0.0.5".into()));
+        values.insert("proto".into(), FluentFieldValue::Index(Some(1)));
+        values.insert("save".into(), FluentFieldValue::Bool(true));
+        let res = FluentFormResult { button_index: 1, values };
+        assert_eq!(res.text("host"), "10.0.0.5");
+        assert_eq!(res.index("proto"), Some(1));
+        assert!(res.bool("save"));
+    }
+}

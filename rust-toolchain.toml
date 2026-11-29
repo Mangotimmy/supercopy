@@ -1,0 +1,6 @@
+# The share-code NAT stack (tokio → mio/socket2, getrandom) uses raw-dylib on Windows.
+# The GNU host toolchain's bundled binutils 2.44 dlltool cannot generate those import libraries
+# (it fails on rustc's --temp-prefix argument), while the installed MSVC toolchain links them
+# natively. Pin the project to MSVC so `cargo` and `build.ps1` work without extra tooling.
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

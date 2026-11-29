@@ -1,0 +1,56 @@
+[Unit]
+Description=SuperCopy licence and update-entitlement server
+Documentation=file:///opt/supercopy-license/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=license
+Group=license
+
+# Secrets live in this file, mode 0600, owned by root:license. It is read by
+# systemd, not by a shell, so values never appear in the process list.
+EnvironmentFile=/etc/supercopy-license/env
+
+# The binary is installed root-owned and read-only; state lives in
+# /var/lib/supercopy-license (created by StateDirectory=).
+ExecStart=/usr/local/bin/supercopy-license serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=no
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Only the state directory is writable (data + keys).
+StateDirectory=supercopy-license
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/supercopy-license
+UMask=0077
+
+# Listen on localhost; put Caddy/nginx in front for TLS.
+# LICENSE_LISTEN comes from the environment file.
+
+[Install]
+WantedBy=multi-user.target

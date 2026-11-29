@@ -1,0 +1,23 @@
+﻿SuperCopy Settings PMv2 native probe (t10/DR-1)
+date: 2026-10-21T05:28:25.7375593+08:00
+host monitor DPI: reported by probe below
+output directory: C:\Users\Atszl\AppData\Local\Temp\scui_settings_pmv2
+
+probe awareness=2 per_monitor_v2=1
+dpi=192 themeActive=1 appThemed=1 saveWindowTheme=1
+default: dpi=192 client_px=1520x1120 client_dip=760.0x560.0 outer_px=1546x1191 outer_dip=773.0x595.5
+  nav px=32,32 400x976 save=1296,1024 192x64 cancel=1088,1024 192x64 restore=32,1024 256x64
+minimum_640x420: dpi=192 client_px=1280x840 client_dip=640.0x420.0 outer_px=1306x911 outer_dip=653.0x455.5
+  nav px=24,24 360x680 save=1064,752 192x64 cancel=856,752 192x64 restore=24,752 256x64
+workarea_648x420: dpi=192 client_px=1296x840 client_dip=648.0x420.0 outer_px=1322x911 outer_dip=661.0x455.5
+  nav px=24,24 360x680 save=1080,752 192x64 cancel=872,752 192x64 restore=24,752 256x64
+resize_820x600: dpi=192 client_px=1640x1200 client_dip=820.0x600.0 outer_px=1666x1271 outer_dip=833.0x635.5
+  nav px=32,32 400x1056 save=1416,1104 192x64 cancel=1208,1104 192x64 restore=32,1104 256x64
+final client=820x600 DIP footerVisible=1 sysmenu=1 topLevelTheme=0
+PMV2 SETTINGS EVIDENCE PASSED
+
+--- 96-DPI harness measurement (explicit; no 96-DPI display) ---
+96dpi measurement: pmv2=1 client=760x560 outer=776x599 nav=(16,16,200x488) page=(232,16,512x488) footer=(16,512,728x32) minClient=640x420 minOuter=656x459 themeActive=1 appThemed=1
+dpi change: client 760x560 DIP at 144 dpi
+font family: Segoe UI Variable Text
+ALL SETTINGS CONTRACT CHECKS PASSED

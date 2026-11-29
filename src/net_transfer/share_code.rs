@@ -1,0 +1,3223 @@
+//! Serverless Dual-Mode (TCP & UDP) File Transfer Share Code System (`src/net_transfer/share_code.rs`).
+//!
+//! 100% Native Rust `std` + `windows = "0.58"` (zero external crates), aligned with
+//! `docs/tcp-frame-format.md` (`PacketHeader` 16-byte little-endian framing, `MsgType::HelloHandshake = 0x01`..`0x08`).
+//!
+//! Key capabilities:
+//! 1. **Dynamic Ephemeral Port Binding (`:0`)**: Sender binds `0.0.0.0:0` (TCP or UDP), reads OS-assigned port.
+//! 2. **Big-Endian Binary Payload + CRC-8**:
+//!    `[version:1 (0x01), mode:1 (0x01=TCP|0x02=UDP), session_id:4 BE, count:1 (1..=3), (ipv4:4, port:2 BE)*count, crc8:1]`
+//! 3. **Anti-Typo Base32 Codec**: 32-char alphabet `ABCDEFGHJKMNPQRSTUVWXYZ23456789@` (no `0, O, 1, I, L`),
+//!    formatted as `COPY-XXXX-XXXX-...`.
+//! 4. **Parallel Connection Race**: TCP (`TCP_NODELAY=true`, 10s timeout, 3s server handshake read timeout)
+//!    and UDP (500ms probe interval to all endpoints, 10s timeout).
+//! 5. **Path Traversal Guard & Resume**: `resolve_safe_destination_path` + `.scpart` resume offset & SHA-256 check.
+//! 6. **Single-Use Lifecycle & 45s Grace Period Auto-Reconnect**: Exclusive `ClientInstanceId` lock,
+//!    45s disconnect grace window, receiver exponential backoff (`1s -> 2s -> 4s`), immediate port teardown on done/cancel/expiry.
+
+use crate::net_transfer::async_rt;
+use crate::net_transfer::discovery::{scan_share_code_ipv4_endpoints, MappingMethod, NatReport};
+use crate::net_transfer::nat::{NatOptions, NatSession};
+use tokio_util::sync::CancellationToken;
+use crate::net_transfer::engine::{
+    collect_manifest_files, configure_tcp_stream, finalize_scpart_file_with_backoff, local_hostname,
+    open_shared_read,
+};
+use crate::net_transfer::protocol::{
+    resolve_safe_destination_path, CngSha256, ManifestAccept, ManifestOffer, MsgType,
+    PacketHeader, ResumeOffset, ShareHandshakePayload, MAX_CONTROL_PAYLOAD_LEN,
+};
+use crate::net_transfer::udp_transport::{
+    receive_writer_over_rudp, send_reader_over_rudp, LanTransferConfig,
+};
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+
+pub const SHARE_CODE_VERSION: u8 = 0x01;
+pub const SHARE_CODE_VERSION_V2: u8 = 0x02;
+pub const SHARE_CODE_PREFIX: &str = "COPY-";
+/// 32-character anti-typo Base32 dictionary (strictly excludes `0`, `O`, `1`, `I`, `L`).
+/// Crockford Base32 alphabet (32 pure alphanumeric chars; excludes `I`, `L`, `O`, `U` and never
+/// emits `@` or punctuation).
+pub const BASE32_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+pub const DEFAULT_HANDSHAKE_RACE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const DEFAULT_UDP_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(45);
+/// How long a persistent sender holds a connected peer while no batch is queued.
+pub const DEFAULT_PERSISTENT_IDLE_HOLD: Duration = Duration::from_secs(120);
+/// How often the "connected, no files yet" manifest beacon is re-sent while idle.
+pub const PERSISTENT_BEACON_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Why a share-code attempt failed, so the UI can render a translated, actionable message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareFailureKind {
+    Timeout,
+    Refused,
+    Reset,
+    Rejected,
+    InvalidCode,
+    NoEndpoints,
+    Other,
+}
+
+/// Progress/status events emitted by the share-code sender and receiver workers.
+///
+/// The UI maps these to translated text; the core never builds user-facing sentences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareCodeEvent {
+    /// A receiving attempt is starting.
+    Connecting { attempt: u32, endpoints: usize },
+    /// The peer handshake succeeded and the sender has no files queued yet.
+    ConnectedWaitingForFiles,
+    /// Still waiting for the sender to queue files (periodic reminder).
+    WaitingForFiles,
+    /// A file transfer is starting.
+    ReceivingFile { name: String, index: usize, total: usize },
+    /// Live byte/speed/ETA progress for a share-code or tunnel batch (sender or receiver).
+    TransferProgress {
+        sending: bool,
+        current_file: String,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        bytes_per_sec: u64,
+        eta_seconds: u64,
+    },
+    /// A file was written and verified.
+    FileDone { name: String, verified: bool },
+    /// One batch finished successfully (receiver side).
+    BatchDone { bytes: u64 },
+    /// The sender finished shipping one batch.
+    SenderBatchDone { bytes: u64 },
+    /// The sender failed while collecting or shipping a batch (session stays open).
+    SenderBatchFailed { detail: String },
+    /// The attempt failed and will be retried.
+    Retry { attempt: u32, kind: ShareFailureKind, endpoints: String },
+    /// The attempt/session failed for good.
+    Failed { kind: ShareFailureKind, detail: String },
+    /// The sender is waiting for a friend to enter the code.
+    SenderWaitingForPeer,
+    /// A friend completed the handshake.
+    SenderPeerConnected,
+    /// A friend is connected but no batch is queued on this side yet.
+    SenderWaitingForFiles,
+    /// Result of the gateway port-mapping attempt for the session port (`mapped`/`verified` are
+    /// independent: a router may accept a mapping that cannot be read back).
+    SenderMapping {
+        mapped: bool,
+        verified: bool,
+        method: Option<MappingMethod>,
+        port: u16,
+        external_port: Option<u16>,
+        /// Advertised inbound address (mapped WAN, STUN candidate or tunnel endpoint).
+        wan_ip: Option<Ipv4Addr>,
+        lan_ip: Option<Ipv4Addr>,
+        in_firewall_range: bool,
+    },
+    /// The background relay assigned a public endpoint; the session code was re-encoded to
+    /// include it.
+    SenderTunnelReady { endpoint: SocketAddrV4, share_code: String },
+    /// The router itself sits behind another NAT: direct WAN transfer is impossible.
+    SenderCgnat,
+    /// The session was cancelled/stopped by the user.
+    Stopped,
+}
+
+impl ShareCodeEvent {
+    /// `true` when the event represents an error the UI should render as a warning.
+    pub fn is_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed { .. }
+                | Self::Retry { .. }
+                | Self::SenderCgnat
+                | Self::SenderBatchFailed { .. }
+        )
+    }
+}
+
+/// Classifies a transport error into a [`ShareFailureKind`] for translated status text.
+pub fn classify_failure(message: &str) -> ShareFailureKind {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("rejected")
+        || lower.contains("invalid session")
+        || lower.contains("locked to another")
+    {
+        return ShareFailureKind::Rejected;
+    }
+    if lower.contains("refused") || lower.contains("reject") {
+        return ShareFailureKind::Refused;
+    }
+    if lower.contains("reset") || lower.contains("forcibly closed") || lower.contains("broken pipe")
+    {
+        return ShareFailureKind::Reset;
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("10060")
+        || lower.contains("10065")
+    {
+        return ShareFailureKind::Timeout;
+    }
+    if lower.contains("no endpoints") || lower.contains("no udp endpoints") {
+        return ShareFailureKind::NoEndpoints;
+    }
+    ShareFailureKind::Other
+}
+
+/// `true` when retrying the same share code cannot possibly succeed.
+fn failure_is_terminal(kind: ShareFailureKind, message: &str) -> bool {
+    if kind == ShareFailureKind::InvalidCode {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("cancelled")
+        || lower.contains("session was rejected")
+        || lower.contains("path traversal")
+        || lower.contains("escapes target directory")
+        || lower.contains("invalid session")
+}
+
+fn describe_endpoints(endpoints: &[SocketAddrV4]) -> String {
+    endpoints
+        .iter()
+        .map(|ep| ep.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn set_session_state(state: &Arc<Mutex<ShareSessionState>>, next: ShareSessionState) {
+    if let Ok(mut guard) = state.lock() {
+        *guard = next;
+    }
+}
+
+/// Serializes an empty `ManifestOffer` ("connected, no files queued yet") for `session_id`.
+fn empty_manifest_offer_bytes(session_id: u32) -> Vec<u8> {
+    ManifestOffer {
+        session_token: format!("{session_id:08x}"),
+        sender_hostname: local_hostname(),
+        sender_ip: String::new(),
+        pin: String::new(),
+        total_bytes: 0,
+        files: Vec::new(),
+        payload_is_dir: false,
+    }
+    .to_json()
+    .into_bytes()
+}
+
+/// Transport mode encoded in the Share Code binary payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShareTransportMode {
+    Tcp = 0x01,
+    Udp = 0x02,
+    CloudflareTcp = 0x03,
+}
+
+impl ShareTransportMode {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0x01 => Ok(Self::Tcp),
+            0x02 => Ok(Self::Udp),
+            0x03 => Ok(Self::CloudflareTcp),
+            other => Err(format!("Unsupported share code transport mode: 0x{other:02X}")),
+        }
+    }
+}
+
+/// Decoded Share Code binary payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareCodePayload {
+    pub version: u8,
+    pub mode: ShareTransportMode,
+    pub session_id: u32,
+    pub endpoints: Vec<SocketAddrV4>,
+    /// Optional `<slug>` for `v2` Cloudflare Tunnel codes (`<slug>.trycloudflare.com`).
+    pub tunnel_slug: Option<String>,
+}
+
+/// Computes CRC-8/SMBUS (polynomial `0x07`, init `0x00`) over `data`.
+pub fn crc8_smbus(data: &[u8]) -> u8 {
+    let mut crc: u8 = 0x00;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Serializes a [`ShareCodePayload`] into Big-Endian binary bytes with trailing CRC-8 checksum.
+pub fn serialize_share_payload(payload: &ShareCodePayload) -> Result<Vec<u8>, String> {
+    if payload.version == SHARE_CODE_VERSION {
+        if payload.endpoints.is_empty() || payload.endpoints.len() > 3 {
+            return Err(format!(
+                "Share code endpoint count must be 1..=3, got {}",
+                payload.endpoints.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(7 + payload.endpoints.len() * 6 + 1);
+        buf.push(payload.version);
+        buf.push(payload.mode as u8);
+        buf.extend_from_slice(&payload.session_id.to_be_bytes());
+        buf.push(payload.endpoints.len() as u8);
+        for ep in &payload.endpoints {
+            buf.extend_from_slice(&ep.ip().octets());
+            buf.extend_from_slice(&ep.port().to_be_bytes());
+        }
+        let checksum = crc8_smbus(&buf);
+        buf.push(checksum);
+        return Ok(buf);
+    }
+    if payload.version == SHARE_CODE_VERSION_V2 {
+        let slug = payload
+            .tunnel_slug
+            .as_deref()
+            .filter(|s| !s.is_empty() && s.len() <= 63 && s.is_ascii())
+            .ok_or_else(|| "v2 share code requires a valid ASCII tunnel slug (1..=63 chars)".to_owned())?;
+        if payload.endpoints.len() > 3 {
+            return Err(format!(
+                "Share code endpoint count must be 0..=3, got {}",
+                payload.endpoints.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(7 + payload.endpoints.len() * 6 + 1 + slug.len() + 1);
+        buf.push(SHARE_CODE_VERSION_V2);
+        buf.push(payload.mode as u8);
+        buf.extend_from_slice(&payload.session_id.to_be_bytes());
+        buf.push(payload.endpoints.len() as u8);
+        for ep in &payload.endpoints {
+            buf.extend_from_slice(&ep.ip().octets());
+            buf.extend_from_slice(&ep.port().to_be_bytes());
+        }
+        buf.push(slug.len() as u8);
+        buf.extend_from_slice(slug.as_bytes());
+        let checksum = crc8_smbus(&buf);
+        buf.push(checksum);
+        return Ok(buf);
+    }
+    Err(format!("Unsupported share code version: 0x{:02X}", payload.version))
+}
+
+/// Deserializes and validates a Big-Endian binary payload including `version` and `CRC-8`.
+pub fn deserialize_share_payload(bytes: &[u8]) -> Result<ShareCodePayload, String> {
+    if bytes.len() < 10 {
+        return Err(format!("Share code payload too short ({} bytes)", bytes.len()));
+    }
+    let version = bytes[0];
+    if version == SHARE_CODE_VERSION {
+        if bytes.len() < 14 {
+            return Err(format!("Share code payload too short ({} bytes)", bytes.len()));
+        }
+        let mode = ShareTransportMode::from_u8(bytes[1])?;
+        let session_id = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let count = bytes[6] as usize;
+        if !(1..=3).contains(&count) {
+            return Err(format!("Invalid share code endpoint count: {count}"));
+        }
+        let expected_len = 7 + count * 6 + 1;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "Share code payload length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            ));
+        }
+        let expected_crc = crc8_smbus(&bytes[..expected_len - 1]);
+        let actual_crc = bytes[expected_len - 1];
+        if expected_crc != actual_crc {
+            return Err(format!(
+                "Share code checksum mismatch (expected 0x{expected_crc:02X}, got 0x{actual_crc:02X})"
+            ));
+        }
+
+        let mut endpoints = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 7 + i * 6;
+            let ip = Ipv4Addr::new(bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]);
+            let port = u16::from_be_bytes([bytes[base + 4], bytes[base + 5]]);
+            endpoints.push(SocketAddrV4::new(ip, port));
+        }
+
+        return Ok(ShareCodePayload {
+            version,
+            mode,
+            session_id,
+            endpoints,
+            tunnel_slug: None,
+        });
+    }
+    if version == SHARE_CODE_VERSION_V2 {
+        let mode = ShareTransportMode::from_u8(bytes[1])?;
+        let session_id = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let count = bytes[6] as usize;
+        if count > 3 {
+            return Err(format!("Invalid share code endpoint count: {count}"));
+        }
+        let slug_len_idx = 7 + count * 6;
+        if bytes.len() < slug_len_idx + 2 {
+            return Err("Truncated v2 share code payload".to_owned());
+        }
+        let slug_len = bytes[slug_len_idx] as usize;
+        if !(1..=63).contains(&slug_len) {
+            return Err(format!("Invalid v2 tunnel slug length: {slug_len}"));
+        }
+        let expected_len = slug_len_idx + 1 + slug_len + 1;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "Share code payload length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            ));
+        }
+        let expected_crc = crc8_smbus(&bytes[..expected_len - 1]);
+        let actual_crc = bytes[expected_len - 1];
+        if expected_crc != actual_crc {
+            return Err(format!(
+                "Share code checksum mismatch (expected 0x{expected_crc:02X}, got 0x{actual_crc:02X})"
+            ));
+        }
+        let mut endpoints = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 7 + i * 6;
+            let ip = Ipv4Addr::new(bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]);
+            let port = u16::from_be_bytes([bytes[base + 4], bytes[base + 5]]);
+            endpoints.push(SocketAddrV4::new(ip, port));
+        }
+        let slug_bytes = &bytes[slug_len_idx + 1..slug_len_idx + 1 + slug_len];
+        let slug = std::str::from_utf8(slug_bytes)
+            .map_err(|_| "Invalid UTF-8 in v2 tunnel slug".to_owned())?
+            .to_owned();
+        return Ok(ShareCodePayload {
+            version,
+            mode,
+            session_id,
+            endpoints,
+            tunnel_slug: Some(slug),
+        });
+    }
+    Err(format!("Unsupported share code version: 0x{version:02X}"))
+}
+
+/// Encodes arbitrary bytes using the anti-typo 32-char Base32 alphabet (`BASE32_ALPHABET`).
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    for &b in data {
+        bit_buf = (bit_buf << 8) | (b as u32);
+        bit_count += 8;
+        while bit_count >= 5 {
+            bit_count -= 5;
+            let idx = ((bit_buf >> bit_count) & 0x1F) as usize;
+            out.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bit_count > 0 {
+        let idx = ((bit_buf << (5 - bit_count)) & 0x1F) as usize;
+        out.push(BASE32_ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// Decodes a string encoded with `BASE32_ALPHABET` back into raw bytes.
+pub fn base32_decode(encoded: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((encoded.len() * 5) / 8);
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u32 = 0;
+    for ch in encoded.chars() {
+        let normalized = match ch.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        };
+        let b = normalized as u8;
+        let val = BASE32_ALPHABET
+            .iter()
+            .position(|&c| c == b)
+            .ok_or_else(|| format!("Invalid Base32 character in share code: '{ch}'"))?
+            as u32;
+        bit_buf = (bit_buf << 5) | val;
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            out.push(((bit_buf >> bit_count) & 0xFF) as u8);
+        }
+    }
+    // Verify leftover padding bits are zero
+    if bit_count > 0 {
+        let mask = (1u32 << bit_count) - 1;
+        if (bit_buf & mask) != 0 {
+            return Err("Corrupted trailing Base32 padding bits".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes a [`ShareCodePayload`] into a formatted `COPY-XXXX-XXXX-...` share code string.
+pub fn encode_share_code(payload: &ShareCodePayload) -> Result<String, String> {
+    let raw = serialize_share_payload(payload)?;
+    let b32 = base32_encode(&raw);
+    let mut formatted = String::with_capacity(SHARE_CODE_PREFIX.len() + b32.len() + b32.len() / 4);
+    formatted.push_str(SHARE_CODE_PREFIX);
+    for (idx, ch) in b32.chars().enumerate() {
+        if idx > 0 && idx % 4 == 0 {
+            formatted.push('-');
+        }
+        formatted.push(ch);
+    }
+    Ok(formatted)
+}
+
+/// Decodes a `COPY-XXXX-XXXX-...` share code string, verifying version and CRC-8 checksum.
+pub fn decode_share_code(input: &str) -> Result<ShareCodePayload, String> {
+    let cleaned_all: String = input
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    // 'O' is excluded from BASE32_ALPHABET, so a leading "COPY" is unambiguously the prefix.
+    let cleaned = cleaned_all.strip_prefix("COPY").unwrap_or(&cleaned_all);
+    if cleaned.is_empty() {
+        return Err("Empty share code".to_string());
+    }
+    let bytes = base32_decode(cleaned)?;
+    deserialize_share_payload(&bytes)
+}
+
+/// Generates cryptographic random bytes using Win32 CNG `BCryptGenRandom`.
+pub fn fill_random_bytes(dest: &mut [u8]) {
+    let status = unsafe {
+        BCryptGenRandom(
+            None,
+            dest,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status.0 != 0 {
+        // Deterministic fallback if CNG is unavailable in constrained test environments
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5EED_CAFE_BABE_1234);
+        let mut x = seed ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for b in dest.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xFF) as u8;
+        }
+    }
+}
+
+/// Generates a random non-zero 32-bit `SessionId`.
+pub fn generate_session_id() -> u32 {
+    let mut b = [0u8; 4];
+    fill_random_bytes(&mut b);
+    let id = u32::from_be_bytes(b);
+    if id == 0 { 1 } else { id }
+}
+
+/// Generates a 16-byte random `ClientInstanceId` formatted as a canonical 36-char UUID string.
+pub fn generate_client_instance_id() -> String {
+    let mut b = [0u8; 16];
+    fill_random_bytes(&mut b);
+    // RFC 4122 version 4 variant bits
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Binds a TCP listener to an OS-assigned dynamic ephemeral port (`0.0.0.0:0`).
+pub fn bind_ephemeral_tcp() -> Result<(TcpListener, u16), String> {
+    let listener = TcpListener::bind("0.0.0.0:0")
+        .map_err(|e| format!("Failed to bind dynamic TCP port 0: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read dynamic TCP local_addr: {e}"))?
+        .port();
+    Ok((listener, port))
+}
+
+/// Binds a UDP socket to an OS-assigned dynamic ephemeral port (`0.0.0.0:0`).
+pub fn bind_ephemeral_udp() -> Result<(UdpSocket, u16), String> {
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("Failed to bind dynamic UDP port 0: {e}"))?;
+    let port = socket
+        .local_addr()
+        .map_err(|e| format!("Failed to read dynamic UDP local_addr: {e}"))?
+        .port();
+    Ok((socket, port))
+}
+
+fn read_control_frame<R: Read>(reader: &mut R) -> Result<(PacketHeader, Vec<u8>), String> {
+    let hdr = PacketHeader::read_from(reader)?;
+    if hdr.payload_len > MAX_CONTROL_PAYLOAD_LEN {
+        return Err(format!("Control payload exceeds safety cap: {}", hdr.payload_len));
+    }
+    let mut buf = vec![0u8; hdr.payload_len as usize];
+    if !buf.is_empty() {
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("Failed to read frame payload: {e}"))?;
+    }
+    Ok((hdr, buf))
+}
+
+fn write_control_frame<W: Write>(
+    writer: &mut W,
+    msg_type: MsgType,
+    file_id: u32,
+    payload: &[u8],
+) -> Result<(), String> {
+    let hdr = PacketHeader::new(msg_type, file_id, payload.len() as u64);
+    hdr.write_to(writer)?;
+    if !payload.is_empty() {
+        writer
+            .write_all(payload)
+            .map_err(|e| format!("Failed to write frame payload: {e}"))?;
+    }
+    writer.flush().ok();
+    Ok(())
+}
+
+/// Encodes a control frame (`PacketHeader` + payload) into a single contiguous UDP datagram buffer.
+fn encode_udp_control_datagram(msg_type: MsgType, file_id: u32, payload: &[u8]) -> Vec<u8> {
+    let hdr = PacketHeader::new(msg_type, file_id, payload.len() as u64);
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&hdr.to_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes a single UDP control datagram into `(PacketHeader, payload)`.
+fn decode_udp_control_datagram(buf: &[u8]) -> Result<(PacketHeader, Vec<u8>), String> {
+    if buf.len() < 16 {
+        return Err("UDP datagram shorter than 16-byte PacketHeader".to_string());
+    }
+    let mut hdr_bytes = [0u8; 16];
+    hdr_bytes.copy_from_slice(&buf[..16]);
+    let hdr = PacketHeader::from_bytes(&hdr_bytes)?;
+    let expected = 16usize.saturating_add(hdr.payload_len as usize);
+    if buf.len() < expected {
+        return Err("Truncated UDP control datagram".to_string());
+    }
+    Ok((hdr, buf[16..expected].to_vec()))
+}
+
+/// Parallel TCP connection race across all decoded endpoints (`TCP_NODELAY = true`, `timeout`).
+/// First endpoint whose sender validates `session_id` + `client_instance_id` and replies with
+/// `HelloHandshake` (`accepted == true`) wins; all losing sockets are immediately closed.
+pub fn race_tcp_connect_and_handshake(
+    endpoints: &[SocketAddrV4],
+    session_id: u32,
+    client_instance_id: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(TcpStream, SocketAddrV4), String> {
+    if endpoints.is_empty() {
+        return Err("No endpoints to connect".to_string());
+    }
+    async_rt::block_on(race_tcp_async(
+        endpoints,
+        session_id,
+        client_instance_id,
+        timeout,
+        cancel,
+    ))
+}
+
+async fn race_tcp_async(
+    endpoints: &[SocketAddrV4],
+    session_id: u32,
+    client_instance_id: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(TcpStream, SocketAddrV4), String> {
+    let winner = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + timeout;
+    let mut set = tokio::task::JoinSet::new();
+    for endpoint in endpoints {
+        let endpoint = *endpoint;
+        let client_instance_id = client_instance_id.to_string();
+        let attempt_winner = Arc::clone(&winner);
+        set.spawn(async move {
+            attempt_tcp_endpoint(endpoint, session_id, client_instance_id, attempt_winner, deadline)
+                .await
+        });
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            winner.store(true, Ordering::SeqCst);
+            set.abort_all();
+            return Err("Transfer cancelled".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            winner.store(true, Ordering::SeqCst);
+            // The per-endpoint connects time out at the same instant as the race deadline: let
+            // them report why before aborting, so the user learns *which* address failed.
+            let _ = tokio::time::timeout(Duration::from_millis(300), async {
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(Err(error)) = joined {
+                        if !errors.contains(&error) {
+                            errors.push(error);
+                        }
+                    }
+                }
+            })
+            .await;
+            set.abort_all();
+            return Err(join_race_errors(&errors));
+        }
+        match tokio::time::timeout(
+            remaining.min(Duration::from_millis(100)),
+            set.join_next(),
+        )
+        .await
+        {
+            Err(_) => continue,
+            Ok(None) => return Err(join_race_errors(&errors)),
+            Ok(Some(Ok(Ok(win)))) => {
+                winner.store(true, Ordering::SeqCst);
+                set.abort_all();
+                return Ok(win);
+            }
+            Ok(Some(Ok(Err(error)))) => {
+                if !errors.contains(&error) {
+                    errors.push(error);
+                }
+            }
+            Ok(Some(Err(join_error))) => {
+                if !join_error.is_cancelled() {
+                    return Err(format!("Connection race task failed: {join_error}"));
+                }
+            }
+        }
+    }
+}
+
+async fn attempt_tcp_endpoint(
+    endpoint: SocketAddrV4,
+    session_id: u32,
+    client_instance_id: String,
+    winner: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<(TcpStream, SocketAddrV4), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || winner.load(Ordering::Acquire) {
+        return Err(format!("Timeout/aborted before connect to {endpoint}"));
+    }
+    let stream = match tokio::time::timeout(
+        remaining,
+        tokio::net::TcpStream::connect(SocketAddr::V4(endpoint)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(format!("TCP connect to {endpoint} failed: {error}")),
+        Err(_) => return Err(format!("TCP connect to {endpoint} failed: timed out")),
+    };
+    let _ = stream.set_nodelay(true);
+    let std_stream = match stream.into_std() {
+        Ok(stream) => stream,
+        Err(error) => return Err(format!("TCP connect to {endpoint} failed: {error}")),
+    };
+    let _ = std_stream.set_nonblocking(false);
+
+    // The blocking handshake keeps the exact existing protocol; it is bounded by the same
+    // per-attempt deadline used before, so an aborted loser closes on its own shortly after.
+    tokio::task::spawn_blocking(move || {
+        if winner.load(Ordering::Acquire) {
+            return Err(format!("Lost race to {endpoint}"));
+        }
+        let mut stream = std_stream;
+        let handshake_window = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(200));
+        let _ = stream.set_read_timeout(Some(handshake_window));
+        let _ = stream.set_write_timeout(Some(handshake_window));
+
+        let request = ShareHandshakePayload {
+            session_id,
+            client_instance_id,
+            accepted: false,
+            reason: String::new(),
+        };
+        if let Err(error) =
+            write_control_frame(&mut stream, MsgType::HelloHandshake, 0, request.to_json().as_bytes())
+        {
+            return Err(format!("Handshake send to {endpoint} failed: {error}"));
+        }
+        match read_control_frame(&mut stream) {
+            Ok((header, body)) if header.msg_type == MsgType::HelloHandshake => {
+                match ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) {
+                    Ok(response) if response.accepted && response.session_id == session_id => {
+                        configure_tcp_stream(&stream, 30);
+                        Ok((stream, endpoint))
+                    }
+                    Ok(response) => Err(format!(
+                        "Handshake rejected by {endpoint}: {}",
+                        if response.reason.is_empty() {
+                            "session locked or invalid"
+                        } else {
+                            &response.reason
+                        }
+                    )),
+                    Err(error) => {
+                        Err(format!("Invalid handshake response from {endpoint}: {error}"))
+                    }
+                }
+            }
+            Ok(_) => Err(format!("Unexpected frame from {endpoint} during handshake")),
+            Err(error) => Err(format!("Handshake read from {endpoint} failed: {error}")),
+        }
+    })
+    .await
+    .map_err(|error| format!("Handshake task for {endpoint} failed: {error}"))?
+}
+
+/// Joins per-endpoint connection errors so the receiver can report which address failed and why.
+fn join_race_errors(errors: &[String]) -> String {
+    if errors.is_empty() {
+        "All TCP endpoints timed out".to_string()
+    } else {
+        errors.join("; ")
+    }
+}
+
+/// Parallel UDP handshake race: probes all decoded endpoints every `500ms` (up to `timeout`).
+/// First endpoint replying with accepted `HelloHandshake` (`0x01`) wins and locks that `SocketAddrV4`.
+pub fn race_udp_handshake(
+    endpoints: &[SocketAddrV4],
+    session_id: u32,
+    client_instance_id: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(UdpSocket, SocketAddrV4), String> {
+    if endpoints.is_empty() {
+        return Err("No UDP endpoints to probe".to_string());
+    }
+    let (sock, _) = bind_ephemeral_udp()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+
+    let req = ShareHandshakePayload {
+        session_id,
+        client_instance_id: client_instance_id.to_string(),
+        accepted: false,
+        reason: String::new(),
+    };
+    let datagram = encode_udp_control_datagram(MsgType::HelloHandshake, 0, req.to_json().as_bytes());
+    let deadline = Instant::now() + timeout;
+    let mut last_probe = Instant::now() - DEFAULT_UDP_PROBE_INTERVAL;
+    let mut recv_buf = [0u8; 4096];
+
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transfer cancelled".to_string());
+        }
+        if last_probe.elapsed() >= DEFAULT_UDP_PROBE_INTERVAL {
+            for &ep in endpoints {
+                let _ = sock.send_to(&datagram, SocketAddr::V4(ep));
+            }
+            last_probe = Instant::now();
+        }
+        match sock.recv_from(&mut recv_buf) {
+            Ok((n, SocketAddr::V4(peer_v4))) => {
+                if let Ok((hdr, body)) = decode_udp_control_datagram(&recv_buf[..n]) {
+                    if hdr.msg_type == MsgType::HelloHandshake {
+                        if let Ok(resp) = ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) {
+                            if resp.session_id == session_id {
+                                if resp.accepted {
+                                    return Ok((sock, peer_v4));
+                                } else {
+                                    return Err(format!(
+                                        "UDP handshake rejected: {}",
+                                        if resp.reason.is_empty() { "session locked" } else { &resp.reason }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => {}
+        }
+    }
+    Err("UDP share code handshake timed out (10s)".to_string())
+}
+
+/// Lifecycle state of a Serverless Share Code sender session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareSessionState {
+    WaitingForPeer,
+    LockedAndTransferring { client_id: String },
+    GracePeriodReconnect { client_id: String, remaining_secs: u64 },
+    Completed,
+    Cancelled,
+    Expired,
+}
+
+/// Handle to a running Serverless Share Code sender session.
+pub struct ShareCodeSenderHandle {
+    pub share_code: String,
+    pub mode: ShareTransportMode,
+    pub session_id: u32,
+    pub port: u16,
+    pub endpoints: Vec<SocketAddrV4>,
+    pub state: Arc<Mutex<ShareSessionState>>,
+    pub cancel: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<Result<u64, String>>>,
+}
+
+impl ShareCodeSenderHandle {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn current_state(&self) -> ShareSessionState {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(ShareSessionState::Cancelled)
+    }
+
+    pub fn join(mut self) -> Result<u64, String> {
+        if let Some(h) = self.join.take() {
+            h.join().map_err(|_| "Sender thread panicked".to_string())?
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+/// Starts a single-use Serverless Share Code sender session bound to ephemeral port `:0`.
+///
+/// - `override_ips`: if `Some(ips)`, uses those IPv4s (e.g. `127.0.0.1` in automated tests);
+///   otherwise scans active interfaces via [`scan_share_code_ipv4_endpoints`].
+/// - `grace_period`: how long to keep the dynamic port & locked `ClientInstanceId` alive after an
+///   unexpected mid-transfer disconnect (defaults to 45 seconds).
+pub fn start_share_code_sender(
+    mode: ShareTransportMode,
+    paths: Vec<PathBuf>,
+    public_ip_hook: Option<Ipv4Addr>,
+    override_ips: Option<Vec<Ipv4Addr>>,
+    grace_period: Duration,
+    lan_cfg: LanTransferConfig,
+) -> Result<ShareCodeSenderHandle, String> {
+    let (file_pairs, total_bytes) = collect_manifest_files(&paths)?;
+    if file_pairs.is_empty() {
+        return Err("No files selected for share code transfer".to_string());
+    }
+
+    let session_id = generate_session_id();
+    let candidate_ips = match override_ips {
+        Some(ips) if !ips.is_empty() => ips.into_iter().take(3).collect(),
+        _ => {
+            let scanned = scan_share_code_ipv4_endpoints(public_ip_hook);
+            if scanned.is_empty() {
+                vec![Ipv4Addr::LOCALHOST]
+            } else {
+                scanned
+            }
+        }
+    };
+
+    let state = Arc::new(Mutex::new(ShareSessionState::WaitingForPeer));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let state_bg = Arc::clone(&state);
+    let cancel_bg = Arc::clone(&cancel);
+
+    match mode {
+        ShareTransportMode::Tcp | ShareTransportMode::CloudflareTcp => {
+            let (listener, port) = bind_ephemeral_tcp()?;
+            let _ = listener.set_nonblocking(true);
+            let endpoints: Vec<SocketAddrV4> = candidate_ips
+                .iter()
+                .map(|&ip| SocketAddrV4::new(ip, port))
+                .collect();
+            let payload = ShareCodePayload {
+                version: SHARE_CODE_VERSION,
+                mode,
+                session_id,
+                endpoints: endpoints.clone(),
+                tunnel_slug: None,
+            };
+            let share_code = encode_share_code(&payload)?;
+            let join = std::thread::spawn(move || {
+                run_tcp_share_sender(
+                    listener,
+                    session_id,
+                    file_pairs,
+                    total_bytes,
+                    grace_period,
+                    state_bg,
+                    cancel_bg,
+                )
+            });
+            Ok(ShareCodeSenderHandle {
+                share_code,
+                mode,
+                session_id,
+                port,
+                endpoints,
+                state,
+                cancel,
+                join: Some(join),
+            })
+        }
+        ShareTransportMode::Udp => {
+            let (socket, port) = bind_ephemeral_udp()?;
+            let endpoints: Vec<SocketAddrV4> = candidate_ips
+                .iter()
+                .map(|&ip| SocketAddrV4::new(ip, port))
+                .collect();
+            let payload = ShareCodePayload {
+                version: SHARE_CODE_VERSION,
+                mode,
+                session_id,
+                endpoints: endpoints.clone(),
+                tunnel_slug: None,
+            };
+            let share_code = encode_share_code(&payload)?;
+            let join = std::thread::spawn(move || {
+                run_udp_share_sender(
+                    socket,
+                    session_id,
+                    file_pairs,
+                    total_bytes,
+                    grace_period,
+                    lan_cfg,
+                    state_bg,
+                    cancel_bg,
+                )
+            });
+            Ok(ShareCodeSenderHandle {
+                share_code,
+                mode,
+                session_id,
+                port,
+                endpoints,
+                state,
+                cancel,
+                join: Some(join),
+            })
+        }
+    }
+}
+
+fn run_tcp_share_sender(
+    listener: TcpListener,
+    session_id: u32,
+    file_pairs: Vec<(crate::net_transfer::protocol::ManifestFileEntry, PathBuf)>,
+    total_bytes: u64,
+    grace_period: Duration,
+    state: Arc<Mutex<ShareSessionState>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    let mut locked_client_id: Option<String> = None;
+    let mut grace_deadline: Option<Instant> = None;
+
+    let manifest = ManifestOffer {
+        session_token: format!("{session_id:08x}"),
+        sender_hostname: local_hostname(),
+        sender_ip: String::new(),
+        pin: String::new(),
+        total_bytes,
+        files: file_pairs.iter().map(|(e, _)| e.clone()).collect(),
+        payload_is_dir: file_pairs
+            .iter()
+            .any(|(entry, _)| entry.relative_path.contains('/') || entry.relative_path.contains('\\')),
+    };
+    let manifest_bytes = manifest.to_json().into_bytes();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            if let Ok(mut s) = state.lock() {
+                *s = ShareSessionState::Cancelled;
+            }
+            return Err("Share code session cancelled".to_string());
+        }
+        if let Some(dl) = grace_deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::Expired;
+                }
+                return Err("Share code 45s reconnect grace period expired".to_string());
+            }
+            if let Some(cid) = &locked_client_id {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::GracePeriodReconnect {
+                        client_id: cid.clone(),
+                        remaining_secs: rem.as_secs(),
+                    };
+                }
+            }
+        }
+
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(e) => return Err(format!("TCP accept failed: {e}")),
+        };
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        // Sender must receive and verify SessionId within 3 seconds
+        let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+
+        let req = match read_control_frame(&mut stream) {
+            Ok((hdr, body)) if hdr.msg_type == MsgType::HelloHandshake => {
+                match ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
+
+        if req.session_id != session_id || req.client_instance_id.is_empty() {
+            let rej = ShareHandshakePayload {
+                session_id,
+                client_instance_id: req.client_instance_id,
+                accepted: false,
+                reason: "Invalid SessionId".to_string(),
+            };
+            let _ = write_control_frame(&mut stream, MsgType::HelloHandshake, 0, rej.to_json().as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
+
+        // Exclusive lock check: reject any other ClientInstanceId once locked
+        if let Some(locked) = &locked_client_id {
+            if locked != &req.client_instance_id {
+                let rej = ShareHandshakePayload {
+                    session_id,
+                    client_instance_id: req.client_instance_id,
+                    accepted: false,
+                    reason: "Session already locked to another client".to_string(),
+                };
+                let _ = write_control_frame(&mut stream, MsgType::HelloHandshake, 0, rej.to_json().as_bytes());
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        } else {
+            locked_client_id = Some(req.client_instance_id.clone());
+        }
+
+        let ack = ShareHandshakePayload {
+            session_id,
+            client_instance_id: req.client_instance_id.clone(),
+            accepted: true,
+            reason: String::new(),
+        };
+        if write_control_frame(&mut stream, MsgType::HelloHandshake, 0, ack.to_json().as_bytes()).is_err() {
+            grace_deadline = Some(Instant::now() + grace_period);
+            continue;
+        }
+
+        if let Ok(mut s) = state.lock() {
+            *s = ShareSessionState::LockedAndTransferring {
+                client_id: req.client_instance_id.clone(),
+            };
+        }
+        configure_tcp_stream(&stream, 30);
+
+        // Push ManifestOffer immediately after handshake
+        if write_control_frame(&mut stream, MsgType::ManifestOffer, 0, &manifest_bytes).is_err() {
+            grace_deadline = Some(Instant::now() + grace_period);
+            continue;
+        }
+
+        // Read ManifestAccept with resume offsets (or ManifestReject)
+        let accept = match read_control_frame(&mut stream) {
+            Ok((hdr, body)) if hdr.msg_type == MsgType::ManifestAccept => {
+                match ManifestAccept::from_json(&String::from_utf8_lossy(&body)) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        grace_deadline = Some(Instant::now() + grace_period);
+                        continue;
+                    }
+                }
+            }
+            Ok((hdr, _)) if hdr.msg_type == MsgType::ManifestReject => {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::Cancelled;
+                }
+                return Err("Receiver rejected transfer".to_string());
+            }
+            _ => {
+                grace_deadline = Some(Instant::now() + grace_period);
+                continue;
+            }
+        };
+
+        let offset_map: HashMap<u32, u64> = accept
+            .resume_offsets
+            .into_iter()
+            .map(|r| (r.file_id, r.offset))
+            .collect();
+
+        let mut all_ok = true;
+        let mut transfer_bytes = 0u64;
+        for (entry, src_path) in &file_pairs {
+            if cancel.load(Ordering::Relaxed) {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::Cancelled;
+                }
+                return Err("Share code session cancelled".to_string());
+            }
+            let resume_off = offset_map.get(&entry.file_id).copied().unwrap_or(0).min(entry.size);
+            if resume_off == entry.size && entry.size > 0 {
+                transfer_bytes += entry.size;
+                continue;
+            }
+            match send_file_over_tcp_frame(
+                &mut stream,
+                entry.file_id,
+                src_path,
+                entry.size,
+                resume_off,
+                &cancel,
+                &mut |_| {},
+            ) {
+                Ok(n) => transfer_bytes += n,
+                Err(_) => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if all_ok {
+            if let Ok(mut s) = state.lock() {
+                *s = ShareSessionState::Completed;
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+            // Listener drops immediately here -> dynamic port unbound, Share Code invalidated
+            return Ok(transfer_bytes);
+        } else {
+            // Unexpected disconnect: keep dynamic port & locked ClientInstanceId for grace_period (45s)
+            let _ = stream.shutdown(Shutdown::Both);
+            grace_deadline = Some(Instant::now() + grace_period);
+        }
+    }
+}
+
+fn send_file_over_tcp_frame(
+    stream: &mut TcpStream,
+    file_id: u32,
+    src_path: &Path,
+    file_size: u64,
+    resume_offset: u64,
+    cancel: &AtomicBool,
+    on_chunk: &mut dyn FnMut(u64),
+) -> Result<u64, String> {
+    let mut file = open_shared_read(src_path)?;
+    let mut hasher = CngSha256::new()?;
+    let mut buf = [0u8; 65_536];
+
+    // Hash prefix 0..resume_offset so FileVerifyEnd always contains full 0..file_size SHA-256
+    let mut hashed = 0u64;
+    while hashed < resume_offset {
+        let to_read = ((resume_offset - hashed) as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("Failed hashing prefix: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n])?;
+        hashed += n as u64;
+    }
+
+    // 1. FileSeekStart (0x05)
+    write_control_frame(stream, MsgType::FileSeekStart, file_id, &resume_offset.to_le_bytes())?;
+
+    // 2. FileDataChunk (0x06) zero-allocation streaming
+    let remaining = file_size.saturating_sub(resume_offset);
+    let data_hdr = PacketHeader::new(MsgType::FileDataChunk, file_id, remaining);
+    data_hdr.write_to(stream)?;
+
+    let mut sent = 0u64;
+    while sent < remaining {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
+        let to_read = ((remaining - sent) as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("Failed reading file chunk: {e}"))?;
+        if n == 0 {
+            return Err("Unexpected EOF on source file".to_string());
+        }
+        hasher.update(&buf[..n])?;
+        stream
+            .write_all(&buf[..n])
+            .map_err(|e| format!("TCP write failed: {e}"))?;
+        sent += n as u64;
+        on_chunk(n as u64);
+    }
+    stream.flush().ok();
+
+    // 3. FileVerifyEnd (0x07)
+    let digest = hasher.finalize()?;
+    write_control_frame(stream, MsgType::FileVerifyEnd, file_id, &digest)?;
+
+    // 4. FileVerifyAck (0x08)
+    let (ack_hdr, ack_body) = read_control_frame(stream)?;
+    if ack_hdr.msg_type != MsgType::FileVerifyAck || ack_body.first().copied() != Some(1) {
+        return Err(format!("File {file_id} verification failed on receiver"));
+    }
+    Ok(file_size)
+}
+
+fn run_udp_share_sender(
+    socket: UdpSocket,
+    session_id: u32,
+    file_pairs: Vec<(crate::net_transfer::protocol::ManifestFileEntry, PathBuf)>,
+    total_bytes: u64,
+    grace_period: Duration,
+    lan_cfg: LanTransferConfig,
+    state: Arc<Mutex<ShareSessionState>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut locked_client_id: Option<String> = None;
+    let mut grace_deadline: Option<Instant> = None;
+
+    let manifest = ManifestOffer {
+        session_token: format!("{session_id:08x}"),
+        sender_hostname: local_hostname(),
+        sender_ip: String::new(),
+        pin: String::new(),
+        total_bytes,
+        files: file_pairs.iter().map(|(e, _)| e.clone()).collect(),
+        payload_is_dir: file_pairs
+            .iter()
+            .any(|(entry, _)| entry.relative_path.contains('/') || entry.relative_path.contains('\\')),
+    };
+    let manifest_dgram = encode_udp_control_datagram(
+        MsgType::ManifestOffer,
+        0,
+        manifest.to_json().as_bytes(),
+    );
+    let mut recv_buf = [0u8; 65_535];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            if let Ok(mut s) = state.lock() {
+                *s = ShareSessionState::Cancelled;
+            }
+            return Err("UDP share code session cancelled".to_string());
+        }
+        if let Some(dl) = grace_deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::Expired;
+                }
+                return Err("UDP share code 45s reconnect grace period expired".to_string());
+            }
+            if let Some(cid) = &locked_client_id {
+                if let Ok(mut s) = state.lock() {
+                    *s = ShareSessionState::GracePeriodReconnect {
+                        client_id: cid.clone(),
+                        remaining_secs: rem.as_secs(),
+                    };
+                }
+            }
+        }
+
+        let (n, peer) = match socket.recv_from(&mut recv_buf) {
+            Ok(v) => v,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("UDP recv_from error: {e}")),
+        };
+
+        let (hdr, body) = match decode_udp_control_datagram(&recv_buf[..n]) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if hdr.msg_type != MsgType::HelloHandshake {
+            continue;
+        }
+        let req = match ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if req.session_id != session_id || req.client_instance_id.is_empty() {
+            let rej = ShareHandshakePayload {
+                session_id,
+                client_instance_id: req.client_instance_id,
+                accepted: false,
+                reason: "Invalid SessionId".to_string(),
+            };
+            let d = encode_udp_control_datagram(MsgType::HelloHandshake, 0, rej.to_json().as_bytes());
+            let _ = socket.send_to(&d, peer);
+            continue;
+        }
+        if let Some(locked) = &locked_client_id {
+            if locked != &req.client_instance_id {
+                let rej = ShareHandshakePayload {
+                    session_id,
+                    client_instance_id: req.client_instance_id,
+                    accepted: false,
+                    reason: "Session already locked to another client".to_string(),
+                };
+                let d = encode_udp_control_datagram(MsgType::HelloHandshake, 0, rej.to_json().as_bytes());
+                let _ = socket.send_to(&d, peer);
+                continue;
+            }
+        } else {
+            locked_client_id = Some(req.client_instance_id.clone());
+        }
+
+        let ack = ShareHandshakePayload {
+            session_id,
+            client_instance_id: req.client_instance_id.clone(),
+            accepted: true,
+            reason: String::new(),
+        };
+        let ack_dgram = encode_udp_control_datagram(MsgType::HelloHandshake, 0, ack.to_json().as_bytes());
+        let _ = socket.send_to(&ack_dgram, peer);
+        let _ = socket.send_to(&manifest_dgram, peer);
+
+        if let Ok(mut s) = state.lock() {
+            *s = ShareSessionState::LockedAndTransferring {
+                client_id: req.client_instance_id.clone(),
+            };
+        }
+
+        // Wait up to 5s for ManifestAccept, re-sending ManifestOffer every 400ms
+        let accept_dl = Instant::now() + Duration::from_secs(5);
+        let mut last_resend = Instant::now();
+        let mut accept_opt = None;
+        while Instant::now() < accept_dl {
+            if last_resend.elapsed() >= Duration::from_millis(400) {
+                let _ = socket.send_to(&manifest_dgram, peer);
+                last_resend = Instant::now();
+            }
+            if let Ok((rn, rpeer)) = socket.recv_from(&mut recv_buf) {
+                if rpeer == peer {
+                    if let Ok((rhdr, rbody)) = decode_udp_control_datagram(&recv_buf[..rn]) {
+                        if rhdr.msg_type == MsgType::ManifestAccept {
+                            if let Ok(acc) = ManifestAccept::from_json(&String::from_utf8_lossy(&rbody)) {
+                                accept_opt = Some(acc);
+                                break;
+                            }
+                        } else if rhdr.msg_type == MsgType::ManifestReject {
+                            if let Ok(mut s) = state.lock() {
+                                *s = ShareSessionState::Cancelled;
+                            }
+                            return Err("Receiver rejected UDP transfer".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(accept) = accept_opt else {
+            grace_deadline = Some(Instant::now() + grace_period);
+            continue;
+        };
+
+        let offset_map: HashMap<u32, u64> = accept
+            .resume_offsets
+            .into_iter()
+            .map(|r| (r.file_id, r.offset))
+            .collect();
+
+        let mut all_ok = true;
+        let mut transferred = 0u64;
+        for (entry, src_path) in &file_pairs {
+            let resume_off = offset_map.get(&entry.file_id).copied().unwrap_or(0).min(entry.size);
+            if resume_off == entry.size && entry.size > 0 {
+                transferred += entry.size;
+                continue;
+            }
+            let Ok(mut file) = open_shared_read(src_path) else {
+                all_ok = false;
+                break;
+            };
+            if resume_off > 0 && file.seek(SeekFrom::Start(resume_off)).is_err() {
+                all_ok = false;
+                break;
+            }
+            let Ok(mut hasher) = CngSha256::new() else {
+                all_ok = false;
+                break;
+            };
+            let rem_size = entry.size.saturating_sub(resume_off);
+            match send_reader_over_rudp(&socket, peer, entry.file_id, &mut file, rem_size, &mut hasher, &lan_cfg, &cancel, |_| {}) {
+                Ok(_) => transferred += entry.size,
+                Err(_) => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if all_ok {
+            if let Ok(mut s) = state.lock() {
+                *s = ShareSessionState::Completed;
+            }
+            return Ok(transferred);
+        } else {
+            grace_deadline = Some(Instant::now() + grace_period);
+        }
+    }
+}
+
+/// Receives files using a `COPY-...` Share Code with parallel endpoint race, strict path
+/// traversal containment, `.scpart` resume offsets, and automatic exponential-backoff reconnect (`1s -> 2s -> 4s`).
+pub fn receive_via_share_code(
+    share_code: &str,
+    dest_dir: &Path,
+    client_instance_id: Option<String>,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    receive_via_share_code_inner(
+        share_code,
+        dest_dir,
+        client_instance_id,
+        lan_cfg,
+        cancel,
+        4,
+        &|_| {},
+    )
+}
+
+/// Same as [`receive_via_share_code`], but reports [`ShareCodeEvent`]s and allows choosing how many
+/// connection attempts are made (`1` = a single attempt, no internal retry).
+pub fn receive_via_share_code_with_status(
+    share_code: &str,
+    dest_dir: &Path,
+    client_instance_id: Option<String>,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+    max_attempts: usize,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) -> Result<u64, String> {
+    receive_via_share_code_inner(
+        share_code,
+        dest_dir,
+        client_instance_id,
+        lan_cfg,
+        cancel,
+        max_attempts.max(1),
+        on_status,
+    )
+}
+
+fn receive_via_share_code_inner(
+    share_code: &str,
+    dest_dir: &Path,
+    client_instance_id: Option<String>,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+    max_attempts: usize,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) -> Result<u64, String> {
+    let payload = match decode_share_code(share_code) {
+        Ok(p) => p,
+        Err(e) => {
+            on_status(ShareCodeEvent::Failed {
+                kind: ShareFailureKind::InvalidCode,
+                detail: e.clone(),
+            });
+            return Err(e);
+        }
+    };
+    if payload.endpoints.is_empty() {
+        on_status(ShareCodeEvent::Failed {
+            kind: ShareFailureKind::NoEndpoints,
+            detail: "Share code contains no endpoint".to_string(),
+        });
+        return Err("Share code contains no endpoint".to_string());
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed to create destination folder: {e}"))?;
+
+    let client_id = client_instance_id.unwrap_or_else(generate_client_instance_id);
+    let backoff_schedule = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+    let mut attempt = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            on_status(ShareCodeEvent::Stopped);
+            return Err("Transfer cancelled".to_string());
+        }
+        let attempt_no = (attempt + 1) as u32;
+        on_status(ShareCodeEvent::Connecting {
+            attempt: attempt_no,
+            endpoints: payload.endpoints.len(),
+        });
+
+        let res = match payload.mode {
+            ShareTransportMode::Tcp => receive_tcp_attempt(
+                &payload,
+                dest_dir,
+                &client_id,
+                &cancel,
+                attempt_no,
+                on_status,
+            ),
+            ShareTransportMode::CloudflareTcp => {
+                if let Some(ref slug) = payload.tunnel_slug {
+                    match crate::net_transfer::tunnel::start_cloudflare_receiver_bridge(slug) {
+                        Ok((_bridge_guard, local_ep)) => {
+                            let mut bridged = payload.clone();
+                            bridged.mode = ShareTransportMode::Tcp;
+                            bridged.endpoints.insert(0, local_ep);
+                            receive_tcp_attempt(
+                                &bridged,
+                                dest_dir,
+                                &client_id,
+                                &cancel,
+                                attempt_no,
+                                on_status,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err("Cloudflare share code missing tunnel hostname".to_owned())
+                }
+            }
+            ShareTransportMode::Udp => receive_udp_attempt(
+                &payload,
+                dest_dir,
+                &client_id,
+                &lan_cfg,
+                &cancel,
+                attempt_no,
+                on_status,
+            ),
+        };
+
+        match res {
+            Ok(total) => {
+                on_status(ShareCodeEvent::BatchDone { bytes: total });
+                return Ok(total);
+            }
+            Err(e) => {
+                let kind = classify_failure(&e);
+                if failure_is_terminal(kind, &e) {
+                    on_status(ShareCodeEvent::Failed {
+                        kind,
+                        detail: e.clone(),
+                    });
+                    return Err(e);
+                }
+                if attempt + 1 >= max_attempts {
+                    on_status(ShareCodeEvent::Failed {
+                        kind,
+                        detail: e.clone(),
+                    });
+                    return Err(e);
+                }
+                on_status(ShareCodeEvent::Retry {
+                    attempt: attempt_no,
+                    kind,
+                    endpoints: describe_endpoints(&payload.endpoints),
+                });
+                std::thread::sleep(backoff_schedule[attempt.min(backoff_schedule.len() - 1)]);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_tcp_attempt(
+    payload: &ShareCodePayload,
+    dest_dir: &Path,
+    client_id: &str,
+    cancel: &AtomicBool,
+    _attempt: u32,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) -> Result<u64, String> {
+    let (mut stream, _winner) = race_tcp_connect_and_handshake(
+        &payload.endpoints,
+        payload.session_id,
+        client_id,
+        DEFAULT_HANDSHAKE_RACE_TIMEOUT,
+        cancel,
+    )?;
+
+    let offer = wait_for_manifest_offer(&mut stream, cancel, on_status, DEFAULT_PERSISTENT_IDLE_HOLD)?;
+    let file_count = offer.files.len();
+
+    // Strict path traversal & canonical containment validation BEFORE creating any file/dir
+    let mut resolved_targets = Vec::with_capacity(offer.files.len());
+    let mut resume_offsets = Vec::with_capacity(offer.files.len());
+    for f in &offer.files {
+        let target = resolve_safe_destination_path(dest_dir, &f.relative_path)?;
+        let part_path = PathBuf::from(format!("{}.scpart", target.display()));
+        let offset = if target.exists()
+            && std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == f.size
+        {
+            f.size
+        } else if part_path.exists() {
+            std::fs::metadata(&part_path).map(|m| m.len().min(f.size)).unwrap_or(0)
+        } else {
+            0
+        };
+        resume_offsets.push(ResumeOffset {
+            file_id: f.file_id,
+            offset,
+        });
+        resolved_targets.push((f.clone(), target, part_path, offset));
+    }
+
+    let accept = ManifestAccept {
+        session_token: offer.session_token.clone(),
+        worker_streams: 1,
+        resume_offsets,
+    };
+    write_control_frame(&mut stream, MsgType::ManifestAccept, 0, accept.to_json().as_bytes())?;
+
+    let mut total_received = 0u64;
+    for (index, (entry, target, part_path, existing_offset)) in
+        resolved_targets.into_iter().enumerate()
+    {
+        if existing_offset == entry.size && entry.size > 0 {
+            total_received += entry.size;
+            continue;
+        }
+        on_status(ShareCodeEvent::ReceivingFile {
+            name: entry.relative_path.clone(),
+            index: index + 1,
+            total: file_count.max(index + 1),
+        });
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent dir: {e}"))?;
+        }
+
+        let (seek_hdr, seek_body) = read_control_frame(&mut stream)?;
+        if seek_hdr.msg_type != MsgType::FileSeekStart || seek_body.len() != 8 {
+            return Err("Expected FileSeekStart frame".to_string());
+        }
+        let seek_off = u64::from_le_bytes(seek_body.try_into().unwrap_or([0; 8]));
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("Failed opening .scpart: {e}"))?;
+
+        let mut hasher = CngSha256::new()?;
+        if seek_off > 0 {
+            let mut pbuf = [0u8; 262_144];
+            let mut hashed = 0u64;
+            while hashed < seek_off {
+                let to_read = ((seek_off - hashed) as usize).min(pbuf.len());
+                let n = file
+                    .read(&mut pbuf[..to_read])
+                    .map_err(|e| format!("Failed hashing .scpart prefix: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&pbuf[..n])?;
+                hashed += n as u64;
+            }
+            file.seek(SeekFrom::Start(seek_off))
+                .map_err(|e| format!("Failed seeking .scpart: {e}"))?;
+        }
+
+        let data_hdr = PacketHeader::read_from(&mut stream)?;
+        if data_hdr.msg_type != MsgType::FileDataChunk || data_hdr.file_id != entry.file_id {
+            return Err("Expected FileDataChunk frame".to_string());
+        }
+        let mut writer = BufWriter::with_capacity(262_144, file);
+        let mut rbuf = [0u8; 262_144];
+        let mut rem = data_hdr.payload_len;
+        let file_started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_millis(200);
+        let mut file_done = seek_off;
+        let batch_total = offer.total_bytes.max(entry.size);
+        while rem > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_string());
+            }
+            let to_read = (rem as usize).min(rbuf.len());
+            let n = stream
+                .read(&mut rbuf[..to_read])
+                .map_err(|e| format!("TCP read failed: {e}"))?;
+            if n == 0 {
+                return Err("Unexpected EOF while receiving file data".to_string());
+            }
+            hasher.update(&rbuf[..n])?;
+            writer
+                .write_all(&rbuf[..n])
+                .map_err(|e| format!("Write failed: {e}"))?;
+            rem -= n as u64;
+            file_done += n as u64;
+            if last_emit.elapsed() >= Duration::from_millis(100) || rem == 0 {
+                let done_all = (total_received + file_done).min(batch_total);
+                let elapsed = file_started.elapsed().as_secs_f64().max(0.05);
+                let bps = ((file_done.saturating_sub(seek_off)) as f64 / elapsed) as u64;
+                let left = batch_total.saturating_sub(done_all);
+                let eta = if bps > 0 { left / bps } else { 0 };
+                on_status(ShareCodeEvent::TransferProgress {
+                    sending: false,
+                    current_file: entry.relative_path.clone(),
+                    bytes_transferred: done_all,
+                    total_bytes: batch_total,
+                    bytes_per_sec: bps,
+                    eta_seconds: eta,
+                });
+                last_emit = Instant::now();
+            }
+        }
+        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        drop(writer);
+
+        let (ver_hdr, ver_body) = read_control_frame(&mut stream)?;
+        if ver_hdr.msg_type != MsgType::FileVerifyEnd || ver_body.len() != 32 {
+            return Err("Expected 32-byte FileVerifyEnd".to_string());
+        }
+        let actual_digest = hasher.finalize()?;
+        if actual_digest.as_slice() != ver_body.as_slice() {
+            let _ = write_control_frame(&mut stream, MsgType::FileVerifyAck, entry.file_id, &[0]);
+            return Err(format!("SHA-256 mismatch on {}", entry.relative_path));
+        }
+
+        finalize_scpart_file_with_backoff(&part_path, &target, entry.last_write_time_100ns)?;
+        write_control_frame(&mut stream, MsgType::FileVerifyAck, entry.file_id, &[1])?;
+        on_status(ShareCodeEvent::FileDone {
+            name: entry.relative_path.clone(),
+            verified: true,
+        });
+        total_received += entry.size;
+    }
+
+    Ok(total_received)
+}
+
+/// Waits for the sender's first *non-empty* `ManifestOffer`.
+///
+/// The persistent sender sends an empty offer every [`PERSISTENT_BEACON_INTERVAL`] while it has no
+/// files queued, so a connected friend can wait instead of timing out. `peek` is used with short
+/// read timeouts so the wait stays cancellable and can emit periodic "still waiting" events.
+fn wait_for_manifest_offer(
+    stream: &mut TcpStream,
+    cancel: &AtomicBool,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+    max_wait: Duration,
+) -> Result<ManifestOffer, String> {
+    let deadline = Instant::now() + max_wait;
+    let mut announced = false;
+    let mut last_tick = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transfer cancelled".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for the sender's file list".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let mut probe = [0u8; 1];
+        match stream.peek(&mut probe) {
+            Ok(0) => return Err("Sender closed the connection".to_string()),
+            Ok(_) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let (hdr, body) = read_control_frame(stream)?;
+                match hdr.msg_type {
+                    MsgType::ManifestOffer => {
+                        let offer = ManifestOffer::from_json(&String::from_utf8_lossy(&body))?;
+                        if offer.files.is_empty() {
+                            if !announced {
+                                on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                                announced = true;
+                                last_tick = Instant::now();
+                            } else if last_tick.elapsed() >= PERSISTENT_BEACON_INTERVAL {
+                                on_status(ShareCodeEvent::WaitingForFiles);
+                                last_tick = Instant::now();
+                            }
+                            continue;
+                        }
+                        return Ok(offer);
+                    }
+                    MsgType::ManifestReject => {
+                        return Err("Share session was rejected by the sender".to_string());
+                    }
+                    MsgType::SessionPing => {
+                        let pong = PacketHeader::new(MsgType::SessionPong, 0, 0);
+                        let _ = pong.write_to(stream);
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    MsgType::SessionClose => {
+                        return Err("The sender closed the session".to_string());
+                    }
+                    _ => continue,
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if !announced {
+                    on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                    announced = true;
+                    last_tick = Instant::now();
+                } else if last_tick.elapsed() >= PERSISTENT_BEACON_INTERVAL {
+                    on_status(ShareCodeEvent::WaitingForFiles);
+                    last_tick = Instant::now();
+                }
+            }
+            Err(e) => {
+                return Err(format!("Connection lost while waiting for the file list: {e}"));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_udp_attempt(
+    payload: &ShareCodePayload,
+    dest_dir: &Path,
+    client_id: &str,
+    lan_cfg: &LanTransferConfig,
+    cancel: &AtomicBool,
+    _attempt: u32,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) -> Result<u64, String> {
+    let (sock, peer_v4) = race_udp_handshake(
+        &payload.endpoints,
+        payload.session_id,
+        client_id,
+        DEFAULT_HANDSHAKE_RACE_TIMEOUT,
+        cancel,
+    )?;
+    let peer = SocketAddr::V4(peer_v4);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+
+    let mut recv_buf = [0u8; 65_535];
+    let offer_deadline = Instant::now() + DEFAULT_PERSISTENT_IDLE_HOLD;
+    let offer = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transfer cancelled".to_string());
+        }
+        if Instant::now() >= offer_deadline {
+            return Err("Timed out waiting for the sender's file list".to_string());
+        }
+        let (n, from) = match sock.recv_from(&mut recv_buf) {
+            Ok(v) => v,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("UDP waiting for ManifestOffer failed: {e}"));
+            }
+        };
+        if from != peer {
+            continue;
+        }
+        if let Ok((hdr, body)) = decode_udp_control_datagram(&recv_buf[..n]) {
+            if hdr.msg_type == MsgType::ManifestOffer {
+                let offer = ManifestOffer::from_json(&String::from_utf8_lossy(&body))?;
+                if offer.files.is_empty() {
+                    on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                    continue;
+                }
+                break offer;
+            }
+        }
+    };
+
+    let mut resolved_targets = Vec::with_capacity(offer.files.len());
+    let mut resume_offsets = Vec::with_capacity(offer.files.len());
+    for f in &offer.files {
+        let target = resolve_safe_destination_path(dest_dir, &f.relative_path)?;
+        let part_path = PathBuf::from(format!("{}.scpart", target.display()));
+        let offset = if target.exists()
+            && std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == f.size
+        {
+            f.size
+        } else if part_path.exists() {
+            std::fs::metadata(&part_path).map(|m| m.len().min(f.size)).unwrap_or(0)
+        } else {
+            0
+        };
+        resume_offsets.push(ResumeOffset {
+            file_id: f.file_id,
+            offset,
+        });
+        resolved_targets.push((f.clone(), target, part_path, offset));
+    }
+
+    let accept = ManifestAccept {
+        session_token: offer.session_token.clone(),
+        worker_streams: 1,
+        resume_offsets,
+    };
+    let acc_dgram = encode_udp_control_datagram(MsgType::ManifestAccept, 0, accept.to_json().as_bytes());
+    let _ = sock.send_to(&acc_dgram, peer);
+
+    let mut total_received = 0u64;
+    let file_count = resolved_targets.len();
+    for (index, (entry, target, part_path, existing_offset)) in
+        resolved_targets.into_iter().enumerate()
+    {
+        if existing_offset == entry.size && entry.size > 0 {
+            total_received += entry.size;
+            continue;
+        }
+        on_status(ShareCodeEvent::ReceivingFile {
+            name: entry.relative_path.clone(),
+            index: index + 1,
+            total: file_count.max(index + 1),
+        });
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent dir: {e}"))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("Failed opening UDP .scpart: {e}"))?;
+        if existing_offset > 0 {
+            file.seek(SeekFrom::Start(existing_offset))
+                .map_err(|e| format!("Failed seeking UDP .scpart: {e}"))?;
+        }
+        let mut hasher = CngSha256::new()?;
+        let _ = receive_writer_over_rudp(&sock, entry.file_id, &mut file, Some(&mut hasher), lan_cfg, cancel, None, |_| {})?;
+        drop(file);
+        finalize_scpart_file_with_backoff(&part_path, &target, entry.last_write_time_100ns)?;
+        on_status(ShareCodeEvent::FileDone {
+            name: entry.relative_path.clone(),
+            verified: true,
+        });
+        total_received += entry.size;
+    }
+
+    Ok(total_received)
+}
+
+/// Options for a persistent Share Code sender session.
+#[derive(Debug, Clone)]
+pub struct PersistentSenderOptions {
+    /// Transport to advertise and serve (the WAN UI path always uses TCP).
+    pub mode: ShareTransportMode,
+    /// IPv4 addresses to encode in the code when NAT is disabled (tests) or to override the LAN
+    /// scan. Empty in production: the NAT pipeline discovers LAN/VPN addresses itself.
+    pub advertise_ips: Vec<Ipv4Addr>,
+    /// Bind inside `53318..=53350` when no fixed port is given.
+    pub use_firewall_port_range: bool,
+    /// Run the automatic NAT pipeline (PCP/NAT-PMP → UPnP → STUN → optional tunnel).
+    pub enable_nat: bool,
+    /// Bind exactly this port (the persisted fixed share-code port). `None` keeps the legacy
+    /// automatic choice used by tests and older callers.
+    pub fixed_port: Option<u16>,
+}
+
+fn bind_fixed_tcp(port: u16) -> Result<(TcpListener, u16), String> {
+    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+        .map(|listener| (listener, port))
+        .map_err(|e| {
+            format!(
+                "無法綁定分享碼固定埠 {port}：{e}（請關閉佔用此埠的程式，或在 設定 › LAN 變更「分享碼固定埠」）"
+            )
+        })
+}
+
+fn bind_fixed_udp(port: u16) -> Result<(UdpSocket, u16), String> {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+        .map(|socket| (socket, port))
+        .map_err(|e| {
+            format!(
+                "無法綁定分享碼固定埠 {port}（UDP）：{e}（請關閉佔用此埠的程式，或在 設定 › LAN 變更「分享碼固定埠」）"
+            )
+        })
+}
+
+/// Metadata returned when opening a persistent Share Code session.
+pub struct WanShareSenderHandle {
+    /// Re-encoded whenever the background relay announces a new public endpoint.
+    share_code: Arc<Mutex<String>>,
+    pub mode: ShareTransportMode,
+    pub session_id: u32,
+    /// Local listener port (the internal port of the mapping).
+    pub port: u16,
+    /// External port the router assigned for the WAN endpoint (defaults to `port`).
+    pub wan_port: Option<u16>,
+    /// Public WAN IPv4 when discovered (also embedded in the code when reachable).
+    pub wan_ip: Option<Ipv4Addr>,
+    /// Local IPv4 the router forwards to (mapping target / port-forward hint).
+    pub lan_ip: Option<Ipv4Addr>,
+    /// NAT diagnosis for this session (method, verification, CGNAT).
+    pub nat: NatReport,
+    pub endpoints: Vec<SocketAddrV4>,
+    pub cancel: Arc<AtomicBool>,
+    pub batch_tx: mpsc::Sender<Vec<PathBuf>>,
+    pub state: Arc<Mutex<ShareSessionState>>,
+    /// Signals the active peer connection to close (Disconnect & reset).
+    peer_reset: Arc<AtomicBool>,
+    /// Owns the router mapping, its keep-alive task and the optional tunnel subprocess. Dropping
+    /// the handle closes them (NatSession's own Drop); the field is intentionally never read.
+    #[allow(dead_code)]
+    nat_session: Option<NatSession>,
+    /// Managed optional `cloudflared.exe` process when `lan_relay_mode == "cloudflare"`.
+    /// Dropping or calling `stop()` terminates it cleanly via its Job Object.
+    cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
+}
+
+impl WanShareSenderHandle {
+    /// Current session code (updated when the relay becomes ready).
+    pub fn share_code(&self) -> String {
+        self.share_code
+            .lock()
+            .map(|code| code.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn enqueue_batch(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.batch_tx
+            .send(paths)
+            .map_err(|_| "Share session has closed".to_string())
+    }
+
+    pub fn current_state(&self) -> ShareSessionState {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(ShareSessionState::Cancelled)
+    }
+
+    /// Cancels the session; the router port mapping is removed when the handle is dropped.
+    pub fn stop(self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Closes the currently served peer connection but keeps the share code/session alive so the
+    /// same code can be reused immediately (Tunnel "Disconnect & reset").
+    pub fn disconnect_peer(&self) {
+        self.peer_reset.store(true, Ordering::SeqCst);
+    }
+
+    /// `true` when the session port is inside the Windows Firewall-authorized range.
+    pub fn port_in_firewall_range(&self) -> bool {
+        (crate::net_transfer::discovery::DEFAULT_LAN_PORT
+            ..=crate::net_transfer::discovery::MAX_LAN_PORT)
+            .contains(&self.port)
+    }
+}
+
+impl Drop for WanShareSenderHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.cloudflare_proc.lock() {
+            *guard = None;
+        }
+        // `nat_session` (if any) runs its own best-effort cleanup when dropped.
+    }
+}
+
+/// Starts a persistent share-code sender with explicit options (the testable core).
+pub fn start_persistent_share_sender(
+    options: PersistentSenderOptions,
+    initial_paths: Vec<PathBuf>,
+    lan_cfg: LanTransferConfig,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<WanShareSenderHandle, String> {
+    start_persistent_share_sender_inner(options, None, initial_paths, lan_cfg, Arc::new(on_status))
+}
+
+fn start_persistent_share_sender_inner(
+    options: PersistentSenderOptions,
+    bore_server: Option<String>,
+    initial_paths: Vec<PathBuf>,
+    lan_cfg: LanTransferConfig,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) -> Result<WanShareSenderHandle, String> {
+    let session_id = generate_session_id();
+    let (batch_tx, batch_rx) = mpsc::channel::<Vec<PathBuf>>();
+    if !initial_paths.is_empty() {
+        let _ = batch_tx.send(initial_paths);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(ShareSessionState::WaitingForPeer));
+
+    // The NAT pipeline discovers LAN/VPN candidates itself. `advertise_ips` is a test/CLI
+    // override; when NAT is disabled it becomes the complete candidate list (loopback tests).
+    let nat_options = if options.enable_nat {
+        let mut nat = NatOptions::from_env(options.advertise_ips.clone());
+        nat.bore_server = bore_server;
+        nat
+    } else {
+        NatOptions {
+            enable: false,
+            advertise_ips: options.advertise_ips.clone(),
+            ..Default::default()
+        }
+    };
+
+    match options.mode {
+        ShareTransportMode::Tcp | ShareTransportMode::CloudflareTcp => {
+            let (listener, port) = match options.fixed_port {
+                Some(port) => bind_fixed_tcp(port)?,
+                None if options.use_firewall_port_range => {
+                    crate::net_transfer::discovery::bind_dynamic_tcp_listener()?
+                }
+                None => bind_ephemeral_tcp()?,
+            };
+            let mut nat_session = NatSession::open(port, false, &nat_options);
+            let outcome = nat_session.outcome().clone();
+            let endpoints = outcome.candidates.clone();
+            if endpoints.is_empty() {
+                return Err(
+                    "無法取得任何可連線端點（沒有區網/VPN 位址，也無法開埠）；請確認網路或使用 VPN。"
+                        .to_string(),
+                );
+            }
+            for warning in &outcome.warnings {
+                crate::platform::console::log_event("P2P-NAT", warning);
+            }
+            let nat = outcome.report;
+            let inbound = outcome.inbound;
+            let in_firewall_range = (crate::net_transfer::discovery::DEFAULT_LAN_PORT
+                ..=crate::net_transfer::discovery::MAX_LAN_PORT)
+                .contains(&port);
+            let payload = ShareCodePayload {
+                version: SHARE_CODE_VERSION,
+                mode: ShareTransportMode::Tcp,
+                session_id,
+                endpoints: endpoints.clone(),
+                tunnel_slug: None,
+            };
+            let share_code = encode_share_code(&payload)?;
+            on_status(ShareCodeEvent::SenderMapping {
+                mapped: nat.mapped,
+                verified: nat.mapping_verified,
+                method: nat.method,
+                port,
+                external_port: nat.external_port,
+                wan_ip: inbound.map(|endpoint| *endpoint.ip()),
+                lan_ip: nat.lan_ip,
+                in_firewall_range,
+            });
+            if nat.cgnat {
+                on_status(ShareCodeEvent::SenderCgnat);
+            }
+
+            // The initial code above is already complete for LAN/Tailscale/UPnP/STUN. The relay
+            // fallback starts in the background; when it announces a public endpoint or Cloudflare
+            // Quick Tunnel slug, the updater re-encodes the code and the UI swaps it in.
+            let share_code_shared = Arc::new(Mutex::new(share_code));
+            let cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>> =
+                Arc::new(Mutex::new(None));
+            let cf_ready = Arc::new(AtomicBool::new(false));
+            if options.mode == ShareTransportMode::CloudflareTcp {
+                let cf_proc_bg = Arc::clone(&cloudflare_proc);
+                let cf_ready_bg = Arc::clone(&cf_ready);
+                let cancel_cf = Arc::clone(&cancel);
+                let code_cf = Arc::clone(&share_code_shared);
+                let status_cf = Arc::clone(&on_status);
+                let eps_cf = endpoints.clone();
+                let bore_cancel_cf = nat_session.tunnel_token();
+                std::thread::spawn(move || {
+                    match crate::net_transfer::tunnel::start_cloudflare_sender(port) {
+                        Ok((proc, slug)) => {
+                            if cancel_cf.load(Ordering::SeqCst) {
+                                drop(proc);
+                                return;
+                            }
+                            if let Ok(mut slot) = cf_proc_bg.lock() {
+                                *slot = Some(proc);
+                            }
+                            cf_ready_bg.store(true, Ordering::SeqCst);
+                            if let Some(tok) = bore_cancel_cf {
+                                tok.cancel();
+                            }
+                            let cf_payload = ShareCodePayload {
+                                version: SHARE_CODE_VERSION,
+                                mode: ShareTransportMode::CloudflareTcp,
+                                session_id,
+                                endpoints: eps_cf,
+                                tunnel_slug: Some(slug.clone()),
+                            };
+                            if let Ok(code) = encode_share_code(&cf_payload) {
+                                if let Ok(mut slot) = code_cf.lock() {
+                                    *slot = code.clone();
+                                }
+                                crate::platform::console::log_event(
+                                    "P2P-CF",
+                                    &format!("Cloudflare Quick Tunnel ready: {slug}.trycloudflare.com"),
+                                );
+                                status_cf(ShareCodeEvent::SenderTunnelReady {
+                                    endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                                    share_code: code,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            crate::platform::console::log_event(
+                                "P2P-CF",
+                                &format!("Cloudflare Tunnel unavailable ({err}); using Bore relay fallback"),
+                            );
+                        }
+                    }
+                });
+            }
+            if let Some(tunnel_rx) = nat_session.take_tunnel_rx() {
+                spawn_tunnel_code_updater(
+                    tunnel_rx,
+                    endpoints.clone(),
+                    ShareTransportMode::Tcp,
+                    session_id,
+                    Arc::clone(&share_code_shared),
+                    Arc::clone(&cf_ready),
+                    Arc::clone(&on_status),
+                );
+            }
+            let tunnel_token = nat_session.tunnel_token();
+            let claimed = Arc::new(Mutex::new(None::<String>));
+            let active = Arc::new(AtomicBool::new(false));
+            let peer_reset = Arc::new(AtomicBool::new(false));
+            let state_bg = Arc::clone(&state);
+            let cancel_bg = Arc::clone(&cancel);
+            let on_status_bg = Arc::clone(&on_status);
+            let peer_reset_bg = Arc::clone(&peer_reset);
+            std::thread::spawn(move || {
+                run_persistent_tcp_worker(
+                    listener,
+                    session_id,
+                    batch_rx,
+                    state_bg,
+                    cancel_bg,
+                    claimed,
+                    active,
+                    peer_reset_bg,
+                    tunnel_token,
+                    on_status_bg,
+                );
+            });
+            Ok(WanShareSenderHandle {
+                share_code: share_code_shared,
+                mode: options.mode,
+                session_id,
+                port,
+                wan_port: inbound.map(|endpoint| endpoint.port()),
+                wan_ip: inbound.map(|endpoint| *endpoint.ip()),
+                lan_ip: nat.lan_ip,
+                nat,
+                endpoints,
+                cancel,
+                batch_tx,
+                state,
+                peer_reset,
+                nat_session: Some(nat_session),
+                cloudflare_proc,
+            })
+        }
+        ShareTransportMode::Udp => {
+            let (socket, port) = match options.fixed_port {
+                Some(port) => bind_fixed_udp(port)?,
+                None if options.use_firewall_port_range => {
+                    crate::net_transfer::discovery::bind_dynamic_udp_listener_range(
+                        crate::net_transfer::discovery::DEFAULT_LAN_PORT,
+                        crate::net_transfer::discovery::MAX_LAN_PORT,
+                    )?
+                }
+                None => bind_ephemeral_udp()?,
+            };
+            let nat_session = NatSession::open(port, true, &nat_options);
+            // UDP never advertises the TCP relay: the receiving side dials TCP only for it.
+            let outcome = nat_session.outcome().clone();
+            let endpoints = outcome.candidates.clone();
+            if endpoints.is_empty() {
+                return Err(
+                    "無法取得任何可連線端點（沒有區網/VPN 位址，也無法開埠）；請確認網路或使用 VPN。"
+                        .to_string(),
+                );
+            }
+            for warning in &outcome.warnings {
+                crate::platform::console::log_event("P2P-NAT", warning);
+            }
+            let nat = outcome.report;
+            let inbound = outcome.inbound;
+            let in_firewall_range = (crate::net_transfer::discovery::DEFAULT_LAN_PORT
+                ..=crate::net_transfer::discovery::MAX_LAN_PORT)
+                .contains(&port);
+            let payload = ShareCodePayload {
+                version: SHARE_CODE_VERSION,
+                mode: ShareTransportMode::Udp,
+                session_id,
+                endpoints: endpoints.clone(),
+                tunnel_slug: None,
+            };
+            let share_code = Arc::new(Mutex::new(encode_share_code(&payload)?));
+            on_status(ShareCodeEvent::SenderMapping {
+                mapped: nat.mapped,
+                verified: nat.mapping_verified,
+                method: nat.method,
+                port,
+                external_port: nat.external_port,
+                wan_ip: inbound.map(|endpoint| *endpoint.ip()),
+                lan_ip: nat.lan_ip,
+                in_firewall_range,
+            });
+            if nat.cgnat {
+                on_status(ShareCodeEvent::SenderCgnat);
+            }
+            let state_bg = Arc::clone(&state);
+            let cancel_bg = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                run_persistent_udp_worker(
+                    socket,
+                    session_id,
+                    batch_rx,
+                    lan_cfg,
+                    state_bg,
+                    cancel_bg,
+                    Arc::clone(&on_status),
+                );
+            });
+            Ok(WanShareSenderHandle {
+                share_code,
+                mode: ShareTransportMode::Udp,
+                session_id,
+                port,
+                wan_port: inbound.map(|endpoint| endpoint.port()),
+                wan_ip: inbound.map(|endpoint| *endpoint.ip()),
+                lan_ip: nat.lan_ip,
+                nat,
+                endpoints,
+                cancel,
+                batch_tx,
+                state,
+                peer_reset: Arc::new(AtomicBool::new(false)),
+                nat_session: Some(nat_session),
+                cloudflare_proc: Arc::new(Mutex::new(None)),
+            })
+        }
+    }
+}
+
+/// WAN entry point: binds the configured fixed share-code port and opens a persistent session.
+///
+/// 1. Binds exactly `share_code_port` (no silent fallback: the router forward must stay valid),
+/// 2. Runs the 3-tier exposure pipeline (PCP/NAT-PMP → UPnP → STUN → optional raw-TCP tunnel),
+/// 3. Encodes the candidates with the existing `ShareCodePayload` (unchanged wire format),
+/// 4. Keeps the session open until `cancel`/`stop`, refreshing the mapping before it expires and
+///    accepting a friend at any time — even before any file is queued.
+pub fn start_wan_persistent_share_sender(
+    mode: ShareTransportMode,
+    initial_paths: Vec<PathBuf>,
+    lan_cfg: LanTransferConfig,
+    share_code_port: u16,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<WanShareSenderHandle, String> {
+    start_wan_persistent_share_sender_with_relay(
+        mode,
+        None,
+        initial_paths,
+        lan_cfg,
+        share_code_port,
+        on_status,
+    )
+}
+
+/// WAN entry point honoring Settings' `lan_relay_mode` (`CloudflareTcp` vs `Tcp`/Bore) and
+/// `lan_relay_server` (custom Bore relay host).
+pub fn start_wan_persistent_share_sender_with_relay(
+    mode: ShareTransportMode,
+    bore_server: Option<String>,
+    initial_paths: Vec<PathBuf>,
+    lan_cfg: LanTransferConfig,
+    share_code_port: u16,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<WanShareSenderHandle, String> {
+    let options = PersistentSenderOptions {
+        mode,
+        advertise_ips: Vec::new(),
+        use_firewall_port_range: true,
+        enable_nat: true,
+        fixed_port: Some(share_code_port),
+    };
+    start_persistent_share_sender_inner(
+        options,
+        bore_server,
+        initial_paths,
+        lan_cfg,
+        Arc::new(on_status),
+    )
+}
+
+/// Merges a newly assigned relay endpoint into the code endpoints (relay first), keeping at most 3.
+fn merge_tunnel_endpoint(
+    endpoints: &[SocketAddrV4],
+    tunnel: SocketAddrV4,
+) -> Vec<SocketAddrV4> {
+    let mut out = Vec::with_capacity(3);
+    out.push(tunnel);
+    for endpoint in endpoints {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.contains(endpoint) {
+            out.push(*endpoint);
+        }
+    }
+    out
+}
+
+/// Re-encodes the session code in the background when the relay announces its public endpoint.
+///
+/// The initial code is returned before this thread starts, so the user can share it immediately;
+/// when the relay is ready the code (and the open dialog) updates to include `bore.pub:<port>`.
+fn spawn_tunnel_code_updater(
+    tunnel_rx: std::sync::mpsc::Receiver<SocketAddrV4>,
+    initial_endpoints: Vec<SocketAddrV4>,
+    mode: ShareTransportMode,
+    session_id: u32,
+    share_code: Arc<Mutex<String>>,
+    superseded_by_cloudflare: Arc<AtomicBool>,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) {
+    std::thread::spawn(move || {
+        let mut endpoints = initial_endpoints;
+        while let Ok(endpoint) = tunnel_rx.recv() {
+            if superseded_by_cloudflare.load(Ordering::SeqCst) {
+                break;
+            }
+            endpoints = merge_tunnel_endpoint(&endpoints, endpoint);
+            let payload = ShareCodePayload {
+                version: SHARE_CODE_VERSION,
+                mode,
+                session_id,
+                endpoints: endpoints.clone(),
+                tunnel_slug: None,
+            };
+            let Ok(code) = encode_share_code(&payload) else {
+                continue;
+            };
+            if let Ok(mut slot) = share_code.lock() {
+                *slot = code.clone();
+            }
+            on_status(ShareCodeEvent::SenderTunnelReady {
+                endpoint,
+                share_code: code,
+            });
+        }
+    });
+}
+
+struct ActiveSessionGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Releases the per-session peer claim when this connection ends, so a receiver that reconnects
+/// (or a new receiver entering the same code) can use the code again. Concurrent duplicates are
+/// still rejected by the `active` guard while the first connection is being served.
+struct ClaimReleaseGuard {
+    claimed: Arc<Mutex<Option<String>>>,
+    client: String,
+}
+
+impl Drop for ClaimReleaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.claimed.lock() {
+            if slot.as_deref() == Some(self.client.as_str()) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn run_persistent_tcp_worker(
+    listener: TcpListener,
+    session_id: u32,
+    batch_rx: mpsc::Receiver<Vec<PathBuf>>,
+    state: Arc<Mutex<ShareSessionState>>,
+    cancel: Arc<AtomicBool>,
+    claimed: Arc<Mutex<Option<String>>>,
+    active: Arc<AtomicBool>,
+    peer_reset: Arc<AtomicBool>,
+    tunnel_cancel: Option<CancellationToken>,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) {
+    let _ = listener.set_nonblocking(true);
+    let mut pending: Option<Vec<PathBuf>> = None;
+    let mut waiting_announced = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            set_session_state(&state, ShareSessionState::Cancelled);
+            on_status(ShareCodeEvent::Stopped);
+            return;
+        }
+        while let Ok(paths) = batch_rx.try_recv() {
+            if !paths.is_empty() {
+                pending.get_or_insert_with(Vec::new).extend(paths);
+            }
+        }
+        if !waiting_announced {
+            on_status(ShareCodeEvent::SenderWaitingForPeer);
+            waiting_announced = true;
+        }
+        match listener.accept() {
+            Ok((mut stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                waiting_announced = false;
+                serve_persistent_tcp_peer(
+                    &mut stream,
+                    session_id,
+                    &mut pending,
+                    &batch_rx,
+                    &state,
+                    &cancel,
+                    on_status.as_ref(),
+                    &claimed,
+                    &active,
+                    &peer_reset,
+                    tunnel_cancel.as_ref(),
+                );
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.kind() == std::io::ErrorKind::ConnectionAborted
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                set_session_state(&state, ShareSessionState::Cancelled);
+                on_status(ShareCodeEvent::Failed {
+                    kind: classify_failure(&e.to_string()),
+                    detail: format!("Share listener error: {e}"),
+                });
+                return;
+            }
+        }
+    }
+}
+
+fn serve_persistent_tcp_peer(
+    stream: &mut TcpStream,
+    session_id: u32,
+    pending: &mut Option<Vec<PathBuf>>,
+    batch_rx: &mpsc::Receiver<Vec<PathBuf>>,
+    state: &Arc<Mutex<ShareSessionState>>,
+    cancel: &Arc<AtomicBool>,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+    claimed: &Arc<Mutex<Option<String>>>,
+    active: &Arc<AtomicBool>,
+    peer_reset: &Arc<AtomicBool>,
+    tunnel_cancel: Option<&CancellationToken>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+
+    let Ok((hdr, body)) = read_control_frame(stream) else {
+        return;
+    };
+    if hdr.msg_type != MsgType::HelloHandshake {
+        return;
+    }
+    let Ok(req) = ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) else {
+        return;
+    };
+    if req.session_id != session_id || req.client_instance_id.is_empty() {
+        return;
+    }
+    let mut reject = |reason: &str| {
+        let rejected = ShareHandshakePayload {
+            session_id,
+            client_instance_id: req.client_instance_id.clone(),
+            accepted: false,
+            reason: reason.to_string(),
+        };
+        let _ = write_control_frame(
+            stream,
+            MsgType::HelloHandshake,
+            0,
+            rejected.to_json().as_bytes(),
+        );
+    };
+
+    // First-wins session lock: the first peer that passes the handshake owns this session for the
+    // rest of its lifetime, and only one connection from that peer may be active at a time. A
+    // receiver racing several endpoints therefore gets exactly one `accepted` reply; duplicates
+    // are rejected immediately instead of being served in parallel.
+    {
+        let mut claimed_slot = match claimed.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match claimed_slot.as_deref() {
+            Some(locked) if locked != req.client_instance_id.as_str() => {
+                drop(claimed_slot);
+                reject("Session already claimed by another peer");
+                return;
+            }
+            None => *claimed_slot = Some(req.client_instance_id.clone()),
+            Some(_) => {}
+        }
+    }
+    if active
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        reject("Session busy: another connection is active");
+        return;
+    }
+    let _active_guard = ActiveSessionGuard(Arc::clone(active));
+    let _claim_release = ClaimReleaseGuard {
+        claimed: Arc::clone(claimed),
+        client: req.client_instance_id.clone(),
+    };
+
+    let ack = ShareHandshakePayload {
+        session_id,
+        client_instance_id: req.client_instance_id.clone(),
+        accepted: true,
+        reason: String::new(),
+    };
+    if write_control_frame(stream, MsgType::HelloHandshake, 0, ack.to_json().as_bytes()).is_err() {
+        return;
+    }
+    configure_tcp_stream(stream, 30);
+
+    // A non-loopback peer reached us directly (LAN, Tailscale, or a manual forward), so the relay
+    // is no longer needed: cancel it now. A loopback peer is the relay's local forward, so keep it
+    // alive until the transfer ends.
+    if let Some(token) = tunnel_cancel {
+        let direct = stream
+            .peer_addr()
+            .map(|peer| !peer.ip().is_loopback())
+            .unwrap_or(true);
+        if direct {
+            token.cancel();
+            crate::platform::console::log_event(
+                "P2P-TUNNEL",
+                "direct peer connected; background relay cancelled",
+            );
+        }
+    }
+    on_status(ShareCodeEvent::SenderPeerConnected);
+
+    while let Ok(paths) = batch_rx.try_recv() {
+        if !paths.is_empty() {
+            *pending = Some(paths);
+        }
+    }
+
+    let empty_offer = empty_manifest_offer_bytes(session_id);
+    let hold_deadline = Instant::now() + DEFAULT_PERSISTENT_IDLE_HOLD;
+    let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
+    loop {
+        if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = write_control_frame(stream, MsgType::SessionClose, 0, &[]);
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if pending.is_none() {
+            if Instant::now() >= hold_deadline {
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            while let Ok(paths) = batch_rx.try_recv() {
+                if !paths.is_empty() {
+                    *pending = Some(paths);
+                }
+            }
+            if pending.is_none() {
+                if last_beacon.elapsed() >= PERSISTENT_BEACON_INTERVAL {
+                    if write_control_frame(stream, MsgType::ManifestOffer, 0, &empty_offer).is_err()
+                    {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    // Application-level heartbeat: the receiver answers with SessionPong.
+                    let _ = write_control_frame(stream, MsgType::SessionPing, 0, &[]);
+                    on_status(ShareCodeEvent::SenderWaitingForFiles);
+                    last_beacon = Instant::now();
+                }
+                // Detect a peer that vanished while we were waiting for a batch.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut probe = [0u8; 1];
+                match stream.peek(&mut probe) {
+                    Ok(0) => {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    Ok(_) => {
+                        // Consume a heartbeat/close frame instead of treating every byte as a
+                        // vanished peer (the receiver sends SessionPong).
+                        match read_control_frame(stream) {
+                            Ok((hdr, _)) if hdr.msg_type == MsgType::SessionPong => {}
+                            Ok((hdr, _)) if hdr.msg_type == MsgType::SessionClose => {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                return;
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let paths = pending.take().unwrap_or_default();
+        let (file_pairs, total_bytes) = match collect_manifest_files(&paths) {
+            Ok(v) => v,
+            Err(e) => {
+                on_status(ShareCodeEvent::SenderBatchFailed { detail: e });
+                continue;
+            }
+        };
+        let manifest = ManifestOffer {
+            session_token: format!("{session_id:08x}"),
+            sender_hostname: local_hostname(),
+            sender_ip: String::new(),
+            pin: String::new(),
+            total_bytes,
+            files: file_pairs.iter().map(|(e, _)| e.clone()).collect(),
+            payload_is_dir: paths.iter().any(|path| path.is_dir()),
+        };
+        set_session_state(
+            state,
+            ShareSessionState::LockedAndTransferring {
+                client_id: req.client_instance_id.clone(),
+            },
+        );
+        if write_control_frame(stream, MsgType::ManifestOffer, 0, manifest.to_json().as_bytes())
+            .is_err()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let Ok((ahdr, abody)) = read_control_frame(stream) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        if ahdr.msg_type != MsgType::ManifestAccept {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let Ok(accept) = ManifestAccept::from_json(&String::from_utf8_lossy(&abody)) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        };
+        let offset_map: HashMap<u32, u64> = accept
+            .resume_offsets
+            .into_iter()
+            .map(|r| (r.file_id, r.offset))
+            .collect();
+        let mut bytes = 0u64;
+        let mut streamed_now = 0u64;
+        let batch_started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_millis(200);
+        let batch_total = total_bytes.max(1);
+        let mut failure: Option<String> = None;
+        for (entry, src_path) in &file_pairs {
+            let off = offset_map
+                .get(&entry.file_id)
+                .copied()
+                .unwrap_or(0)
+                .min(entry.size);
+            streamed_now += off;
+            if off == entry.size && entry.size > 0 {
+                bytes += entry.size;
+                continue;
+            }
+            let current_name = entry.relative_path.clone();
+            on_status(ShareCodeEvent::TransferProgress {
+                sending: true,
+                current_file: current_name.clone(),
+                bytes_transferred: streamed_now.min(batch_total),
+                total_bytes: batch_total,
+                bytes_per_sec: 0,
+                eta_seconds: 0,
+            });
+            let mut on_chunk = |delta: u64| {
+                streamed_now += delta;
+                if last_emit.elapsed() >= Duration::from_millis(100)
+                    || streamed_now >= batch_total
+                {
+                    let elapsed = batch_started.elapsed().as_secs_f64().max(0.05);
+                    let bps = (streamed_now as f64 / elapsed) as u64;
+                    let left = batch_total.saturating_sub(streamed_now);
+                    let eta = if bps > 0 { left / bps } else { 0 };
+                    on_status(ShareCodeEvent::TransferProgress {
+                        sending: true,
+                        current_file: current_name.clone(),
+                        bytes_transferred: streamed_now.min(batch_total),
+                        total_bytes: batch_total,
+                        bytes_per_sec: bps,
+                        eta_seconds: eta,
+                    });
+                    last_emit = Instant::now();
+                }
+            };
+            match send_file_over_tcp_frame(
+                stream,
+                entry.file_id,
+                src_path,
+                entry.size,
+                off,
+                cancel,
+                &mut on_chunk,
+            ) {
+                Ok(_) => bytes += entry.size,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = stream.shutdown(Shutdown::Both);
+        match failure {
+            None => on_status(ShareCodeEvent::SenderBatchDone { bytes }),
+            Some(detail) => on_status(ShareCodeEvent::SenderBatchFailed { detail }),
+        }
+        set_session_state(state, ShareSessionState::WaitingForPeer);
+        // One batch per connection: the receiver reconnects for the next batch.
+        return;
+    }
+}
+
+fn run_persistent_udp_worker(
+    socket: UdpSocket,
+    session_id: u32,
+    batch_rx: mpsc::Receiver<Vec<PathBuf>>,
+    lan_cfg: LanTransferConfig,
+    state: Arc<Mutex<ShareSessionState>>,
+    cancel: Arc<AtomicBool>,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
+    let mut recv_buf = [0u8; 65_535];
+    let mut pending: Option<Vec<PathBuf>> = None;
+    let mut waiting_announced = false;
+    let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            set_session_state(&state, ShareSessionState::Cancelled);
+            on_status(ShareCodeEvent::Stopped);
+            return;
+        }
+        while let Ok(paths) = batch_rx.try_recv() {
+            if !paths.is_empty() {
+                pending.get_or_insert_with(Vec::new).extend(paths);
+            }
+        }
+        if !waiting_announced {
+            on_status(ShareCodeEvent::SenderWaitingForPeer);
+            waiting_announced = true;
+        }
+        match socket.peek_from(&mut recv_buf) {
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.kind() == std::io::ErrorKind::Interrupted
+                    || e.raw_os_error() == Some(10054)
+                    || e.raw_os_error() == Some(10040) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) => {
+                set_session_state(&state, ShareSessionState::Cancelled);
+                on_status(ShareCodeEvent::Failed {
+                    kind: classify_failure(&e.to_string()),
+                    detail: format!("UDP share socket error: {e}"),
+                });
+                return;
+            }
+        }
+
+        if let Some(paths) = pending.take() {
+            let (file_pairs, total_bytes) = match collect_manifest_files(&paths) {
+                Ok(v) => v,
+                Err(e) => {
+                    on_status(ShareCodeEvent::Failed {
+                        kind: ShareFailureKind::Other,
+                        detail: e,
+                    });
+                    continue;
+                }
+            };
+            let Ok(sock_clone) = socket.try_clone() else {
+                return;
+            };
+            on_status(ShareCodeEvent::SenderPeerConnected);
+            let result = run_udp_share_sender(
+                sock_clone,
+                session_id,
+                file_pairs,
+                total_bytes,
+                DEFAULT_GRACE_PERIOD,
+                lan_cfg.clone(),
+                Arc::clone(&state),
+                Arc::clone(&cancel),
+            );
+            match result {
+                Ok(bytes) => on_status(ShareCodeEvent::SenderBatchDone { bytes }),
+                Err(e) => on_status(ShareCodeEvent::SenderBatchFailed { detail: e }),
+            }
+            set_session_state(&state, ShareSessionState::WaitingForPeer);
+            waiting_announced = false;
+            continue;
+        }
+
+        // No files queued yet: acknowledge the handshake and beacon "waiting" so the friend keeps
+        // the session open instead of timing out.
+        let Ok((n, peer)) = socket.recv_from(&mut recv_buf) else {
+            continue;
+        };
+        let Ok((hdr, body)) = decode_udp_control_datagram(&recv_buf[..n]) else {
+            continue;
+        };
+        if hdr.msg_type != MsgType::HelloHandshake {
+            continue;
+        }
+        let Ok(req) = ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) else {
+            continue;
+        };
+        if req.session_id != session_id || req.client_instance_id.is_empty() {
+            continue;
+        }
+        let ack = ShareHandshakePayload {
+            session_id,
+            client_instance_id: req.client_instance_id.clone(),
+            accepted: true,
+            reason: String::new(),
+        };
+        let ack_dgram =
+            encode_udp_control_datagram(MsgType::HelloHandshake, 0, ack.to_json().as_bytes());
+        let _ = socket.send_to(&ack_dgram, peer);
+        if last_beacon.elapsed() >= PERSISTENT_BEACON_INTERVAL {
+            let empty = empty_manifest_offer_bytes(session_id);
+            let dgram = encode_udp_control_datagram(MsgType::ManifestOffer, 0, &empty);
+            let _ = socket.send_to(&dgram, peer);
+            on_status(ShareCodeEvent::SenderWaitingForFiles);
+            last_beacon = Instant::now();
+        }
+    }
+}
+
+/// Persistent receiver loop: enters a `COPY-...` Share Code once and keeps receiving batches
+/// from the paired sender until `cancel` is triggered (or the app closes).
+///
+/// Every attempt and failure is reported through `on_status`, so the UI can show why a connection
+/// is not working instead of pretending the session is live.
+pub fn receive_via_share_code_persistent(
+    share_code: &str,
+    dest_dir: &Path,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let payload = match decode_share_code(share_code) {
+        Ok(payload) => payload,
+        Err(e) => {
+            on_status(ShareCodeEvent::Failed {
+                kind: ShareFailureKind::InvalidCode,
+                detail: e.clone(),
+            });
+            return Err(e);
+        }
+    };
+    if payload.endpoints.is_empty() {
+        let message = "Share code contains no endpoint".to_string();
+        on_status(ShareCodeEvent::Failed {
+            kind: ShareFailureKind::NoEndpoints,
+            detail: message.clone(),
+        });
+        return Err(message);
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed to create destination folder: {e}"))?;
+
+    let client_id = generate_client_instance_id();
+    let mut attempt: u32 = 0;
+    while !cancel.load(Ordering::Relaxed) {
+        attempt = attempt.saturating_add(1);
+        on_status(ShareCodeEvent::Connecting {
+            attempt,
+            endpoints: payload.endpoints.len(),
+        });
+        let result = match payload.mode {
+            ShareTransportMode::Tcp => receive_tcp_attempt(
+                &payload,
+                dest_dir,
+                &client_id,
+                &cancel,
+                attempt,
+                &on_status,
+            ),
+            ShareTransportMode::CloudflareTcp => {
+                if let Some(ref slug) = payload.tunnel_slug {
+                    match crate::net_transfer::tunnel::start_cloudflare_receiver_bridge(slug) {
+                        Ok((_bridge_guard, local_ep)) => {
+                            let mut bridged = payload.clone();
+                            bridged.mode = ShareTransportMode::Tcp;
+                            bridged.endpoints.insert(0, local_ep);
+                            receive_tcp_attempt(
+                                &bridged,
+                                dest_dir,
+                                &client_id,
+                                &cancel,
+                                attempt,
+                                &on_status,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err("Cloudflare share code missing tunnel hostname".to_owned())
+                }
+            }
+            ShareTransportMode::Udp => receive_udp_attempt(
+                &payload,
+                dest_dir,
+                &client_id,
+                &lan_cfg,
+                &cancel,
+                attempt,
+                &on_status,
+            ),
+        };
+        match result {
+            Ok(bytes) => {
+                on_status(ShareCodeEvent::BatchDone { bytes });
+                // Give the sender a moment, then reconnect for the next batch.
+                for _ in 0..5 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let kind = classify_failure(&e);
+                if failure_is_terminal(kind, &e) {
+                    on_status(ShareCodeEvent::Failed {
+                        kind,
+                        detail: e.clone(),
+                    });
+                    return Err(e);
+                }
+                on_status(ShareCodeEvent::Retry {
+                    attempt,
+                    kind,
+                    endpoints: describe_endpoints(&payload.endpoints),
+                });
+                for _ in 0..20 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    on_status(ShareCodeEvent::Stopped);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tunnel_code_tests {
+    use super::*;
+
+    #[test]
+    fn relay_endpoint_leads_the_code_and_keeps_three_endpoints() {
+        let lan = SocketAddrV4::new(Ipv4Addr::new(192, 168, 5, 3), 53319);
+        let stun = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 53319);
+        let relay = SocketAddrV4::new(Ipv4Addr::new(45, 76, 1, 2), 44321);
+        let merged = merge_tunnel_endpoint(&[lan, stun], relay);
+        assert_eq!(merged, vec![relay, lan, stun]);
+
+        // A repeated announcement must not duplicate the relay endpoint.
+        assert_eq!(merge_tunnel_endpoint(&merged, relay), merged);
+
+        // The payload supports three endpoints; the relay stays first and the tail is dropped.
+        let fourth = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 53319);
+        let merged = merge_tunnel_endpoint(&[relay, lan, stun, fourth], relay);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], relay);
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "summary":  "Detailed implementation plan for:\n1. Job/Scheduler Dialog location browse buttons (File & Folder)\n2. Custom Fluent UI Font Selection Dialog with live preview\n3. Machine-ID locked cryptographic Key Generator standalone tool (SuperCopyKeyGen.exe) and Pro License Dialog",
+  "updatedAt":  "2026-11-07T21:27:34.132992700Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

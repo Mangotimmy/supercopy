@@ -1,0 +1,6 @@
+# Build output and local state — never commit any of it.
+/target/
+/data/
+/keys/
+/.env
+*.log

@@ -1,0 +1,71 @@
+# Docker Compose for the SuperCopy licence server.
+#
+# TLS is terminated by Caddy. The licence container is read-only apart from its
+# two named volumes and never publishes a port directly.
+#
+# Usage:
+#   cp deploy/env.example .env        # then edit it (secrets + domain)
+#   docker compose up -d --build
+#   docker compose logs -f license
+#
+# Required in .env (or the shell):
+#   LICENSE_DOMAIN        public hostname, e.g. license.example.com
+#   LICENSE_ADMIN_TOKEN   >= 16 chars, bearer token for /v1/admin/*
+#   LICENSE_EMAIL_PEPPER  >= 16 chars, pepper for email hashing; changing it
+#                         breaks lookups of existing licences, so back it up
+#   LICENSE_KEY_DIR internal path is fixed at /keys (volume)
+
+services:
+  license:
+    build: .
+    image: supercopy-license:1.0.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      LICENSE_LISTEN: 0.0.0.0:8080
+      LICENSE_DATA_DIR: /data
+      LICENSE_KEY_DIR: /keys
+      LICENSE_ADMIN_TOKEN: ${LICENSE_ADMIN_TOKEN:?LICENSE_ADMIN_TOKEN must be set (>= 16 chars)}
+      LICENSE_EMAIL_PEPPER: ${LICENSE_EMAIL_PEPPER:?LICENSE_EMAIL_PEPPER must be set (>= 16 chars)}
+      LICENSE_LOG_LEVEL: ${LICENSE_LOG_LEVEL:-info}
+      # Caddy is the only client, so X-Forwarded-For can be trusted here.
+      LICENSE_TRUST_PROXY: "1"
+      # Optional: restrict the admin API to the proxy's address.
+      # LICENSE_ADMIN_IP_ALLOWLIST: 172.30.0.2
+    volumes:
+      - license-data:/data
+      - license-keys:/keys
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "supercopy-license", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      LICENSE_DOMAIN: ${LICENSE_DOMAIN:-license.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      license:
+        condition: service_healthy
+
+volumes:
+  license-data:
+  license-keys:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,1326 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<title>SuperCopy 1.0.0 — 使用者手冊</title>
+<link rel="stylesheet" href="manual.css">
+<style>
+  @page {
+    @bottom-left {
+      content: "SuperCopy 1.0.0 · 使用者手冊";
+      font-family: "Microsoft JhengHei", "Noto Sans CJK TC", sans-serif;
+      font-size: 8pt;
+      color: #6b7785;
+    }
+    @bottom-right {
+      content: counter(page) " / " counter(pages);
+      font-family: "Microsoft JhengHei", "Noto Sans CJK TC", sans-serif;
+      font-size: 8pt;
+      color: #6b7785;
+    }
+  }
+  @page cover {
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ============================== 封面 ============================== -->
+<div class="cover">
+  <div class="brand">原生 Windows 工具</div>
+  <h1>SuperCopy</h1>
+  <p class="tagline">使用者手冊 · Windows 高速檔案複製與移動</p>
+  <div class="rule"></div>
+  <div class="meta">
+    <div class="label">版本</div><div class="value">1.0.0</div>
+    <div class="label">版本別</div><div class="value">免費版 / 專業版</div>
+    <div class="label">日期</div><div class="value">2026 年 11 月 10 日</div>
+    <div class="label">平台</div><div class="value">Windows 7 SP1 – Windows 11（64 位元）</div>
+    <div class="label">發行形式</div><div class="value">免安裝 <span class="path" style="color:#cfe2f3">SuperCopy.exe</span>，無需安裝程式</div>
+  </div>
+  <div class="notice">
+    <strong>關於本手冊。</strong>本手冊涵蓋 1.0.0 可攜版的所有畫面。僅限 SuperCopy 專業版的功能會標示
+    <strong>Pro</strong>；介面上看得到、但這個版本尚未實際生效的項目，會以灰色提示如實說明，避免手冊作出
+    程式做不到的承諾。
+  </div>
+</div>
+
+<!-- ============================== 目錄 ============================== -->
+<section class="toc">
+  <h1>目錄</h1>
+  <ol class="toc-list">
+    <li><span class="num">1</span><div><strong>開始使用</strong><small>SuperCopy 是甚麼、系統需求、免安裝使用、提高權限，以及第一次複製。</small></div></li>
+    <li><span class="num">2</span><div><strong>主視窗</strong><small>來源清單、目的端、傳輸模式、篩選、檔案列表、進度與錯誤顯示。</small></div></li>
+    <li><span class="num">3</span><div><strong>複製選項</strong><small>工作線程、緩衝區、中繼資料、校驗、重試、衝突與速度限制。</small></div></li>
+    <li><span class="num">4</span><div><strong>過濾器</strong><small>包含與排除樣式、大小上下限、日期範圍與空資料夾。</small></div></li>
+    <li><span class="num">5</span><div><strong>實體磁碟拓撲</strong><small>Auto、Same HDD、Diff HDD、並行磁碟槽、群組、UNC 策略與磁碟槽挑選器。</small></div></li>
+    <li><span class="num">6</span><div><strong>遠端站點</strong><small>FTP、FTPS、WebDAV、連接埠、憑證與進階設定對話框。</small></div></li>
+    <li><span class="num">7</span><div><strong>任務管理</strong><small>已註冊任務、Windows 工作排程器、檔案總管選單與拖放。</small></div></li>
+    <li><span class="num">8</span><div><strong>設定參考</strong><small>七個設定分頁的每個欄位。</small></div></li>
+    <li><span class="num">9</span><div><strong>授權</strong><small>免費版與專業版、離線機器鎖定金鑰，以及啟用步驟。</small></div></li>
+    <li><span class="num">10</span><div><strong>命令列</strong><small>已驗證的參數、任務載入與檔案總管整合參數。</small></div></li>
+    <li><span class="num">11</span><div><strong>疑難排解</strong><small>實際會出現的訊息、可能原因與最短路徑的修正方法。</small></div></li>
+    <li><span class="num">12</span><div><strong>鍵盤與協助工具</strong><small>快速鍵、Tab 順序、焦點、高對比與 DPI。</small></div></li>
+    <li><span class="num">13</span><div><strong>常見問題</strong><small>使用者最常問的問題與簡短答案。</small></div></li>
+    <li><span class="num">14</span><div><strong>名詞解釋</strong><small>本手冊與介面使用的技術名詞。</small></div></li>
+  </ol>
+  <div class="toc-note">
+    <strong>如何使用本手冊。</strong>第 1 章帶你完成第一次複製；第 2 至 7 章按介面出現的順序說明每個區域；
+    第 8 章是所有設定欄位的查閱表；第 9 至 14 章說明授權、自動化、修復、鍵盤操作與背景名詞。
+    每頁底部均印有頁碼。
+  </div>
+</section>
+
+<!-- ============================== 1 ============================== -->
+<section class="chapter" id="ch1">
+  <h1><span class="n">1</span>開始使用</h1>
+
+  <p class="lead">SuperCopy 是一套輕巧的原生 Windows 檔案複製與移動工具。它為經常搬運大型資料夾的使用者而設：
+  不用安裝執行環境、不用常駐服務，也能清楚看到每個檔案的處理情況。</p>
+
+  <h2>1.1 SuperCopy 是甚麼</h2>
+  <p>SuperCopy 只有一個執行檔。它可以在本機磁碟、抽取式媒體、網路共享，以及遠端 FTP/FTPS 或 WebDAV
+  站點之間複製檔案與資料夾，並即時顯示傳輸速度、完成百分比與剩餘時間。它可以暫停、繼續、取消、以雜湊值
+  校驗副本、保留檔案中繼資料，也可以一般使用者或系統管理員身分執行。</p>
+  <p>它的功能範圍刻意保持精簡：它是複製與移動工具，不是備份程式、不是同步服務，也不是檔案管理員。
+  所有工作都由你開啟的視窗按需執行。</p>
+
+  <div class="tip">
+    <strong>「免安裝」是甚麼意思</strong>
+    沒有安裝程式、沒有服務、沒有額外執行環境。你可以把執行檔放在 USB 隨身碟、從網路共享直接執行，或複製到
+    另一台電腦。除非你主動安裝檔案總管選單，否則程式不會註冊任何檔案關聯。
+  </div>
+
+  <h2>1.2 系統需求</h2>
+  <table>
+    <thead><tr><th style="width:30%">項目</th><th>需求</th></tr></thead>
+    <tbody>
+      <tr><td>作業系統</td><td>Windows 7 SP1、Windows 8、Windows 8.1、Windows 10 或 Windows 11。同一個 64 位元版本支援以上全部系統。</td></tr>
+      <tr><td>Windows 7 注意事項</td><td>必須安裝 Service Pack 1 及平台更新 <strong>KB2670838</strong>，介面所需的 Direct2D 元件才齊全。Windows 7 已終止支援，僅作盡力而為的相容測試。</td></tr>
+      <tr><td>架構</td><td>64 位元 Windows（x64）。這個版本不包含 32 位元組建。</td></tr>
+      <tr><td>磁碟空間</td><td>執行檔少於 5 MB。設定、站點與日誌都是使用者設定檔內的小型檔案。</td></tr>
+      <tr><td>執行環境</td><td>無。程式使用 Windows 已有的系統程式庫，不需要 .NET、Visual C++ 可轉散發套件、Java 或瀏覽器引擎。</td></tr>
+      <tr><td>網路</td><td>本機複製不需要網路。只有選擇性更新檢查，以及 FTP、FTPS、WebDAV 或 UNC 網路路徑才需要。</td></tr>
+      <tr><td>顯示</td><td>任何 Windows 顯示器；視窗可調整大小。支援每螢幕 DPI 縮放（100% 至 200% 以上）。</td></tr>
+      <tr><td>權限</td><td>一般使用者帳戶已足夠應付日常複製。只有受保護資料夾、ACL/擁有者保留與 Windows Defender 排除需要系統管理員權限。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>1.3 單一執行檔，無需安裝</h2>
+  <p>把 <span class="path">SuperCopy.exe</span> 複製到任何你有寫入權限的資料夾，然後執行它。程式會在第一次
+  使用時建立以下資料檔：</p>
+  <table class="compact">
+    <thead><tr><th style="width:42%">位置</th><th>內容</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">%APPDATA%\SuperCopy\settings.json</span></td><td>所有設定值、視窗位置與專業版授權金鑰。</td></tr>
+      <tr><td><span class="path">%APPDATA%\SuperCopy\jobs.json</span></td><td>任務管理對話框中註冊的任務。</td></tr>
+      <tr><td><span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span></td><td>已儲存的 FTP/FTPS/WebDAV 站點。密碼以 Windows DPAPI 加密。</td></tr>
+      <tr><td><span class="path">%LOCALAPPDATA%\SuperCopy\logs\supercopy.log</span></td><td>日誌路徑留空時，傳輸摘要的預設記錄位置。</td></tr>
+    </tbody>
+  </table>
+  <p class="small">刪除執行檔不會刪除以上檔案。如需完全清除，請先移除檔案總管選單，再刪除
+  <span class="path">%APPDATA%</span> 與 <span class="path">%LOCALAPPDATA%</span> 下的 SuperCopy 資料夾。</p>
+
+  <div class="note">
+    <strong>SmartScreen</strong>
+    這個版本的執行檔沒有程式碼簽章。在新電腦上，Windows 可能顯示「Windows 已保護您的電腦」。請按
+    <strong>更多資訊</strong>，再按<strong>仍要執行</strong>。如果公司政策封鎖未簽署程式，請要求系統管理員
+    依雜湊值允許此檔案。
+  </div>
+
+  <h2>1.4 一般執行與提高權限</h2>
+  <p>SuperCopy 以啟動它的帳戶權限執行。對幾乎所有複製工作來說，這都是正確選擇。</p>
+  <table>
+    <thead><tr><th style="width:50%">一般執行（建議）</th><th>提高權限（以系統管理員身分執行）</th></tr></thead>
+    <tbody>
+      <tr><td>可複製你的帳戶有權讀寫的任何檔案。</td><td>可複製受保護的系統資料夾及其他使用者的設定檔。</td></tr>
+      <tr><td>新建檔案維持你的一般擁有權。</td><td>新建檔案可能由系統管理員帳戶擁有，之後以一般使用者開啟時可能受限。</td></tr>
+      <tr><td>從檔案總管拖放可正常使用。</td><td>Windows 可能封鎖由一般權限檔案總管拖放到提高權限視窗；請改用<strong>新增檔案</strong>。</td></tr>
+      <tr><td>不會出現 UAC 提示。</td><td>Windows 會顯示 UAC 同意提示。SuperCopy 絕不會暗中自行提高權限。</td></tr>
+      <tr><td>ACL 與擁有者保留是專業版功能，通常需要提高權限才能成功。</td><td>受保護檔案的 ACL/擁有者保留，以及 Windows Defender 排除，必須使用提高權限。</td></tr>
+    </tbody>
+  </table>
+  <p>要提高權限，請選擇<strong>選項 → 以系統管理員身分執行…</strong>。目前視窗會關閉，並開啟新的提高權限
+  視窗；請在新視窗重新加入來源與目的端。日常複製不需要提高權限，保持一般權限可避免意外建立系統管理員
+  擁有的檔案。</p>
+
+  <h2>1.5 第一次複製</h2>
+  <ol class="steps">
+    <li><strong>加入來源。</strong>按一下<strong>新增檔案</strong>或<strong>新增資料夾</strong>，或從檔案總管把檔案與資料夾拖到視窗上。項目會出現在檔案列表。</li>
+    <li><strong>選擇目的端。</strong>在<strong>目標目錄</strong>欄輸入資料夾，或按<strong>瀏覽…</strong>。目的端一定是資料夾；若不存在，程式會建立。</li>
+    <li><strong>選擇模式。</strong>使用<strong>模式</strong>選單或右側「傳輸」面板。<strong>差異 (大小/日期)</strong>是重複複製時的安全預設：只複製新檔案，以及大小或日期有變化的檔案。</li>
+    <li><strong>決定同名檔案處理。</strong>在<strong>檔案已存在時</strong>選擇<strong>覆蓋</strong>、<strong>略過</strong>或<strong>自動重命名</strong>。</li>
+    <li><strong>開始。</strong>按<strong>複製</strong>（或<strong>移動</strong>）。執行期間，進度條、百分比、速度與剩餘時間會持續更新。</li>
+    <li><strong>查看結果。</strong>工作結束時，狀態列顯示<strong>已完成</strong>或<strong>已完成，但有 N 個錯誤</strong>。第一個錯誤會固定在詳情行；完整摘要寫入日誌。</li>
+  </ol>
+
+  <div class="warn">
+    <strong>第一次使用「移動」或「同步」前</strong>
+    「移動」會在傳輸成功後刪除來源；「同步」還會刪除目的端有、來源端沒有的檔案。兩者預設都會要求確認，
+    但請仔細閱讀確認內容。有疑問時，先以<strong>模擬清單傳輸（Listing 乾跑）</strong>試跑一次。
+  </div>
+</section>
+
+<!-- ============================== 2 ============================== -->
+<section class="chapter" id="ch2">
+  <h1><span class="n">2</span>主視窗</h1>
+
+  <p class="lead">主視窗一次處理一個工作：複製甚麼、放到哪裡、如何比對，以及現在正在做甚麼。每個控制項都可以
+  用鍵盤操作。</p>
+
+  <div class="figure">
+    <div class="diagram">
+      <div class="win-title"><span>SuperCopy</span><span>— □ ×</span></div>
+      <div class="menu-strip">檔案 &nbsp; 任務管理 &nbsp; 模式 &nbsp; 選項 &nbsp; 說明</div>
+      <div class="cmd-row"><span class="chip">新增檔案</span><span class="chip">新增資料夾</span><span class="chip">移除</span><span class="chip">清除</span><span style="margin-left:auto">3 個項目 · 1.2 GB</span></div>
+      <div class="body">
+        <div class="fields">
+          <div class="field"><span class="tag">來源</span><br>D:\相片; E:\備份\2025</div>
+          <div class="field"><span class="tag">目標目錄</span><br>F:\備份\ &nbsp; [ 瀏覽… ]</div>
+          <div class="grid-box">
+            <div class="grid-head"><span>名稱</span><span>大小</span><span>狀態</span><span>進度</span></div>
+            <div class="grid-row"><span>IMG_0421.CR3</span><span>48.2 MB</span><span>複製中</span><span>62%</span></div>
+            <div class="grid-row"><span>IMG_0422.CR3</span><span>51.0 MB</span><span>已排隊</span><span>—</span></div>
+            <div class="grid-row"><span>2025-10</span><span>—</span><span>等候中</span><span>—</span></div>
+          </div>
+        </div>
+        <div class="rail">
+          <div class="rail-title">傳輸</div>
+          <div class="rail-row">複製 &nbsp;|&nbsp; 移動</div>
+          <div class="rail-row"><b>檔案已存在時</b><br>覆蓋 · 略過 · 自動重命名</div>
+          <div class="rail-row"><b>複製選項</b><br>驗證 · 時間戳記 · 屬性 · ACL</div>
+          <div class="rail-row"><b>效能設定</b><br>工作線程 &nbsp; − &nbsp; 0 &nbsp; + &nbsp;（0 = 自動）</div>
+        </div>
+      </div>
+      <div class="status">
+        <div class="bar"><span></span></div>
+        <div>42% · 1.02 GB / 2.45 GB · 118 MB/s · 剩餘 00:12</div>
+        <div class="buttons"><b>暫停</b><b>取消</b></div>
+      </div>
+    </div>
+    <div class="figure-caption">圖 2-1：主視窗結構。上方命令列負責加入與移除項目；右側面板控制傳輸；
+    底部狀態列顯示進度並放置動作按鈕。</div>
+  </div>
+
+  <h2>2.1 來源清單</h2>
+  <p>來源區是唯讀摘要，同時也是拖放目標。可用以下任一方式加入項目：</p>
+  <ul>
+    <li><strong>新增檔案</strong>（<span class="kbd">Ctrl+O</span>）開啟標準檔案選擇器，可多選。</li>
+    <li><strong>新增資料夾</strong>（<span class="kbd">Ctrl+Shift+O</span>）加入整個資料夾及其內容。</li>
+    <li>從檔案總管拖曳檔案或資料夾，放到視窗上。</li>
+    <li>從剪貼簿貼上路徑清單：<span class="kbd">Ctrl+V</span>。</li>
+    <li><strong>檔案 → FTP / FTPS 遠端站點管理員</strong>或 <span class="kbd">Ctrl+R</span>，再按<strong>選取為來源</strong>。</li>
+  </ul>
+  <p>重複的路徑會自動忽略，同一資料夾拖放兩次不會重複加入。在列表選取列後按 <span class="kbd">Delete</span>
+  或<strong>移除</strong>可剔除；<strong>清除</strong>會清空整個清單。<strong>檔案 → 交換來源與目的路徑</strong>
+  （<span class="kbd">Ctrl+W</span>）可對調來源與目的端，方便反向複製。</p>
+  <p>清單可以混合本機路徑、UNC 共享與遠端 URL。每個項目獨立規劃，因此某個無法連線的項目不會阻止其他項目
+  繼續嘗試。</p>
+
+  <h2>2.2 目的端</h2>
+  <p><strong>目標目錄</strong>是可編輯的文字欄，附有資料夾選擇器。它必須指向資料夾；若最後一層資料夾不存在，
+  SuperCopy 會建立。目的端空白或無效時，欄位會變紅，動作按鈕會停用。</p>
+  <ul>
+    <li>直接輸入路徑，或按<strong>瀏覽…</strong>。</li>
+    <li><strong>按住 Shift 再按瀏覽…</strong>會開啟遠端站點管理員，可把已儲存站點設為目的端。</li>
+    <li>從檔案總管把資料夾拖到目的端欄位，即可設定目的端。</li>
+    <li>使用<strong>全部刪除</strong>時不需要目的端，欄位會停用。</li>
+    <li>使用<strong>校驗比對</strong>時，目的端是選擇性的：選資料夾可比對來源與目的端；留空則只計算來源的雜湊值。</li>
+  </ul>
+
+  <h2>2.3 傳輸模式</h2>
+  <p>十二種模式全部可從<strong>模式</strong>選單選擇。右側面板只切換最常用的「複製」與「移動」；詳細比對規則
+  由選單決定。</p>
+  <table class="tight">
+    <thead><tr><th style="width:25%">模式</th><th>行為</th></tr></thead>
+    <tbody>
+      <tr><td><strong>差異 (不覆蓋)</strong></td><td>只有目的端沒有同名檔案時才複製；永不覆蓋既有檔案。</td></tr>
+      <tr><td><strong>差異 (大小/日期)</strong></td><td>預設模式。檔案不存在，或其大小、最後修改時間不同時才複製。</td></tr>
+      <tr><td><strong>差異 (較新者覆蓋)</strong></td><td>檔案不存在，或來源比目的端新時才複製。</td></tr>
+      <tr><td><strong>複製 (全部覆蓋)</strong></td><td>複製所有選取的檔案，無條件覆蓋目的端既有檔案。</td></tr>
+      <tr><td><strong>僅已存在 (大小/日期)</strong></td><td>只更新目的端已存在且大小或日期不同的檔案；不會建立目的端缺少的檔案。</td></tr>
+      <tr><td><strong>僅已存在 (較新者覆蓋)</strong></td><td>只更新目的端已存在、且來源較新的檔案。</td></tr>
+      <tr><td><strong>同步 (大小/日期)</strong></td><td>先做差異 (大小/日期)，再刪除目的端有、來源端沒有的檔案與資料夾。</td></tr>
+      <tr><td><strong>同步 (較新者覆蓋)</strong></td><td>先做差異 (較新者覆蓋)，再刪除目的端有、來源端沒有的項目。</td></tr>
+      <tr><td><strong>移動 (全部覆蓋)</strong></td><td>複製到目的端並覆蓋既有檔案，成功後刪除來源。</td></tr>
+      <tr><td><strong>移動 (不覆蓋)</strong></td><td>只移動目的端沒有同名檔案的項目；每個檔案成功後刪除來源。</td></tr>
+      <tr><td><strong>全部刪除</strong></td><td>遞迴刪除選取的來源檔案與資料夾。不使用目的端；開始前會要求確認。</td></tr>
+      <tr><td><strong>校驗比對</strong></td><td>計算來源與目的端的雜湊值並回報差異。不會複製、移動或刪除任何東西。</td></tr>
+    </tbody>
+  </table>
+  <div class="note">
+    <strong>沒有「差異 (較舊者)」模式</strong>
+    這個版本不提供「只複製較舊檔案」的比較。若要用較舊的來源覆蓋目的端，可對調路徑後使用
+    <strong>差異 (較新者覆蓋)</strong>，或使用「複製 (全部覆蓋)」配合過濾器選出所需檔案。
+  </div>
+
+  <h3>檔案已存在時</h3>
+  <p><strong>檔案已存在時</strong>決定比對結果認為需要寫入、但目的端名稱已被佔用時的行為：</p>
+  <ul>
+    <li><strong>覆蓋</strong>——取代目的端檔案。若已勾選<em>強制覆蓋唯讀檔案</em>（預設開啟），會先清除唯讀屬性。</li>
+    <li><strong>略過</strong>——保留目的端，項目標記為<strong>已略過</strong>。</li>
+    <li><strong>自動重命名</strong>——兩個檔案都保留；新檔案依序命名為 <span class="path">name (1).ext</span>、<span class="path">name (2).ext</span>。</li>
+  </ul>
+
+  <h2>2.4 篩選項目（檢視篩選）</h2>
+  <p><span class="kbd">Ctrl+F</span> 或<strong>選項 → 篩選搜尋項目…</strong>只會縮窄檔案列表<em>顯示</em>的內容，
+  不會改變實際複製的檔案。查詢欄接受：</p>
+  <ul>
+    <li>檔名或資料夾名稱的片段。</li>
+    <li>萬用字元，例如 <span class="path">*.pdf</span>，或 <span class="path">ext:png</span> 表示副檔名。</li>
+    <li>狀態，例如 <span class="path">status:failed</span>、<span class="path">status:done</span>、<span class="path">status:skipped</span>。</li>
+  </ul>
+  <p>狀態摘要會顯示目前顯示的數量與總數，例如 <span class="path">[Filter: "raw" (12/480 shown)]</span>。
+  按 <span class="kbd">Esc</span> 或選擇<strong>清除篩選條件</strong>即可取消。決定「複製哪些檔案」的檔案樣式
+  在<strong>設定 → 過濾器</strong>，詳見第 4 章。</p>
+
+  <h2>2.5 檔案列表</h2>
+  <p>列表採用虛擬化繪製，即使有數萬個項目也能保持流暢。欄位如下：</p>
+  <table class="compact">
+    <thead><tr><th style="width:18%">欄位</th><th>含意</th></tr></thead>
+    <tbody>
+      <tr><td><strong>名稱</strong></td><td>檔案或資料夾名稱。被省略的名稱可用工具提示查看完整內容。</td></tr>
+      <tr><td><strong>大小</strong></td><td>檔案大小。資料夾顯示破折號，其內容會另行列出。</td></tr>
+      <tr><td><strong>狀態</strong></td><td><strong>等候中</strong>、<strong>已排隊</strong>、<strong>複製中</strong>、<strong>已暫停</strong>、<strong>完成</strong>、<strong>失敗</strong>、<strong>已略過</strong>或<strong>已取消</strong>。</td></tr>
+      <tr><td><strong>進度</strong></td><td>該項目的粗略進度。精確的位元組進度以整個工作為單位顯示，不是逐列顯示。</td></tr>
+    </tbody>
+  </table>
+  <p>列支援滑鼠停留、選取與鍵盤焦點框。列邊緣的小狀態條使用與狀態列相同的語意顏色。列表上方的選取摘要會報告
+  已選項目數與位元組數。</p>
+
+  <h2>2.6 進度、百分比、速度與剩餘時間</h2>
+  <p>底部狀態列分為兩行：</p>
+  <ul>
+    <li><strong>狀態行</strong>——<strong>就緒</strong>、<strong>複製中</strong>、<strong>移動中</strong>、<strong>已暫停</strong>、<strong>已完成</strong>、<strong>已完成，但有 N 個錯誤</strong>、<strong>已取消</strong>或<strong>失敗</strong>。</li>
+    <li><strong>詳情行</strong>——百分比、已複製位元組／總位元組、目前輸送量與估計剩餘時間。視窗變窄時，會先保留百分比、位元組組與速度，再依序省略裝飾資訊。</li>
+  </ul>
+  <p>速度是最近約一秒的滾動測量值；剩餘時間是剩餘位元組除以該速度。只有在速度已知時才會顯示。顯示破折號或空白
+  代表「資料還不足」，不是傳輸停滯。若工作因同碟而序列化，詳情行也會顯示拓撲判斷結果（例如
+  <strong>[Same HDD]</strong>）。</p>
+
+  <h2>2.7 開始、暫停、繼續與取消</h2>
+  <ul>
+    <li><strong>開始</strong>就是動作按鈕：依模式顯示<strong>複製</strong>、<strong>移動</strong>、<strong>刪除</strong>、<strong>同步</strong>或<strong>校驗比對</strong>。</li>
+    <li><strong>暫停</strong>會在工作線程下一個區塊邊界停下；<strong>繼續</strong>從同一位置接續。執行期間按 <span class="kbd">Space</span> 可切換暫停與繼續。</li>
+    <li><strong>取消</strong>會停止工作，並移除本次執行建立的部分目的端檔案。取消與暫停不同；取消後必須重新開始。</li>
+  </ul>
+  <p><span class="kbd">Esc</span> 永遠不會取消執行中的複製。若有檢視篩選，它會清除篩選；否則在傳輸期間按了也不會有
+  動作。這是刻意設計：誤按一個鍵不應摧毀長時間工作。</p>
+  <p>工作執行期間關閉視窗，會出現保護對話框，提供<strong>最小化至系統通知區</strong>、<strong>取消並結束</strong>與
+  <strong>中止並結束</strong>。預設選項是非破壞性的。若通知區可用，最小化後工作會繼續執行。</p>
+
+  <h2>2.8 錯誤顯示在哪裡</h2>
+  <p>錯誤不會藏在會阻塞佇列的模式對話框裡。失敗的項目在列表中變成<strong>失敗</strong>，工作會繼續處理其餘項目，
+  第一個失敗原因固定在狀態詳情行，其餘失敗以 <span class="path">(+N)</span> 計數。工作結束時，狀態行顯示
+  <strong>已完成，但有 N 個錯誤</strong>。</p>
+  <p>詳情行只有一行高，較長的原因會被截斷；完整摘要列會在啟用<em>將傳輸摘要寫入檔案記錄</em>時附加到傳輸日誌。
+  若某個檔案特別頑固，請查看日誌中的逐檔原因，或只選取該檔案重跑一次。</p>
+
+  <h2>2.9 選單</h2>
+  <table class="compact">
+    <thead><tr><th style="width:16%">選單</th><th>指令</th></tr></thead>
+    <tbody>
+      <tr><td><strong>檔案</strong></td><td>新增檔案、新增資料夾、FTP/FTPS 遠端站點管理員、移除、清除列表、交換來源與目的路徑、結束。</td></tr>
+      <tr><td><strong>任務管理</strong></td><td>任務註冊 / 修改與刪除…、Windows 工作排程器…。</td></tr>
+      <tr><td><strong>模式</strong></td><td>2.3 節列出的十二種傳輸模式。</td></tr>
+      <tr><td><strong>選項</strong></td><td>偏好設定…、模擬清單傳輸（Listing 乾跑）、篩選搜尋項目…、清除篩選條件、視窗置頂、以系統管理員身分執行…、外觀主題、語言、字型與排版設定、安裝／移除檔案總管選單。</td></tr>
+      <tr><td><strong>說明</strong></td><td>專業版註冊授權、檢查更新…、關於 SuperCopy…。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================== 3 ============================== -->
+<section class="chapter" id="ch3">
+  <h1><span class="n">3</span>複製選項</h1>
+
+  <p class="lead">這些選項控制位元組如何搬運，以及要保留哪些中繼資料。最常用的選項在主視窗右側面板；其餘在
+  <strong>設定 → 傳輸</strong>（第 8 章會再以查閱表列出每個欄位）。</p>
+
+  <h2>3.1 工作線程</h2>
+  <p><strong>工作線程（Workers）</strong>是同時複製的檔案數。每個工作線程一次串流一個檔案；SuperCopy 不會把
+  單一檔案拆給多個執行緒。步進器接受 0–32，其中 <strong>0 = 自動</strong>。</p>
+  <ul>
+    <li><strong>自動</strong>使用 Windows 回報的邏輯處理器數量，上限 32。</li>
+    <li><strong>手動</strong>適合需要可預期負載的情況。單一機械硬碟建議 1–2；NVMe/SSD 對拷或大量小檔案可用較高值。</li>
+    <li>若實體磁碟拓撲判斷來源與目的端共用同一個機械硬碟，引擎會強制只用一個工作線程，忽略此值（第 5 章）。</li>
+  </ul>
+
+  <h2>3.2 緩衝區大小與 I/O 單位</h2>
+  <p>串流複製以區塊搬運資料。兩個欄位會影響區塊大小：</p>
+  <ul>
+    <li>一般分頁的<strong>緩衝區大小 (MiB)</strong>：1–64 MiB，預設 1 MiB。</li>
+    <li>傳輸分頁的<strong>I/O 單位 (MB)</strong>：1–64 MB，預設 2 MB。非零時<em>優先於</em>緩衝區大小。</li>
+  </ul>
+  <p>在 1.0.0 中，I/O 單位永遠非零，因此實際改變串流區塊的是 I/O 單位。較大區塊有利於大型循序檔案與高頻寬
+  網路；較小區塊可降低記憶體壓力。預設值是均衡選擇。非常大的區塊不會讓小檔案變快，因為小檔案走下一節的
+  快速路徑。</p>
+
+  <h2>3.3 小檔案閾值</h2>
+  <p>不大於<strong>小檔案閾值 (KiB)</strong>（預設 256 KiB）的檔案會走單次呼叫快速路徑，而不是區塊串流迴圈。
+  快速路徑只用於複製工作，且<em>複製後校驗</em>必須關閉。設為 0 可停用。提高閾值可加速大量小型檔案與原始碼；
+  降低閾值可讓中型檔案的暫停與進度行為更細緻。</p>
+
+  <h2>3.4 保留中繼資料</h2>
+  <table>
+    <thead><tr><th style="width:30%">選項</th><th>保留內容</th></tr></thead>
+    <tbody>
+      <tr><td><strong>保留時間戳記</strong></td><td>把來源檔案的建立、最後存取與最後修改時間套用到副本。預設開啟。</td></tr>
+      <tr><td><strong>保留檔案屬性</strong></td><td>唯讀、隱藏、系統、封存等檔案屬性。預設開啟。</td></tr>
+      <tr><td><strong>保留 NTFS 備用資料流 (ADS)</strong></td><td>例如 <span class="path">:Zone.Identifier</span> 等具名資料流。預設關閉；主要用於 NTFS 對 NTFS 複製。</td></tr>
+      <tr><td><strong>複製存取控制清單 (ACL)</strong> <em>Pro</em></td><td>安全描述元（DACL）。預設關閉。需要讀寫安全描述元的權限。</td></tr>
+      <tr><td><strong>複製檔案擁有者</strong> <em>Pro</em></td><td>擁有者與主要群組 SID。預設關閉；通常需要提高權限。</td></tr>
+      <tr><td><strong>強制覆蓋唯讀檔案</strong></td><td>取代目的端前暫時清除唯讀屬性，完成後還原。預設開啟。</td></tr>
+      <tr><td><strong>預先配置目的端磁碟空間</strong></td><td>寫入前先保留目標大小，減少碎片並提早發現磁碟已滿。預設開啟。</td></tr>
+      <tr><td><strong>符號連結 / 聯結點</strong></td><td>可選擇略過、複製為連結，或追蹤連結並複製內容。<em>此值會儲存，但 1.0.0 引擎一律略過重新剖析點；見 8.8。</em></td></tr>
+    </tbody>
+  </table>
+  <p>同磁碟區移動時，Windows 會執行重新命名，時間戳記、屬性與 ACL 由檔案系統原樣保留，不需額外處理。
+  跨磁碟區移動時，SuperCopy 會複製資料、套用所選中繼資料、必要時校驗，最後刪除來源。</p>
+
+  <h2>3.5 複製後校驗</h2>
+  <p>開啟<strong>驗證</strong>後，每個完成的檔案都會被讀回並計算雜湊值，再與來源比對。這可以發現檔案被截斷、
+  磁區損壞，或網路傳輸悄悄遺失資料。代價是每個位元組都要再讀一次，因此適合重要封存，不適合臨時複製建置產物。</p>
+  <table>
+    <thead><tr><th style="width:22%">雜湊演算法</th><th>說明</th></tr></thead>
+    <tbody>
+      <tr><td><strong>xxHash64</strong></td><td>預設。非常快，非密碼學雜湊。適合日常完整性檢查，不能當作安全證明。</td></tr>
+      <tr><td><strong>MD5</strong></td><td>快速且相容性廣，但密碼學上已不安全。只在其他工具要求時使用。</td></tr>
+      <tr><td><strong>SHA-1</strong></td><td>舊系統相容用途。新工作建議改用 SHA-256。</td></tr>
+      <tr><td><strong>SHA-256</strong></td><td>強度足夠的一般選擇；封存與證據副本的常用預設。</td></tr>
+      <tr><td><strong>SHA-512</strong></td><td>更強，但大型檔案較慢；適合政策指定時使用。</td></tr>
+      <tr><td><strong>SHA3-256</strong></td><td>以 Keccak 為基礎的 SHA-256 替代方案；摘要長度相同，建構方式不同。</td></tr>
+      <tr><td><strong>SHA3-512</strong></td><td>Keccak 為基礎的 512 位元摘要；本表中最慢的選項。</td></tr>
+    </tbody>
+  </table>
+  <p>校驗模式下拉選單提供<strong>標準校驗 (Conventional Verify)</strong>與<strong>嚴格實體比對 (Perfect Verify)</strong>。
+  實際執行的是標準校驗；嚴格模式會被儲存，但 1.0.0 引擎尚未區分兩者，除非測試，否則請保持標準校驗。</p>
+  <p><strong>校驗失敗時處理方式</strong>決定比對不符的檔案如何處置：</p>
+  <ul>
+    <li><strong>重新命名為 .sc_verify_err</strong>——保留壞副本以便檢查，檔名加上該後綴。</li>
+    <li><strong>刪除目的端損毀檔案</strong>——移除壞副本。</li>
+    <li><strong>修改時間戳記為 1980-01-01</strong>——標記檔案，方便日後找出並重試。</li>
+    <li><strong>不動作 (僅記錄錯誤)</strong>——保留檔案並記錄失敗。</li>
+  </ul>
+
+  <h2>3.6 重試策略與網路逾時</h2>
+  <p><strong>重試次數</strong>（0–100，預設 3）是暫時性讀寫失敗後的額外嘗試次數，例如共享衝突或短暫斷網。
+  每次重試之間有固定的短暫延遲。此設定套用於串流複製迴圈；永久被拒絕的檔案在達到次數後仍會失敗。</p>
+  <p><strong>網絡逾時 (秒)</strong>（1–3600，預設 30）限制網路路徑的操作時間，超過即視為失敗。慢速 VPN 或
+  休眠中的 NAS 可調高；希望快速失敗時可調低。FTP 用戶端另有站點專屬的逾時設定，位於進階對話框（第 6 章）。</p>
+
+  <h2>3.7 衝突策略</h2>
+  <p>此策略決定目的端名稱已存在時的行為。可在右側面板針對本次執行設定，也可在設定中指定預設值。
+  <strong>覆蓋</strong>會取代、<strong>略過</strong>會保留目的端、<strong>自動重命名</strong>會建立
+  <span class="path">name (1).ext</span> 並繼續編號。不覆蓋的移動模式會在該次執行強制使用略過策略，確保目的端
+  沒有寫入時不會刪除來源。</p>
+
+  <h2>3.8 速度限制與 I/O 行為</h2>
+  <ul>
+    <li><strong>速度限制 (MB/s)</strong>——0 表示無限制。非零值會在區塊之間插入計算出的延遲，避免背景複製佔滿網路或磁碟。對極小檔案的限速只是近似值。</li>
+    <li><strong>低優先權 I/O</strong>——降低工作線程的 CPU 優先權，讓前景程式保持流暢。適合數小時的長工作。</li>
+    <li><strong>Write-Through</strong>——以 <span class="path">FILE_FLAG_WRITE_THROUGH</span> 開啟目的端，要求儲存堆疊每次寫入都刷回裝置，而不是留在快取。可降低突然斷電的風險，通常也會降低輸送量。</li>
+  </ul>
+
+  <div class="limit">
+    <strong>1.0.0 的直接 I/O</strong>
+    <strong>啟用 Direct I/O（略過系統快取）</strong>與<strong>Direct I/O 門檻值</strong>會被設定對話框儲存，
+    但 1.0.0 傳輸引擎仍使用緩衝串流，沒有發出 <span class="path">FILE_FLAG_NO_BUFFERING</span> 讀取。
+    啟用這兩個欄位目前不會改變輸送量。<strong>Write-Through</strong>則確實套用於串流複製。
+  </div>
+
+  <h2>3.9 CPU 親和性</h2>
+  <p><strong>CPU 親和性</strong>位於傳輸分頁。選項有<strong>無</strong>（由系統排程）、<strong>讀寫綁定同一邏輯
+  核心</strong>與<strong>讀寫分派至不同邏輯核心</strong>。引擎會依此設定工作線程。小型筆記型電腦可減少執行緒
+  遷移開銷；桌上型電腦使用預設的<em>分派至不同核心</em>通常已足夠。除非針對特定工作負載調校，否則不建議更動。</p>
+</section>
+
+<!-- ============================== 4 ============================== -->
+<section class="chapter" id="ch4">
+  <h1><span class="n">4</span>過濾器</h1>
+
+  <p class="lead">過濾器決定哪些檔案會進入工作。它們在掃描來源樹時、複製任何東西之前評估，並套用於目前設定下
+  開始的每一個工作。</p>
+
+  <p>開啟<strong>選項 → 偏好設定… → 過濾器</strong>。此分頁有八個欄位與一個刪除選項。樣式以分號<em>或</em>
+  逗號分隔，會去除空白，並以不分大小寫方式比對<strong>檔名</strong>（不是完整路徑）。萬用字元只有
+  <span class="path">*</span>（任意長度）與 <span class="path">?</span>（一個字元）。</p>
+
+  <table>
+    <thead><tr><th style="width:31%">欄位</th><th>意義與預設值</th></tr></thead>
+    <tbody>
+      <tr><td><strong>包含檔案</strong></td><td>白名單。預設 <span class="path">*</span>（全部）。例如 <span class="path">*.jpg;*.png;*.doc*</span> 只複製這些名稱。</td></tr>
+      <tr><td><strong>排除檔案</strong></td><td>黑名單，先於白名單套用。預設：<span class="path">*.tmp;*.bak;~$*;Thumbs.db;desktop.ini;.DS_Store</span>。符合排除規則的檔案一律不複製，即使也符合包含規則。</td></tr>
+      <tr><td><strong>排除資料夾</strong></td><td>要剪除的資料夾名稱。預設：<span class="path">.git;.svn;node_modules;target;obj;bin;$RECYCLE.BIN;System Volume Information</span>。掃描器不會進入符合的資料夾，比逐一掃描再剔除檔案快得多。</td></tr>
+      <tr><td><strong>檔案大小下限 (KiB)</strong></td><td>略過小於此值的檔案。0 = 不設下限。界線包含在內：剛好等於下限的檔案會保留。</td></tr>
+      <tr><td><strong>檔案大小上限 (MiB)</strong></td><td>略過大於此值的檔案。0 = 不設上限。適合從檔案備份中排除 ISO、VHD 或影片檔。</td></tr>
+      <tr><td><strong>只複製在此日期或之後修改的檔案</strong></td><td>保留最後修改時間等於或晚於此日期的檔案。留空 = 不設下限。</td></tr>
+      <tr><td><strong>只複製在此日期或之前修改的檔案</strong></td><td>保留最後修改時間等於或早於此日期的檔案。留空 = 不設上限。</td></tr>
+      <tr><td><strong>啟用過濾器時不建立空資料夾</strong></td><td>過濾後，不要在目的端建立沒有任何選取檔案的空資料夾。預設關閉。</td></tr>
+      <tr><td><strong>啟用過濾器時仍嘗試刪除已清空的目錄</strong></td><td>刪除與同步清理時，即使過濾器生效，仍嘗試移除目錄。預設關閉；請謹慎使用。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4.1 日期格式</h2>
+  <p>日期欄接受 <span class="path">YYYY-MM-DD</span>（建議）、<span class="path">YYYY/MM/DD</span>、
+  <span class="path">YYYY.MM.DD</span>，或 Unix 秒數。留空表示「不設界線」。無法解析的值會被當成空白，而不是
+  讓整個工作失敗，因此輸入後請檢查欄位。比對使用檔案最後修改時間，不是建立時間。</p>
+
+  <h2>4.2 規則與優先順序</h2>
+  <ol>
+    <li>被排除的資料夾永遠不會進入，無論檔案規則怎麼寫，裡面的東西都不會被考慮。</li>
+    <li>被排除的檔名會略過，即使同時符合包含樣式。</li>
+    <li>大小與日期限制套用於檔案。</li>
+    <li>最後才檢查包含清單。包含清單為空，或只有一個 <span class="path">*</span>，就包含前面步驟留下的所有檔案。</li>
+  </ol>
+
+  <div class="note">
+    <strong>過濾器與列表篩選的分別</strong>
+    「設定 → 過濾器」改變實際複製的檔案；主視窗的 <span class="kbd">Ctrl+F</span> 只隱藏列表中的列。
+    若某檔案沒有被複製，請檢查設定中的過濾器；若只是看不到，請清除檢視篩選。
+  </div>
+
+  <h3>例子</h3>
+  <table class="compact">
+    <thead><tr><th style="width:42%">目標</th><th>包含 / 排除</th></tr></thead>
+    <tbody>
+      <tr><td>只複製照片</td><td>包含 <span class="path">*.jpg;*.jpeg;*.png;*.heic;*.cr3;*.arw</span>；排除 <span class="path">Thumbs.db</span>。</td></tr>
+      <tr><td>檔案，不要暫存檔</td><td>包含 <span class="path">*.docx;*.xlsx;*.pptx;*.pdf</span>；排除 <span class="path">~$*;*.tmp</span>。</td></tr>
+      <tr><td>原始碼樹，不要建置產物</td><td>排除資料夾 <span class="path">.git;node_modules;target;bin;obj</span>。</td></tr>
+      <tr><td>2026 年修改過的檔案</td><td>由 <span class="path">2026-01-01</span> 至 <span class="path">2026-12-31</span>。</td></tr>
+      <tr><td>備份不要留空資料夾</td><td>勾選<em>啟用過濾器時不建立空資料夾</em>。</td></tr>
+    </tbody>
+  </table>
+
+  <p>按<strong>儲存設定</strong>時，過濾器會隨其他設定一併儲存。它們不會按已註冊任務分開儲存；任務管理儲存的
+  任務只保留路徑、模式與時間（第 7 章）。</p>
+</section>
+
+<!-- ============================== 5 ============================== -->
+<section class="chapter" id="ch5">
+  <h1><span class="n">5</span>實體磁碟拓撲</h1>
+
+  <p class="lead">在兩個機械硬碟之間平行複製兩個檔案，會讓磁頭互相拉扯。若兩個檔案分別寫入不同磁碟，或寫入
+  SSD，就可以同時進行。SuperCopy 會問 Windows 每個磁碟槽背後是哪一顆實體磁碟，再據此選擇謹慎的序列複製或
+  平行管線。</p>
+
+  <h2>5.1 三種模式</h2>
+  <table>
+    <thead><tr><th style="width:20%">模式</th><th>行為</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Auto</strong></td><td>偵測來源與目的端的實體磁碟。若兩者共用同一顆機械硬碟，序列化為一個工作線程；若為不同磁碟，或共用磁碟回報為 SSD，則平行執行。UNC 路徑預設序列化。</td></tr>
+      <tr><td><strong>相同硬碟 (Same HDD)</strong></td><td>一律序列化，不理會偵測結果。適合 Auto 誤判 RAID 外接盒、USB 橋接器或虛擬磁碟的情況。</td></tr>
+      <tr><td><strong>不同硬碟 (Diff HDD)</strong></td><td>一律平行執行。適合兩顆獨立 SSD、RAID 對，或比本機磁碟更快的網路路徑。</td></tr>
+    </tbody>
+  </table>
+  <p>序列化不會改變結果，只改變排程：一次只串流一個檔案，避免同一顆磁碟同時在多處讀寫。工作執行時，狀態詳情行
+  會顯示 <strong>[Same HDD]</strong> 或 <strong>[Diff HDD]</strong>。</p>
+
+  <h2>5.2 永遠並行的磁碟槽</h2>
+  <p><strong>永遠以並行模式運行的磁碟槽</strong>是一串磁碟槽代號，例如 <span class="path">CE</span>。只要來源或
+  目的端路徑使用其中一個代號，該工作就跳過序列化。這是覆寫規則，優先於 Same HDD 與 Auto。</p>
+
+  <h2>5.3 手動磁碟群組</h2>
+  <p><strong>手動指定實體硬碟群組</strong>描述「Windows 看成不同磁碟區、但其實共用同一顆實體裝置」的代號。
+  格式是以逗號分隔群組，群組內的代號相連：<span class="path">CD,EF</span> 表示 C 與 D 同一組、E 與 F 另一組。
+  於是來源在 C、目的端在 D 時，會被視為同一顆磁碟。群組會先於硬體探測檢查，適合儲存陣列，以及無法查詢裝置編號的
+  磁碟槽。</p>
+
+  <h2>5.4 網路與 UNC 策略</h2>
+  <p><strong>網路磁碟機實體群組判定策略</strong>決定兩個 UNC 路徑何時算同一組儲存：</p>
+  <table class="compact">
+    <thead><tr><th style="width:32%">選項</th><th>視為同一組的條件</th></tr></thead>
+    <tbody>
+      <tr><td><strong>相同共享目錄 (Same UNC_share)</strong>（預設）</td><td>伺服器與共享名稱都相同：<span class="path">\\nas\media</span> 對 <span class="path">\\nas\media</span>。</td></tr>
+      <tr><td><strong>相同伺服器主機 (Same UNC_server)</strong></td><td>伺服器相同即可，共享名稱可以不同：<span class="path">\\nas\a</span> 對 <span class="path">\\nas\b</span>。</td></tr>
+      <tr><td><strong>所有網路路徑統一序列化 (All UNC_share)</strong></td><td>所有 UNC 路徑都視為同一組。適合全部網路流量都經過同一條慢速連線的情況。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>5.5 最大並行程序數</h2>
+  <p><strong>最大並行 SuperCopy 程序數</strong>與<strong>不等待其他正在運行的 SuperCopy 程序</strong>是為多執行
+  個體排程而保留的設定。1.0.0 不會強制執行：你可以啟動任意多個執行個體（受 Windows 限制）。請把這兩個欄位視為
+  保留欄位，不要依靠它們避免兩個工作同時壓垮同一顆磁碟。</p>
+
+  <h2>5.6 已偵測到的磁碟槽挑選器</h2>
+  <p>進階分頁會列出 Windows 目前回報的磁碟槽。每次開啟進階分頁都會重新掃描，按<strong>重新整理</strong>也會再掃描
+  一次；因此對話框開啟期間插入的 USB 隨身碟，或新掛載的網路磁碟，不需重啟程式就會出現。重新整理會保留目前的
+  選取。</p>
+  <p>每一行是精簡描述，例如：</p>
+  <div class="mono-block">C:  系統  (NTFS, 476 GB) · Disk 0 · SSD
+D:  資料  (NTFS, 1863 GB) · Disk 1 · HDD
+E:  備份  (exFAT, 931 GB) · Disk 2 · HDD · Removable</div>
+  <p>欄位依次為：磁碟槽代號、磁碟區標籤（或「無標籤」）、檔案系統與大小、Windows 能取得時的實體磁碟編號、
+  查詢成功時的 HDD/SSD，以及非固定磁碟的類型。媒體未就緒的代號會顯示 <span class="path">(未就緒 / not ready)</span>，
+  仍可選取。</p>
+  <ol class="steps">
+    <li>開啟<strong>設定 → 進階</strong>。</li>
+    <li>在<strong>已偵測到的磁碟槽</strong>清單選取一個或多個代號。清單支援多選。</li>
+    <li>按<strong>加入並行磁碟槽</strong>，把選取代號附加到「永遠並行」欄位。重複代號會忽略，原有順序保留。</li>
+    <li>按<strong>加入同一群組</strong>，把選取代號附加為「手動群組」欄位中的一個逗號分隔群組。群組內代號會排序，因此 <span class="path">DC</span> 與 <span class="path">CD</span> 代表同一組。</li>
+    <li>若分頁開啟後才插入磁碟，按<strong>重新整理</strong>。</li>
+    <li>按<strong>儲存設定</strong>。兩個文字欄仍可手動編輯，供進階情況使用。</li>
+  </ol>
+  <p>若沒有選取任何代號，對話框會顯示<em>請先在清單中選取至少一個磁碟槽。</em>，不會改變任何設定。</p>
+
+  <div class="note">
+    <strong>挑選器看不到的東西</strong>
+    硬體 RAID 控制器背後的磁碟槽，可能與另一個磁碟區回報相同裝置編號，或完全查不到。挑選器是方便工具，不是
+    測量儀器；判斷錯誤時，請改用兩個文字欄，或直接覆寫為 Same HDD / Diff HDD。
+  </div>
+</section>
+
+<!-- ============================== 6 ============================== -->
+<section class="chapter" id="ch6">
+  <h1><span class="n">6</span>遠端站點（FTP、FTPS、WebDAV）</h1>
+
+  <p class="lead">SuperCopy 可以把遠端伺服器當作來源或目的端。遠端傳輸仍然是一個工作：檔案列表、暫停、取消、
+  速度、剩餘時間與錯誤回報，行為都與本機複製相同。</p>
+
+  <h2>6.1 支援的協定</h2>
+  <table>
+    <thead><tr><th style="width:22%">協定</th><th style="width:15%">預設連接埠</th><th>說明</th></tr></thead>
+    <tbody>
+      <tr><td><strong>FTP</strong></td><td>21</td><td>一般 FTP。預設被動模式，可切換主動模式。二進位傳輸與 UTF-8 檔名。</td></tr>
+      <tr><td><strong>FTPS 顯式 (Explicit)</strong></td><td>21</td><td>先以 FTP 連線，再用 <span class="path">AUTH TLS</span> 升級。現代 NAS 的常用選擇。</td></tr>
+      <tr><td><strong>FTPS 隱式 (Implicit)</strong></td><td>990</td><td>連線後立即開始 TLS。部分較舊的設備必須使用此模式。</td></tr>
+      <tr><td><strong>SFTP</strong></td><td>22</td><td><strong>選單中有，但這個版本不提供。</strong>它需要完整的 SSH2 傳輸層，本版本未包含。對話框會如實說明並建議改用 FTPS 或 WebDAV。此項目也標示為 Pro。</td></tr>
+      <tr><td><strong>WebDAV</strong> <em>Pro</em></td><td>80</td><td>原生 WinHTTP 用戶端：PROPFIND、GET、PUT、MKCOL、DELETE、MOVE。</td></tr>
+      <tr><td><strong>WebDAVS</strong> <em>Pro</em></td><td>443</td><td>同一個 WebDAV 用戶端，經 HTTPS。</td></tr>
+    </tbody>
+  </table>
+  <p>切換協定時，連接埠欄會自動填入預設值，也可手動覆寫。若為 FTP 或 FTPS 輸入連接埠 22，對話框會警告 22 是
+  SSH 專用，並提示更正為 21 或 990。</p>
+
+  <h2>6.2 新增與使用站點</h2>
+  <ol class="steps">
+    <li>選擇<strong>檔案 → FTP / FTPS 遠端站點管理員…</strong>（<span class="kbd">Ctrl+R</span> 會以來源模式開啟），或按住 <strong>Shift</strong> 再按<strong>瀏覽…</strong>，以目的端模式開啟。</li>
+    <li>按<strong>新增站點</strong>，填入<strong>站點名稱</strong>、<strong>傳輸協定</strong>、<strong>主機位址</strong>、<strong>連接埠</strong>、<strong>使用者名稱</strong>、<strong>密碼</strong>與<strong>遠端路徑</strong>。</li>
+    <li>若伺服器允許匿名存取，勾選<strong>匿名登入 (anonymous)</strong>；使用者名稱會填入 <span class="path">anonymous</span>。</li>
+    <li>除非伺服器要求主動模式，否則保持勾選<strong>被動傳輸模式 (PASV)</strong>。被動模式是預設值，能穿過大多數 NAT 與防火牆。</li>
+    <li>使用 FTPS 時，勾選<strong>啟用 FTPS 加密 (TLS / SSL)</strong>；若伺服器使用自簽或私有憑證，再勾選<strong>接受自簽/不受信任憑證</strong>。</li>
+    <li>按<strong>連線並瀏覽</strong>測試設定並列出遠端資料夾；按<strong>儲存站點</strong>保留站點。</li>
+    <li>選取遠端路徑，按<strong>選取為來源 (Source)</strong>或<strong>選取為目標 (Target)</strong>。路徑會帶回主視窗，站點管理員關閉。</li>
+  </ol>
+
+  <table class="compact">
+    <thead><tr><th style="width:28%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><strong>站點名稱</strong></td><td>已儲存站點清單中的標籤。必填。</td></tr>
+      <tr><td><strong>傳輸協定</strong></td><td>FTP、FTPS 顯式、FTPS 隱式、SFTP、WebDAV 或 WebDAVS。會設定預設連接埠。</td></tr>
+      <tr><td><strong>主機位址 / 連接埠</strong></td><td>伺服器名稱或 IP，以及 TCP 連接埠。貼上的 <span class="path">ftp://user@host:21/</span> 會在連線前清理。</td></tr>
+      <tr><td><strong>使用者名稱 / 密碼</strong></td><td>登入憑證。匿名伺服器可留空密碼。</td></tr>
+      <tr><td><strong>遠端路徑</strong></td><td>伺服器上的起始目錄，例如 <span class="path">/volume1/backup</span>。留空表示登入目錄。</td></tr>
+      <tr><td><strong>被動傳輸模式</strong></td><td>勾選使用 PASV/EPSV；取消勾選則使用 PORT/EPRT 主動模式。</td></tr>
+      <tr><td><strong>啟用 FTPS</strong></td><td>要求 TLS。連接埠 990 使用隱式 TLS；連接埠 21 使用顯式 <span class="path">AUTH TLS</span>。</td></tr>
+      <tr><td><strong>接受自簽/不受信任憑證</strong></td><td>伺服器憑證為自簽、過期或由私有 CA 簽發時仍繼續。這會停用身分驗證；只對你信任的伺服器使用。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="figure">
+    <div class="diagram">
+      <div class="flow">
+        <div class="stack">
+          <div class="box accent"><h4>SuperCopy</h4><p>主視窗的來源清單 / 目標目錄</p></div>
+          <div class="box"><h4>已儲存站點</h4><p>名稱、協定、主機、連接埠、憑證、路徑</p></div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="stack">
+          <div class="box"><h4>ftp:// 或 ftps://</h4><p>FTP / FTPS 引擎（Schannel TLS）</p></div>
+          <div class="box"><h4>webdav:// 或 webdavs://</h4><p>原生 WinHTTP 用戶端（Pro）</p></div>
+          <div class="box"><h4>伺服器</h4><p>NAS、網站主機或 WebDAV 共享</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="figure-caption">圖 6-1：已儲存站點是一組有名字的連線設定。站點管理員把 URL 交回主視窗，
+    傳輸引擎再開啟連線。</div>
+  </div>
+
+  <h2>6.3 被動與主動模式</h2>
+  <p><strong>被動</strong>模式下，用戶端同時向伺服器開啟控制連線與資料連線。這是預設值，能穿過 NAT 與大多數
+  防火牆。<strong>主動</strong>模式則由伺服器回連你電腦上的連接埠；在區域網路可能較快，但防火牆沒有轉發該連接埠
+  時會失敗。若連線成功但目錄列表或傳輸停住，可嘗試切換此選項。</p>
+
+  <h2>6.4 憑證與信任</h2>
+  <p>FTPS 使用 Windows Schannel。只有當 Windows 信任憑證鏈，且憑證名稱符合你輸入的主機時，才會接受連線。自簽
+  憑證、私有 CA、過期憑證，或以 IP 位址而非憑證 DNS 名稱連線，通常都會失敗。引擎會印出具體的 TLS 診斷；修正方法
+  是改用正確的 DNS 名稱連線，或為該站點勾選<strong>接受自簽/不受信任憑證</strong>。</p>
+  <p>WebDAVS 使用 WinHTTP 的憑證驗證；站點儲存時若有勾選上述選項，同一個不受信任憑證開關也會套用到 WinHTTP
+  請求。</p>
+
+  <h2>6.5 進階設定對話框</h2>
+  <p><strong>⚙ 進階設定…</strong>會開啟 WinSCP 風格的對話框，分為四個類別。按<strong>確定</strong>把值套用到
+  目前編輯的站點，再按<strong>儲存站點</strong>永久保存。設定按站點儲存。</p>
+  <table>
+    <thead><tr><th style="width:26%">欄位</th><th>行為</th></tr></thead>
+    <tbody>
+      <tr><td><strong>使用被動傳輸模式</strong></td><td>與主表單的同一個開關。</td></tr>
+      <tr><td><strong>伺服器回應逾時 (秒)</strong></td><td>控制與資料連線的連線、讀取、寫入逾時。範圍 5–3600，預設 30。</td></tr>
+      <tr><td><strong>保持連線 (NOOP/PWD)</strong></td><td>在閒置的控制連線上定期傳送無害指令，避免 NAT 或防火牆切斷。間隔可設定（5–3600 秒）。</td></tr>
+      <tr><td><strong>IP 版本</strong></td><td>自動、僅 IPv4 或僅 IPv6。主機沒有所選家族的位址時會明確報錯。</td></tr>
+      <tr><td><strong>最低 / 最高 TLS 版本</strong></td><td>限制 Schannel 協定範圍，例如 TLS 1.2–1.3。舊設備無法協商預設值時使用。</td></tr>
+      <tr><td><strong>重複使用 TLS 工作階段</strong></td><td>保留欄位。值會儲存，但此版本尚未接上資料通道的工作階段恢復。</td></tr>
+      <tr><td><strong>接受自簽/不受信任憑證</strong></td><td>與主表單的同一個開關。</td></tr>
+      <tr><td><strong>檔案名稱字元編碼</strong></td><td>自動、UTF-8、ANSI 或 GBK/Big5。解碼 MLSD/LIST 文字時套用；連線時也會以 <span class="path">OPTS UTF8 ON</span> 向伺服器交涉。</td></tr>
+      <tr><td><strong>快取遠端目錄清單</strong></td><td>瀏覽同一資料夾時跳過多餘的 <span class="path">CWD</span> 指令。</td></tr>
+      <tr><td><strong>資料傳輸模式</strong></td><td>二進位（建議）或 ASCII 文字。二進位會送出 <span class="path">TYPE I</span>。</td></tr>
+      <tr><td><strong>傳輸緩衝區大小</strong></td><td>64 KB、256 KB、1 MB、4 MB 或 16 MB。用於上傳與下載迴圈。</td></tr>
+    </tbody>
+  </table>
+  <p>這些值不是裝飾：使用站點時，逾時會套用到 socket、保持連線會在控制連線執行、TLS 範圍會傳給 Schannel、
+  字元集會用於解碼列表、緩衝區大小會用於傳輸迴圈。唯一例外是<strong>重複使用 TLS 工作階段</strong>，此版本保留
+  未用。</p>
+
+  <h2>6.6 已儲存站點與安全性</h2>
+  <p>站點儲存在 <span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span>。密碼以 Windows 資料保護 API
+  （DPAPI）依目前使用者加密，不會以明文儲存；同一台電腦上的其他 Windows 帳戶無法解密。刪除站點會一併刪除其
+  儲存的憑證。</p>
+
+  <h2>6.7 不支援的項目</h2>
+  <ul>
+    <li><strong>SFTP</strong>——本版本沒有 SSH2 傳輸層。協定選單看得到它，是因為選單與後續版本共用，但選取後會
+    回傳明確訊息。請改用 FTPS 或 WebDAV/WebDAVS。</li>
+    <li><strong>遠端對遠端傳輸</strong>——直接從一個 FTP 伺服器複製到另一個（FTP → FTP、FTP → WebDAV 等）尚未
+    實作。請先下載到本機資料夾，再上傳。</li>
+    <li><strong>NFSv3 用戶端</strong>——沒有原生 NFS 用戶端。已掛載的 NFS 共享或 SMB UNC 路徑
+    （<span class="path">\\server\share</span>）會走一般 Windows 檔案 API；<span class="path">nfs://</span> URL
+    不支援。</li>
+  </ul>
+</section>
+
+<!-- ============================== 7 ============================== -->
+<section class="chapter" id="ch7">
+  <h1><span class="n">7</span>任務管理</h1>
+
+  <p class="lead">已註冊任務是一組有名字的來源／目的端配對，加上模式與每日時間。它是重複工作的方便工具，不是
+  背景服務：任務會在你載入後按動作按鈕時執行，或由 Windows 工作排程器啟動 SuperCopy 時執行。</p>
+
+  <h2>7.1 註冊任務</h2>
+  <ol class="steps">
+    <li>選擇<strong>任務管理 → 任務註冊 / 修改與刪除…</strong>（<span class="kbd">Ctrl+J</span>）。</li>
+    <li>輸入<strong>任務名稱</strong>。名稱會用於清單與排程任務。</li>
+    <li>填寫<strong>來源路徑</strong>與<strong>目的目錄</strong>，也可用<strong>檔案…</strong>與<strong>目錄…</strong>按鈕選取。多個來源可用分號分隔。</li>
+    <li>從清單選擇<strong>傳輸模式</strong>。與主視窗相同的十二種模式。</li>
+    <li>以 <strong>HH:MM</strong> 格式設定<strong>每日時間</strong>。此時間會傳給工作排程器；留空時使用 02:00。</li>
+    <li>按<strong>註冊 / 儲存任務</strong>。任務會出現在<strong>已註冊任務</strong>清單，並寫入 <span class="path">%APPDATA%\SuperCopy\jobs.json</span>。</li>
+  </ol>
+  <p><strong>載入到 SuperCopy</strong>會把所選任務的來源、目的端與模式填入主視窗。<strong>刪除任務</strong>會從清單
+  移除，並刪除其已註冊的排程任務。</p>
+
+  <div class="note">
+    <strong>任務儲存甚麼</strong>
+    名稱、來源、目的端、模式與每日時間。它不儲存包含／排除樣式、工作線程數或單次執行的選項覆寫；這些在任務執行時
+    取自目前的設定。若需要不同的過濾條件，請在開始任務前先修改「設定 → 過濾器」。
+  </div>
+
+  <h2>7.2 Windows 工作排程器</h2>
+  <p>有兩個不同指令，做的事情也不同：</p>
+  <table>
+    <thead><tr><th style="width:42%">指令</th><th>結果</th></tr></thead>
+    <tbody>
+      <tr><td><strong>任務管理 → Windows 工作排程器…</strong></td><td>開啟 Windows 工作排程器主控台（<span class="path">taskschd.msc</span>）。SuperCopy 不會從這個選單建立或修改任務，只是開啟主控台讓你檢查或手動變更。</td></tr>
+      <tr><td>任務管理對話框中的<strong>新增至工作排程器</strong></td><td>執行 <span class="path">schtasks.exe</span>，建立名為 <span class="path">SuperCopy_&lt;任務名稱&gt;</span> 的每日任務，在指定時間以 <span class="path">/job="&lt;任務名稱&gt;"</span> 啟動 SuperCopy。<strong>僅限專業版。</strong></td></tr>
+    </tbody>
+  </table>
+  <p>排程任務以建立它的帳戶執行。若任務需要提高權限，必須在工作排程器中自行設定「以最高權限執行」；SuperCopy
+  不會替你變更任務的安全性設定。</p>
+  <p><strong>1.0.0 的排程功能仍屬部分完成。</strong>任務確實會以已載入的任務啟動 SuperCopy，但一般檔案總管傳輸流程
+  仍會先詢問目的端，才開始複製。請檢查第一次排程執行的結果，暫時不要把它當成完全靜默的背景服務。</p>
+
+  <h2>7.3 檔案總管快顯功能表整合</h2>
+  <p>SuperCopy 可以把指令加入檔案、資料夾、資料夾背景與磁碟機的檔案總管右鍵選單。安裝範圍是目前使用者，位於
+  <span class="path">HKEY_CURRENT_USER\Software\Classes</span>，因此不需要系統管理員權限，也不會影響其他帳戶。</p>
+  <ul>
+    <li><strong>快速安裝：</strong><strong>選項 → 安裝檔案總管選單</strong>。會註冊標準的複製與移動指令。</li>
+    <li><strong>自訂安裝：</strong><strong>設定 → 整合</strong>可選擇複製、刪除、貼上指令、拖放複製與移動、自動關閉、系統匣行為與不覆蓋移動，然後按<strong>安裝右鍵選單整合</strong>。部分開關在 1.0.0 只會儲存而不會套用；下方說明會指出是哪些。</li>
+    <li><strong>移除：</strong><strong>選項 → 移除檔案總管選單</strong>，或整合分頁的<strong>解除右鍵選單整合</strong>。</li>
+  </ul>
+  <p>指令名稱為<strong>SuperCopy to…</strong>、<strong>SuperMove to…</strong>、<strong>SuperDelete</strong> 與
+  <strong>SuperPaste</strong>。Windows 11 會在<strong>顯示更多選項</strong>（傳統選單）下顯示，除非檔案總管設定
+  把它們放在頂層。新安裝的指令可能需要再按一次右鍵或重新啟動檔案總管才會出現。安裝程式也會建立名為
+  <span class="path">SuperCopy</span> 的<strong>傳送到</strong>捷徑。</p>
+  <p>在 1.0.0 中，<strong>複製</strong>與<strong>移動</strong>指令會如預期預載選取的路徑並開啟目的端提示；
+  <strong>刪除</strong>與<strong>貼上</strong>指令雖然會註冊，但不會完成動作：解析器只記下旗標，沒有套用。
+  刪除請回到主視窗操作，轉存請用「SuperCopy to…」。</p>
+
+  <div class="limit">
+    <strong>1.0.0 的刪除與貼上指令</strong>
+    貼上指令註冊時會帶 <span class="path">--paste --dest "&lt;資料夾&gt;"</span>，但解析器不處理這兩個參數；
+    它只會開啟 SuperCopy，不會設定目的端。刪除指令會帶 <span class="path">--delete</span>（可再加
+    <span class="path">--no-confirm-del</span>），但這些旗標只會被解析，不會套用，因此視窗不會切換到刪除模式。
+    這個版本真正可用的檔案總管指令是複製與移動。
+  </div>
+
+  <h2>7.4 拖放</h2>
+  <p>把檔案或資料夾拖到主視窗，會加入來源清單；把資料夾拖到<strong>目標目錄</strong>欄位，會設定目的端。兩個目標
+  刻意分開：拖到視窗上永遠不會悄悄覆蓋目的端。</p>
+  <p>當 SuperCopy 以系統管理員身分執行時，Windows 可能封鎖從一般權限檔案總管拖放過來的檔案。此時請改用
+  <strong>新增檔案</strong>或<strong>新增資料夾</strong>。</p>
+</section>
+
+<!-- ============================== 8 ============================== -->
+<section class="chapter" id="ch8">
+  <h1><span class="n">8</span>設定參考</h1>
+
+  <p class="lead">設定共有七個分頁：一般、傳輸、過濾器、檔案系統、行為、整合與進階。按<strong>儲存設定</strong>
+  後生效；沒有「套用」按鈕。<strong>取消</strong>會放棄變更，<strong>恢復預設值</strong>會把所有分頁的控制項
+  還原為預設值。對話框可調整大小，並會依螢幕 DPI 縮放。</p>
+
+  <p id="legend"><strong>†</strong> 表示該值會被對話框儲存，但 1.0.0 傳輸引擎尚未實際套用。這些控制項是為了
+  完整說明與日後相容而列出；目前不要以此建立工作流程。8.8 節會集中列出所有這類項目。</p>
+
+  <h2>8.1 一般</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>介面語言</td><td>英文、繁體中文（台灣）、繁體中文（香港）、簡體中文、日本語或 Deutsch。儲存後視窗、選單與工具提示會更新。</td></tr>
+      <tr><td>預設衝突處理</td><td>覆蓋、略過或自動重命名。作為每次執行「檔案已存在時」的初始值。</td></tr>
+      <tr><td>啟動時的預設模式</td><td>十二種模式之一；主視窗以此模式啟動。</td></tr>
+      <tr><td>速率使用 MB/s 取代 MiB/s 表示法</td><td>速度與大小使用十進位（1 MB = 1,000,000 位元組）而非二進位（1 MiB = 1,048,576 位元組）。</td></tr>
+      <tr><td>執行前確認</td><td>每次開始傳輸前顯示確認對話框。</td></tr>
+      <tr><td>按住 Ctrl 執行時顯示確認對話框</td><td>即使上一個選項關閉，按住 Ctrl 開始仍會強制顯示確認。</td></tr>
+      <tr><td>傳輸速率即時顯示方式</td><td>選擇速度讀數代表的內容。† 1.0.0 狀態列一律顯示總輸送量；來源／目的／雙向子選項只會儲存。</td></tr>
+      <tr><td>介面資訊更新頻率</td><td>介面重新整理進度的頻率（250、500 或 1000 毫秒）。</td></tr>
+      <tr><td>最小化時完成顯示氣泡通知</td><td>視窗最小化時，工作結束後在系統匣顯示氣泡通知。†</td></tr>
+      <tr><td>新增測試建立模式（實驗性/需重啟）</td><td>開發用實驗。† 請保持關閉。</td></tr>
+      <tr><td>主控台</td><td>為目前程式開啟診斷主控台，適合在網路傳輸失敗時查看協定追蹤。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.2 傳輸</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>工作線程 (0 = 自動)</td><td>平行複製檔案的工作線程數。自動使用邏輯 CPU 數，上限 32。免費版允許自動或最多 2 個手動工作線程；更高的手動值會提示啟用專業版。</td></tr>
+      <tr><td>緩衝區大小 (MiB)</td><td>串流區塊大小，1–64 MiB。I/O 單位非零時會被取代（預設即非零）。</td></tr>
+      <tr><td>小檔案閾值 (KiB)</td><td>不大於此值的檔案走單次呼叫快速路徑，僅限未開啟校驗的複製工作。0 表示停用。</td></tr>
+      <tr><td>單一 I/O 區塊 (MB)</td><td>非零時實際的串流區塊大小，1–64 MB，預設 2 MB。優先於緩衝區大小。</td></tr>
+      <tr><td>重疊 I/O 請求數 (OverLap Num)</td><td>FastCopy 對應的重疊請求數。† 此版本每個區塊只有一次同步讀取與寫入。</td></tr>
+      <tr><td>針對 SD 卡等抽取式磁碟停用重疊 I/O</td><td>重疊選項的抽取式媒體版本。†</td></tr>
+      <tr><td>重試次數</td><td>暫時性讀寫失敗後的額外嘗試次數，0–100，預設 3。</td></tr>
+      <tr><td>網絡逾時 (秒)</td><td>網路操作的時間上限，1–3600，預設 30。</td></tr>
+      <tr><td>啟用 Direct I/O（略過系統快取）</td><td>要求無緩衝 I/O。† 1.0.0 會儲存但不會套用。</td></tr>
+      <tr><td>Direct I/O 門檻值 (MiB)</td><td>啟用 Direct I/O 的檔案大小門檻。† 會儲存但不會套用。</td></tr>
+      <tr><td>啟用 Write-Through（直接寫入硬碟）</td><td>每次寫入都刷回裝置，而不是留在快取；套用於串流複製，通常較慢。</td></tr>
+      <tr><td>速度限制 (MB/s, 0 = 無限制)</td><td>在區塊之間加入延遲以限制速度。0 為無限制。</td></tr>
+      <tr><td>一律使用低優先權 I/O</td><td>降低工作線程的 CPU 優先權，讓前景程式保持順暢。</td></tr>
+      <tr><td>CPU 親和性</td><td>無、讀寫綁定同一邏輯核心，或讀寫分派至不同邏輯核心；會套用到工作線程。</td></tr>
+      <tr><td>複製後校驗 (SHA-256)</td><td>讀回每個副本並比對雜湊值。標籤是歷史名稱；實際演算法由下一個欄位決定。</td></tr>
+      <tr><td>校驗雜湊演算法</td><td>xxHash64、MD5、SHA-1、SHA-256、SHA-512、SHA3-256 或 SHA3-512。預設 xxHash64。</td></tr>
+      <tr><td>校驗模式</td><td>標準校驗（已實作）或嚴格實體比對。† 嚴格模式會儲存，但引擎尚未區分。</td></tr>
+      <tr><td>校驗失敗時處理方式</td><td>重新命名為 <span class="path">.sc_verify_err</span>、刪除目的端、把時間戳設為 1980-01-01，或不動作。</td></tr>
+      <tr><td>校驗完成前將時間戳設為 1980-01-01</td><td>尚未校驗的目的端檔案先標上 1980 日期，日後可辨識並重試。</td></tr>
+      <tr><td>1980 年標記檔案可直接接續校驗</td><td>允許從帶有 1980 標記的檔案接續校驗。</td></tr>
+      <tr><td>寫入校驗資訊附加資料流 (:sc_verify)</td><td>校驗成功後，把演算法與雜湊值寫入目的端的具名資料流。</td></tr>
+      <tr><td>未開啟校驗時仍於日誌記錄來源雜湊值</td><td>校驗關閉時仍為日誌計算來源雜湊值。†</td></tr>
+      <tr><td>傳輸速率計算包含校驗速度</td><td>把校驗讀取的位元組計入顯示的輸送量。</td></tr>
+      <tr><td>時間戳記比對容差 (毫秒)</td><td>比對時間戳記時允許的微小差異，0–3,600,000 毫秒，預設 0。</td></tr>
+      <tr><td>日光節約時間 (DST) 模式</td><td>永不允許、僅 FAT/exFAT 允許，或一律允許 60 分鐘的日光節約時間誤差。</td></tr>
+      <tr><td>時間戳記比對允許日光節約時間誤差 (60 分鐘)</td><td>啟用日光節約時間容差的快捷選項，與上方模式連動。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.3 過濾器</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>包含檔案</td><td>分號或逗號分隔的萬用字元白名單，預設 <span class="path">*</span>。</td></tr>
+      <tr><td>排除檔案</td><td>萬用字元黑名單，先於包含規則套用。預設為暫存與縮圖名稱。</td></tr>
+      <tr><td>排除資料夾</td><td>整個子樹跳過的資料夾名稱。預設為版本控制與建置資料夾。</td></tr>
+      <tr><td>檔案大小下限 (KiB, 0 = 無)</td><td>大小下限；0 停用。</td></tr>
+      <tr><td>檔案大小上限 (MiB, 0 = 無)</td><td>大小上限；0 停用。</td></tr>
+      <tr><td>只複製在此日期或之後修改的檔案</td><td>最後修改日期下限，格式 <span class="path">YYYY-MM-DD</span>。</td></tr>
+      <tr><td>只複製在此日期或之前修改的檔案</td><td>最後修改日期上限，格式 <span class="path">YYYY-MM-DD</span>。</td></tr>
+      <tr><td>啟用過濾器時不建立空資料夾</td><td>不建立沒有選取檔案的目的端資料夾。</td></tr>
+      <tr><td>啟用過濾器時仍嘗試刪除已清空的目錄</td><td>刪除／同步清理時，即使過濾器生效仍允許移除目錄。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.4 檔案系統</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>保留時間戳記 (建立/修改)</td><td>把來源的建立、存取與修改時間套用到副本。預設開啟。</td></tr>
+      <tr><td>保留檔案屬性</td><td>套用唯讀、隱藏、系統、封存等屬性。預設開啟。</td></tr>
+      <tr><td>強制覆蓋唯讀檔案</td><td>取代目的端前清除唯讀屬性，完成後還原。預設開啟。</td></tr>
+      <tr><td>保留 NTFS 備用資料流 (ADS)</td><td>複製具名資料流。預設關閉。</td></tr>
+      <tr><td>複製檔案存取控制列表 (ACL)</td><td>複製安全描述元。Pro。預設關閉；通常需要提高權限。</td></tr>
+      <tr><td>複製檔案所有者資訊</td><td>複製擁有者與主要群組。Pro。預設關閉；需要提高權限。</td></tr>
+      <tr><td>預先分配目的端磁碟空間 (減少碎片提升效能)</td><td>寫入前保留檔案大小。預設開啟。</td></tr>
+      <tr><td>符號連結 / 聯結點</td><td>略過、複製為連結或追蹤。† 1.0.0 引擎一律略過重新剖析點；選項會儲存但不會套用。</td></tr>
+      <tr><td>重現 NTFS 硬連結 (Reproduce Hardlink)</td><td>來源檔案共用 inode 時，在 NTFS 目的端重建硬連結關係。預設關閉。</td></tr>
+      <tr><td>複製/移動時允許共用寫入開啟</td><td>以允許其他程式讀寫的共用模式開啟目的端。預設關閉；可能讓其他程式看到寫到一半的檔案。</td></tr>
+      <tr><td>安全抹除 (刪除前先以 0x00 覆寫內容粉碎)</td><td>移動、刪除與同步清理時，先以零覆寫一次再刪除。預設關閉。</td></tr>
+      <tr><td>銷毀刪除時採用 NSA 3次覆寫標準</td><td>改用三次覆寫（隨機、補數、隨機），而非一次零覆寫。速度慢，適合敏感媒體。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.5 行為</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>視窗最小化至系統通知區</td><td>按最小化時隱藏到系統匣，而不是工作列。</td></tr>
+      <tr><td>關閉按鈕隱藏至通知區</td><td>按關閉時隱藏而不結束；執行中的工作會繼續。</td></tr>
+      <tr><td>傳輸完成或錯誤時顯示桌面通知</td><td>工作完成或失敗時顯示視覺通知。不使用音效。</td></tr>
+      <tr><td>傳輸完成後動作</td><td>不執行、顯示通知、使電腦睡眠，或關閉電腦。於佇列全部完成後執行。</td></tr>
+      <tr><td>移動前提示確認</td><td>移動開始前詢問，因為來源會被刪除。</td></tr>
+      <tr><td>同步刪除前提示確認</td><td>同步移除目的端多餘檔案前詢問。</td></tr>
+      <tr><td>逐檔移動 (每複製完成一檔立即刪除來源檔)</td><td>每個檔案安全寫入後立即刪除來源，不必等整個工作結束。可降低尖峰空間用量。</td></tr>
+      <tr><td>將 Move(Overwrite) 視為 Move(Size/Date)</td><td>目的端已符合大小／日期時跳過來源，不覆蓋。</td></tr>
+      <tr><td>逐檔移動時先校驗無誤後再刪除來源檔</td><td>移動時先校驗每個副本，再刪除來源。</td></tr>
+      <tr><td>同步模式在複製前先清理目的端孤立檔案</td><td>先刪除目的端多餘檔案，再複製新檔，提早釋放空間。</td></tr>
+      <tr><td>目的目錄與來源父目錄相同時自動重命名</td><td>來源與目的端資料夾相同時改用重新命名，避免檔案覆蓋自己。</td></tr>
+      <tr><td>傳輸進行期間阻止系統進入睡眠</td><td>工作執行時讓電腦保持清醒。預設開啟。</td></tr>
+      <tr><td>完成後執行自訂外部命令</td><td>工作完全成功後執行命令或指令碼。以隱藏視窗執行；結束碼不會顯示在介面。</td></tr>
+      <tr><td>WebHook 通知 URL</td><td>工作完成後向 URL 發出小型 JSON POST。適合 Slack、Discord、Teams 或 NAS 監控。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.6 整合</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>啟用</td><td>開啟或關閉檔案總管整合，並立即安裝／移除指令。</td></tr>
+      <tr><td>以管理員提權</td><td>以系統管理員權限重新開啟設定對話框，供需要登錄檔或原則權限的環境使用。</td></tr>
+      <tr><td>僅限目前使用者（說明）</td><td>指令寫入 HKEY_CURRENT_USER，此說明指出適用範圍。</td></tr>
+      <tr><td>右鍵選單：複製 / 刪除 / 貼上</td><td>在檔案、資料夾、背景與磁碟機選單顯示哪些指令。</td></tr>
+      <tr><td>右鍵選單：使用子選單</td><td>把指令收合到子選單。† 1.0.0 儲存但不會改變登錄檔配置。</td></tr>
+      <tr><td>拖放選單：複製 / 移動</td><td>加入拖放的複製與移動指令。</td></tr>
+      <tr><td>拖放選單：使用子選單</td><td>收合拖放指令。†</td></tr>
+      <tr><td>攔截 Windows 預設拖放</td><td>攔截 shell 預設拖放。†</td></tr>
+      <tr><td>每次拖放皆顯示確認</td><td>每次拖放都詢問。†</td></tr>
+      <tr><td>右鍵選單複製套用之模式</td><td>檔案總管複製指令使用的模式。† 目前安裝的指令使用預設複製模式。</td></tr>
+      <tr><td>右鍵傳輸完成且無錯誤時自動關閉</td><td>在指令加入 <span class="path">--auto-close</span>。† 1.0.0 會解析旗標，但不會關閉視窗。</td></tr>
+      <tr><td>右鍵選單刪除時不顯示確認視窗 (危險)</td><td>加入 <span class="path">--delete --no-confirm-del</span>。† 刪除指令與兩個旗標在 1.0.0 都不會套用。</td></tr>
+      <tr><td>複製(拖放) / 移動 / 貼上時不顯示確認視窗</td><td>抑制檔案總管操作的確認。†</td></tr>
+      <tr><td>在 Windows 11 隱藏於頂層選單</td><td>不把指令放在 Windows 11 頂層選單。†</td></tr>
+      <tr><td>「移動」使用「移動 (不覆蓋)」(Pro only)</td><td>以 <span class="path">--move-no-overwrite</span> 註冊移動指令。† 指令會開始移動，但 1.0.0 不會套用不覆蓋規則。</td></tr>
+      <tr><td>於系統匣背景靜默執行 (Run in tasktray)</td><td>在指令加入 <span class="path">--tray</span>。† 1.0.0 會解析旗標，但不會以最小化啟動。</td></tr>
+      <tr><td>安裝右鍵選單整合 / 解除右鍵選單整合</td><td>寫入或移除 HKCU 指令與傳送到捷徑；狀態行會報告目前是否已安裝。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.7 進階</h2>
+  <table class="tight">
+    <thead><tr><th style="width:36%">欄位</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>實體硬碟拓撲模式</td><td>Auto、相同硬碟 (Same HDD) 或不同硬碟 (Diff HDD)。見第 5 章。</td></tr>
+      <tr><td>永遠以並行模式運行的磁碟槽</td><td>其工作跳過同碟序列化的代號，例如 <span class="path">CE</span>。</td></tr>
+      <tr><td>手動指定實體硬碟群組</td><td>共用同一裝置的代號群組，例如 <span class="path">CD,EF</span>。</td></tr>
+      <tr><td>已偵測到的磁碟槽</td><td>目前代號的即時清單，含標籤、檔案系統、大小、實體磁碟與 HDD/SSD。進入分頁與按重新整理時重新掃描。</td></tr>
+      <tr><td>加入並行磁碟槽 / 加入同一群組 / 重新整理</td><td>把選取代號套用到上方兩個欄位，或重新列舉磁碟。見 5.6。</td></tr>
+      <tr><td>網路磁碟機實體群組判定策略</td><td>相同 UNC 共享、相同伺服器，或所有 UNC 路徑視為同一組。</td></tr>
+      <tr><td>最大並行 SuperCopy 程序數</td><td>預期的同時執行個體上限。† 1.0.0 不強制。</td></tr>
+      <tr><td>不等待其他正在運行的 SuperCopy 程序</td><td>預期的排程開關。† 不強制。</td></tr>
+      <tr><td>日誌記錄檔案路徑</td><td>附加傳輸摘要的位置。留空使用 <span class="path">%LOCALAPPDATA%\SuperCopy\logs\supercopy.log</span>。</td></tr>
+      <tr><td>開啟日誌資料夾</td><td>在檔案總管開啟日誌資料夾，必要時建立。</td></tr>
+      <tr><td>日誌詳細等級</td><td>會儲存 0–3 等級。† 1.0.0 每個完成工作固定寫入一行摘要。</td></tr>
+      <tr><td>將傳輸摘要寫入檔案記錄</td><td>啟用上述摘要行。預設開啟。</td></tr>
+      <tr><td>將錯誤寫入全域錯誤日誌 / ACL 失敗 / 具名資料流錯誤</td><td>另存錯誤日誌的開關。† 1.0.0 不會寫入獨立錯誤日誌。</td></tr>
+      <tr><td>歷史路徑下拉筆數上限</td><td>預期的路徑歷史清單長度。† 1.0.0 主視窗沒有 MRU 下拉清單。</td></tr>
+      <tr><td>主視窗保持最上層顯示</td><td>把視窗固定在其他視窗之上。也可從選項選單切換。</td></tr>
+      <tr><td>NonStop 模式（遇錯自動跳過不中斷）</td><td>預期的「永不因單一檔案失敗而停止」。† 引擎本來就會繼續處理其他檔案，不會中止佇列；此開關未被讀取。</td></tr>
+      <tr><td>開始傳輸前先預先掃描評估總量</td><td>預期的預先位元組統計，以提供準確剩餘時間。† 未使用；引擎在掃描時逐步得知大小。</td></tr>
+      <tr><td>傳輸期間暫時排除 Windows Defender 即時掃描（需管理員權限）</td><td>工作期間加入 Defender 程式排除，結束後移除。需要提高權限；否則無效。</td></tr>
+      <tr><td>目錄掃描：啟用快速遍歷模式 (Large fetch)</td><td>預期的快速目錄列舉。† 1.0.0 未使用。</td></tr>
+      <tr><td>軟體啟動時自動檢查新版本</td><td>啟動時在背景讀取更新資訊。離線失敗不會顯示。</td></tr>
+      <tr><td>更新來源 URL</td><td>覆寫更新清單位置。留空使用內建來源。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>8.8 已儲存但尚未生效的設定</h2>
+  <p>以下控制項會寫入 <span class="path">settings.json</span>，重啟後仍保留，但 1.0.0 引擎不會讀取。列出它們是為了
+  避免你花時間調校一個目前沒有作用的數值；這不是對未來版本的承諾。</p>
+  <table class="compact">
+    <thead><tr><th style="width:45%">控制項</th><th>1.0.0 的實際情況</th></tr></thead>
+    <tbody>
+      <tr><td>Direct I/O 與 Direct I/O 門檻值</td><td>沒有無緩衝 I/O；使用緩衝串流。</td></tr>
+      <tr><td>重疊 I/O 請求數與抽取式媒體變體</td><td>每個區塊一次同步讀取／寫入。</td></tr>
+      <tr><td>嚴格實體比對 (Perfect Verify)</td><td>一律使用標準校驗。</td></tr>
+      <tr><td>符號連結 / 聯結點策略</td><td>重新剖析點一律略過。</td></tr>
+      <tr><td>NonStop</td><td>佇列本來就會在逐檔失敗後繼續。</td></tr>
+      <tr><td>預先掃描評估總量</td><td>大小在掃描時得知，沒有獨立預掃描。</td></tr>
+      <tr><td>Large fetch</td><td>使用一般目錄列舉。</td></tr>
+      <tr><td>最大並行程序數與「不等待」</td><td>不限制也不協調執行個體。</td></tr>
+      <tr><td>日誌詳細等級</td><td>每個工作寫入一行摘要。</td></tr>
+      <tr><td>錯誤日誌、ACL 錯誤、AltStream 錯誤</td><td>沒有獨立錯誤日誌。</td></tr>
+      <tr><td>歷史路徑筆數</td><td>主視窗沒有 MRU 歷史清單。</td></tr>
+      <tr><td>傳輸速率顯示方式與三個速率核取方塊</td><td>顯示總輸送量。</td></tr>
+      <tr><td>最小化完成氣泡通知</td><td>完成通知依「顯示桌面通知」設定。</td></tr>
+      <tr><td>測試建立模式</td><td>沒有作用。</td></tr>
+      <tr><td>檔案總管刪除與貼上指令</td><td>會註冊，但旗標不會套用；真正可用的是複製與移動指令。</td></tr>
+      <tr><td><span class="path">--delete</span>、<span class="path">--no-confirm-del</span></td><td>會解析但不套用；視窗維持目前模式。</td></tr>
+      <tr><td><span class="path">--auto-close</span>、<span class="path">--tray</span></td><td>會解析但不套用；視窗仍會保持開啟並顯示。</td></tr>
+      <tr><td><span class="path">--move-no-overwrite</span></td><td>會開始移動，但不套用不覆蓋規則。</td></tr>
+      <tr><td>檔案總管子選單、攔截預設拖放、每次確認、不確認檔案總管操作、Win11 頂層開關、右鍵複製模式</td><td>登錄指令以標準配置與書面說明的命令列寫入。</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ============================== 9 ============================== -->
+<section class="chapter" id="ch9">
+  <h1><span class="n">9</span>授權</h1>
+
+  <p class="lead">SuperCopy 未啟用時以免費版執行。專業版金鑰可解鎖以下額外功能。金鑰只針對一部電腦發出，
+  並可離線使用。</p>
+
+  <h2>9.1 免費版與專業版</h2>
+  <table>
+    <thead><tr><th style="width:38%">功能</th><th style="width:12%">免費版</th><th>專業版</th></tr></thead>
+    <tbody>
+      <tr><td>本機複製、移動、刪除、同步、校驗</td><td>有</td><td>有</td></tr>
+      <tr><td>過濾器、衝突策略、中繼資料、校驗</td><td>有</td><td>有</td></tr>
+      <tr><td>FTP 與 FTPS（顯式及隱式）</td><td>有</td><td>有</td></tr>
+      <tr><td>WebDAV 與 WebDAVS</td><td>無</td><td>有</td></tr>
+      <tr><td>工作線程</td><td>自動，或最多 2 個手動</td><td>最多 32 個手動</td></tr>
+      <tr><td>NTFS ACL 與擁有者保留</td><td>無</td><td>有</td></tr>
+      <tr><td>從任務管理建立 Windows 排程任務</td><td>無</td><td>有</td></tr>
+      <tr><td>SFTP</td><td>無</td><td>選單有，但此版本未包含</td></tr>
+      <tr><td>檔案總管整合、任務、免安裝使用</td><td>有</td><td>有</td></tr>
+    </tbody>
+  </table>
+  <p>「免費版」是完整的複製與移動工具，不是有時間或檔案數限制的試用版。選取受限制的控制項時會出現專業版提示；
+  你可以關閉提示，繼續以免費版行為操作。</p>
+
+  <h2>9.2 離線、機器鎖定金鑰</h2>
+  <p>此版本使用離線金鑰：沒有帳戶、沒有電郵欄位、沒有啟用伺服器。程式以穩定的硬體與系統識別碼（系統磁碟區
+  序號與 Windows Machine GUID）推導出<strong>本機識別碼</strong>，格式為
+  <span class="path">SC-XXXX-XXXX-XXXX-XXXX</span>。授權金鑰以密碼學簽章綁定該識別碼，格式為
+  <span class="path">SCPRO-XXXX-XXXX-XXXX-XXXX-XXXX</span>。</p>
+  <p>由於金鑰綁定識別碼，不能複製到另一台電腦。為某部機器發出的金鑰在另一部機器上會以
+  <em>Invalid License Key for this Machine ID.</em> 拒絕。若重裝 Windows、更換系統磁碟區，或重設 Machine GUID，
+  識別碼就會改變，需要重新取得金鑰。請把金鑰與購買記錄一併保存。</p>
+
+  <h2>9.3 啟用專業版</h2>
+  <ol class="steps">
+    <li>選擇<strong>說明 → 專業版註冊授權</strong>（或按 <span class="kbd">Ctrl+L</span>）。對話框會顯示目前版本與<strong>本機識別碼（硬體鎖定）</strong>欄位。</li>
+    <li>按<strong>複製識別碼</strong>，把識別碼放入剪貼簿。</li>
+    <li>把識別碼交給向你提供 SuperCopy 的供應商或經銷商，取得對應金鑰。本手冊刻意不包含金鑰產生流程。</li>
+    <li>把金鑰貼到<strong>授權金鑰</strong>欄位。</li>
+    <li>按<strong>啟用專業版</strong>。有效金鑰會把狀態改為<em>專業版已成功啟動</em>，並顯示授權版本名稱。</li>
+    <li>關閉對話框。標題列會變成 <strong>SuperCopy Pro [Activated]</strong>，金鑰會儲存在 <span class="path">%APPDATA%\SuperCopy\settings.json</span>。</li>
+  </ol>
+  <p>啟用即時生效，不需重啟。若對話框回報金鑰無效，請確認金鑰屬於目前顯示的識別碼、字元沒有缺漏，且未被剪貼簿
+  或訊息截斷。狀態行會附加具體原因，例如機器不符或格式錯誤。</p>
+
+  <h2>9.4 搬到另一台電腦</h2>
+  <p>專業版金鑰不能靠編輯 <span class="path">settings.json</span> 轉移。在新電腦開啟<strong>說明 → 專業版註冊
+  授權</strong>，複製新的本機識別碼，再取得對應金鑰。舊金鑰仍可在舊電腦使用，但不能攜帶到新機。</p>
+
+  <h2>9.5 日後功能</h2>
+  <p>選擇性的線上啟用流程——以授權電郵或訂單編號向伺服器查核，並在線上交付或確認金鑰——已有規劃，但
+  <strong>不屬於 1.0.0</strong>。此版本沒有電郵欄位、沒有帳戶、沒有伺服器端點，也不承諾該模式的日期。上述離線
+  流程就是這個版本完整的授權方式；在線上模式推出前，啟用完全不需要網路連線。</p>
+
+  <div class="note">
+    <strong>本機識別碼的隱私</strong>
+    識別碼在本機推導，正常使用時不會傳送到任何地方，只會出現在註冊對話框。選擇性的更新檢查會連線到更新來源，
+    但不會傳送本機識別碼或授權金鑰。
+  </div>
+</section>
+
+<!-- ============================== 10 ============================== -->
+<section class="chapter" id="ch10">
+  <h1><span class="n">10</span>命令列</h1>
+
+  <p class="lead">可攜版執行檔接受一組精簡而穩定的參數，主要供檔案總管整合、排程任務與診斷使用。選項區分大小寫；
+  只有下表註明的地方才接受斜線或雙連字號兩種寫法。</p>
+
+  <h2>10.1 接受的參數與 1.0.0 行為</h2>
+  <table class="tight">
+    <thead><tr><th style="width:27%">參數</th><th style="width:20%">引數</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">--sources</span></td><td>一個或多個路徑</td><td>預先載入來源清單。後面每個不以 <span class="path">--</span> 開頭的引數都會被當成路徑，因此其他選項請放在整段之前或之後。</td></tr>
+      <tr><td><span class="path">--move</span></td><td>無</td><td>預載來源改用移動，而非複製。</td></tr>
+      <tr><td><span class="path">--move-no-overwrite</span></td><td>無</td><td>會解析並開始移動，但 1.0.0 不套用不覆蓋規則；仍使用目前的「檔案已存在時」策略。</td></tr>
+      <tr><td><span class="path">--delete</span></td><td>無</td><td>1.0.0 會解析但不套用；預載來源維持目前的複製／移動模式。</td></tr>
+      <tr><td><span class="path">--no-confirm-del</span></td><td>無</td><td>1.0.0 會解析但不套用（只對未接上的刪除路徑有意義）。</td></tr>
+      <tr><td><span class="path">--auto-close</span></td><td>無</td><td>1.0.0 會解析但不套用；工作結束後視窗仍會保持開啟。</td></tr>
+      <tr><td><span class="path">--tray</span></td><td>無</td><td>1.0.0 會解析但不套用；視窗仍會正常開啟。</td></tr>
+      <tr><td><span class="path">/job=&lt;名稱&gt;</span>、<span class="path">--job=&lt;名稱&gt;</span>、<span class="path">--job &lt;名稱&gt;</span></td><td>任務名稱</td><td>載入已註冊任務的來源、目的端與模式。工作排程器使用此形式。</td></tr>
+      <tr><td><span class="path">--install</span></td><td>無</td><td>把執行檔複製到 <span class="path">%LOCALAPPDATA%\Programs\SuperCopy</span>，安裝檔案總管選單，然後結束。</td></tr>
+      <tr><td><span class="path">--uninstall</span></td><td>無</td><td>移除檔案總管選單並刪除上述安裝資料夾，然後結束。不會刪除設定與日誌。</td></tr>
+      <tr><td><span class="path">--install-shell</span></td><td>無</td><td>隱藏維護入口：只安裝檔案總管指令。成功結束碼 0，失敗 1。</td></tr>
+      <tr><td><span class="path">--uninstall-shell</span></td><td>無</td><td>隱藏維護入口：只移除檔案總管指令。</td></tr>
+      <tr><td><span class="path">--selftest</span>、<span class="path">--self-test</span></td><td>無</td><td>執行無介面渲染／複製自我測試後結束。供診斷使用，不供日常操作。</td></tr>
+      <tr><td><span class="path">--copy-src</span></td><td>路徑</td><td>自我測試的複製來源，與 <span class="path">--selftest</span> 合用。</td></tr>
+      <tr><td><span class="path">--copy-dst</span></td><td>路徑</td><td>自我測試的複製目的端，與 <span class="path">--selftest</span> 合用。</td></tr>
+      <tr><td><span class="path">--settings-dialog</span></td><td>無</td><td>隱藏驗證參數：啟動時開啟設定。</td></tr>
+      <tr><td><span class="path">--fail-render</span></td><td>無</td><td>隱藏開發參數：與 <span class="path">--selftest</span> 合用，證明自我測試能回報失敗。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>10.2 例子</h2>
+  <div class="mono-block">SuperCopy.exe --sources "D:\相片" "D:\文件" --move
+SuperCopy.exe --sources "\\nas\media\2025" --move
+SuperCopy.exe /job="DailyBackup"
+SuperCopy.exe --selftest --copy-src "D:\test-src" --copy-dst "D:\test-dst"</div>
+  <p>含空白的路徑必須加上引號。在 PowerShell 中，若執行檔路徑本身有引號，必須使用呼叫運算子
+  <span class="path">&amp;</span>：</p>
+  <div class="mono-block">&amp; "C:\Tools\SuperCopy\SuperCopy.exe" --sources "D:\相片" --move</div>
+  <p>結束碼 0 表示程式正常完成。非零表示視窗無法建立、關閉／渲染失敗，或自我測試失敗。正常複製即使有逐檔錯誤，
+  仍會以 0 結束；錯誤會顯示在視窗與日誌中，因為程式本身已完成。</p>
+
+  <h2>10.3 檔案總管整合寫入的參數</h2>
+  <p>檔案總管指令與提高權限命令會寫入以下引數。列出它們是為了避免指令碼作者把它們誤當成公開支援的參數。</p>
+  <table class="compact">
+    <thead><tr><th style="width:26%">引數</th><th>寫入者</th><th>1.0.0 的狀態</th></tr></thead>
+    <tbody>
+      <tr><td><span class="path">--paste</span></td><td>SuperPaste 指令</td><td>未解析。指令只會開啟視窗，不會執行貼上。</td></tr>
+      <tr><td><span class="path">--dest "&lt;資料夾&gt;"</span></td><td>SuperPaste 指令；提高權限重新啟動</td><td>未解析。請改用 <span class="path">--sources</span>，並在視窗中設定目的端。</td></tr>
+    </tbody>
+  </table>
+  <p>檔案總管的複製、移動與刪除指令使用受支援的參數，能正常運作；貼上不能，這是此版本的已知缺口。</p>
+</section>
+
+<!-- ============================== 11 ============================== -->
+<section class="chapter" id="ch11">
+  <h1><span class="n">11</span>疑難排解</h1>
+
+  <p class="lead">大多數失敗都離不開五類：權限、路徑、網路路由、憑證，或過濾器把所有東西都排除了。下表引用程式
+  實際會顯示的文字，並給出最可靠的最短修正。</p>
+
+  <table class="tight">
+    <thead><tr><th style="width:31%">訊息或徵狀</th><th style="width:27%">可能原因</th><th>處理方法</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Settings could not be saved.</strong><br><span class="small">並附有「settings could not be written: run SuperCopy normally, not from a restricted/sandboxed shell, or delete %APPDATA%\\SuperCopy\\settings.json so it is re-created」</span></td><td>設定檔資料夾唯讀、檔案由先前的提高權限執行建立而擁有者為系統管理員，或程式在受限 shell 中執行。</td><td>關閉提高權限的執行個體，以一般方式執行後再儲存。若仍失敗，刪除 <span class="path">%APPDATA%\SuperCopy\settings.json</span> 並重啟；設定會回到預設值。</td></tr>
+      <tr><td><strong>Tray icon unavailable</strong></td><td>檔案總管未執行、通知區被原則停用，或 shell 正在重新啟動。</td><td>複製仍可運作。重新啟動檔案總管，或登出再登入。圖示回來前不要依賴最小化到系統匣。</td></tr>
+      <tr><td><strong>Access is denied.</strong>（存取被拒，Win32 5）</td><td>帳戶沒有來源讀取權或目的端寫入權，或檔案被其他程式鎖定。</td><td>關閉佔用檔案的程式；受保護資料夾可提高權限執行；檢查目的端資料夾安全性。若為唯讀目的端，見下一列。</td></tr>
+      <tr><td>目的端檔案無法覆蓋，它是唯讀的</td><td>目的端有唯讀屬性，且<em>強制覆蓋唯讀檔案</em>已關閉。</td><td>在<strong>設定 → 檔案系統</strong>開啟該選項，或在檔案總管清除唯讀屬性後重試。</td></tr>
+      <tr><td><strong>The filename or extension is too long.</strong>（檔名或副檔名太長，Win32 206）</td><td>即使加上 <span class="path">\\?\</span> 前置詞，完整路徑仍超過延伸長度上限。</td><td>縮短目的端資料夾或檔名。SuperCopy 會自動為長路徑加前置詞，但超過 Windows 上限的路徑任何程式都開不了。</td></tr>
+      <tr><td><strong>Checksum mismatch (SHA-256): source and destination differ</strong></td><td>副本在傳輸或磁碟上被改變：線材故障、壞軌、防毒軟體干擾，或網路寫入未真正到達伺服器。</td><td>只對失敗檔案重跑。更換線材／連接埠、啟用 <em>Write-Through</em>、測試目的端磁碟。若來源本身有問題，通常會先出現讀取錯誤。</td></tr>
+      <tr><td><strong>Size mismatch: source is X bytes, destination is Y bytes</strong></td><td>目的端被截斷：磁碟已滿、寫入中斷，或過濾器／代理程式改變了檔案。</td><td>清出目的端空間後重跑。<em>預先配置目的端磁碟空間</em>可在寫入前發現磁碟已滿。</td></tr>
+      <tr><td><strong>Checksum verification could not be completed: …</strong></td><td>目的端無法讀回（權限、連線中斷、抽取式媒體被拔除）。</td><td>重新連接媒體、確認檔案存在後再校驗。查看附加的 Win32 訊息以確定原因。</td></tr>
+      <tr><td><strong>連線逾時 (Winsock: 10060 / WSAETIMEDOUT)</strong></td><td>無法到達 FTP 伺服器、防火牆丟棄、NAS 休眠，或連接埠錯誤。</td><td>Ping 主機、確認連接埠（21、990、80 或 443）、檢查 VPN／防火牆後重試。若使用主動模式，改用被動模式。</td></tr>
+      <tr><td><strong>連線被拒絕 (Winsock: 10061 / WSAECONNREFUSED)</strong></td><td>該連接埠沒有服務在監聽，或服務綁定在其他介面。</td><td>確認 FTP/WebDAV 服務已啟動且連接埠正確。連接埠 22 是 SSH，不是 FTP。</td></tr>
+      <tr><td><strong>TLS 憑證根授權單位不受信任 (0x80090325 / SEC_E_UNTRUSTED_ROOT)</strong></td><td>伺服器使用自簽憑證，或 Windows 不信任的私有 CA。</td><td>為該站點勾選<strong>接受自簽/不受信任憑證</strong>，或把 CA 憑證安裝到 Windows。實驗室以外的環境應使用正式憑證。</td></tr>
+      <tr><td><strong>TLS 伺服器主機名稱不符 (0x80090322 / SEC_E_WRONG_PRINCIPAL)</strong></td><td>你以 IP 位址連線，但憑證上的名稱是 DNS 主機名稱。</td><td>改用憑證的 DNS 名稱，或為該站點接受不受信任憑證。</td></tr>
+      <tr><td><strong>FTPS 錯誤：伺服器拒絕 AUTH TLS/SSL</strong></td><td>要求顯式 TLS，但伺服器只支援一般 FTP 或隱式 FTPS。</td><td>若伺服器要求，改用 FTPS 隱式（連接埠 990）；只有在網路可信時才改用一般 FTP。</td></tr>
+      <tr><td><strong>SFTP 需要完整 SSH2 傳輸層，此版本未包含…</strong></td><td>SFTP 出現在協定選單，但此版本沒有實作。</td><td>改用 FTPS（顯式，連接埠 21）、WebDAV 或 WebDAVS。這不是設定問題，無法靠調參數修正。</td></tr>
+      <tr><td><strong>【Pro 專屬功能】…需要 SuperCopy Pro 授權</strong></td><td>在沒有有效金鑰時使用專業版協定或工作排程器註冊。</td><td>啟用專業版（第 9 章），或在免費版使用 FTP/FTPS 與手動任務。</td></tr>
+      <tr><td><strong>Engine could not start</strong></td><td>引擎無法建立：目的端無效、沒有選取項目，或資源失敗。</td><td>確認至少選取一個項目且目的端有效。清除清單後重新加入；若持續發生，重啟程式。</td></tr>
+      <tr><td><strong>Nothing to copy: the selected items no longer exist or were excluded by filters.</strong></td><td>所有項目自加入後已被刪除／移動，或「過濾器」分頁把它們全部排除。</td><td>清除檢視篩選（<span class="kbd">Esc</span>）、檢查<strong>設定 → 過濾器</strong>，再重新加入來源。</td></tr>
+      <tr><td><strong>Source and destination refer to the same file</strong></td><td>目的端解析後就是來源本身。</td><td>選擇不同的目的端資料夾。若要在原地更新，先複製到暫存位置再取代。</td></tr>
+      <tr><td><strong>Disk is full</strong></td><td>目前檔案或預先配置沒有足夠空間。</td><td>清出空間，或關閉預先配置讓小檔案先複製。同步模式可先刪除多餘檔案以提早釋放空間。</td></tr>
+      <tr><td><strong>Scheduler error: schtasks failed: …</strong></td><td>工作排程器拒絕工作：權限不足、服務停用，或同名工作已有不同的安全性設定。</td><td>開啟<strong>任務管理 → Windows 工作排程器…</strong>檢查。以應擁有該工作的帳戶執行 SuperCopy；需要專業版。</td></tr>
+      <tr><td><strong>The Explorer menu could not be installed.</strong></td><td>HKCU 登錄機碼無法寫入，通常是原則或安全軟體阻擋。</td><td>在一般（非沙箱）工作階段重試；請系統管理員確認是否封鎖 shell 指令。程式其他功能不受影響。</td></tr>
+      <tr><td><strong>WebDAV: … 401 / 403 / 404 / 507</strong></td><td>憑證錯誤、沒有集合權限、路徑錯誤，或伺服器空間不足。</td><td>在站點修正憑證或路徑、建立父集合、清出伺服器空間。訊息中會包含 HTTP 狀態碼。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="tip">
+    <strong>取得更清楚的診斷</strong>
+    重現遠端失敗前，先開啟<strong>設定 → 一般 → 主控台</strong>。主控台會印出 FTP 對話與 TLS 錯誤碼。本機失敗
+    時，狀態詳情行一定有第一個 Win32 訊息；日誌中的傳輸摘要則有數量統計。
+  </div>
+</section>
+
+<!-- ============================== 12 ============================== -->
+<section class="chapter" id="ch12">
+  <h1><span class="n">12</span>鍵盤與協助工具</h1>
+
+  <p class="lead">主視窗與所有對話框都可以不用滑鼠操作。從鍵盤到達的焦點一定有可見提示，Tab 順序依視覺順序排列。</p>
+
+  <h2>12.1 主視窗快速鍵</h2>
+  <table class="compact">
+    <thead><tr><th style="width:26%">按鍵</th><th>動作</th></tr></thead>
+    <tbody>
+      <tr><td><span class="kbd">Tab</span> / <span class="kbd">Shift+Tab</span></td><td>在目前可見的控制項之間移動焦點。</td></tr>
+      <tr><td><span class="kbd">Space</span> / <span class="kbd">Enter</span></td><td>啟動目前焦點所在的按鈕、核取方塊或模式。</td></tr>
+      <tr><td><span class="kbd">↑</span> <span class="kbd">↓</span> <span class="kbd">Home</span> <span class="kbd">End</span> <span class="kbd">PgUp</span> <span class="kbd">PgDn</span></td><td>在檔案列表中移動焦點列；加 <span class="kbd">Shift</span> 可延伸選取。</td></tr>
+      <tr><td><span class="kbd">Ctrl+O</span></td><td>新增檔案。</td></tr>
+      <tr><td><span class="kbd">Ctrl+Shift+O</span></td><td>新增資料夾。</td></tr>
+      <tr><td><span class="kbd">Ctrl+,</span></td><td>開啟設定。</td></tr>
+      <tr><td><span class="kbd">Ctrl+F</span></td><td>篩選檔案列表。</td></tr>
+      <tr><td><span class="kbd">Ctrl+W</span></td><td>交換來源與目的端。</td></tr>
+      <tr><td><span class="kbd">Ctrl+Z</span> / <span class="kbd">Ctrl+Y</span></td><td>復原／重做清單編輯，例如加入或清除。</td></tr>
+      <tr><td><span class="kbd">Ctrl+A</span></td><td>選取所有列。</td></tr>
+      <tr><td><span class="kbd">Ctrl+C</span> / <span class="kbd">Ctrl+X</span> / <span class="kbd">Ctrl+V</span></td><td>在清單中複製、剪下或貼上路徑。</td></tr>
+      <tr><td><span class="kbd">Ctrl+D</span></td><td>清除清單。</td></tr>
+      <tr><td><span class="kbd">Ctrl+J</span></td><td>開啟任務管理。</td></tr>
+      <tr><td><span class="kbd">Ctrl+R</span></td><td>以來源模式開啟遠端站點管理員。</td></tr>
+      <tr><td><span class="kbd">Ctrl+L</span></td><td>開啟專業版註冊授權。</td></tr>
+      <tr><td><span class="kbd">Ctrl+T</span></td><td>開啟字型與排版設定。</td></tr>
+      <tr><td><span class="kbd">F1</span></td><td>關於 SuperCopy。</td></tr>
+      <tr><td><span class="kbd">F5</span> / <span class="kbd">F6</span></td><td>開始複製／開始移動。</td></tr>
+      <tr><td><span class="kbd">Space</span>（執行中）</td><td>暫停或繼續工作。</td></tr>
+      <tr><td><span class="kbd">Delete</span></td><td>從清單移除選取的列。</td></tr>
+      <tr><td><span class="kbd">Esc</span></td><td>清除檢視篩選。不會取消執行中的複製。</td></tr>
+      <tr><td><span class="kbd">Alt+F4</span></td><td>結束。若有工作執行中，會先顯示關閉保護對話框。</td></tr>
+    </tbody>
+  </table>
+
+  <h2>12.2 Tab 順序與焦點</h2>
+  <p>焦點順序由當下可見的控制項組成，因此停用的目的端或空清單會被跳過。正常順序是：新增檔案 → 新增資料夾 →
+  移除 → 清除 → 來源 → 交換 → 目標目錄 → 瀏覽 → 複製／移動 → 存在策略 → 驗證 → 時間戳記 → 屬性 → ACL →
+  工作線程 −／+ → 檔案列表 → 動作按鈕。清單為空時，空狀態的新增檔案／新增資料夾按鈕會取代列表成為焦點站。</p>
+  <p>以鍵盤到達的控制項會顯示雙色焦點框。列表的焦點列與選取列分開，因此可以移動焦點而不改變選取。目的端欄位
+  無效時會顯示危險框，該框與焦點框保持可區分。</p>
+
+  <h2>12.3 對話框</h2>
+  <ul>
+    <li><span class="kbd">Tab</span>／<span class="kbd">Shift+Tab</span> 在對話框控制項之間移動。</li>
+    <li><span class="kbd">Enter</span> 啟動預設按鈕（儲存、確定，或非破壞性選項）。</li>
+    <li><span class="kbd">Esc</span> 取消對話框，但沒有取消動作的對話框除外。</li>
+    <li>方向鍵切換下拉選單值；<span class="kbd">Home</span>／<span class="kbd">End</span> 跳到第一／最後一項。</li>
+    <li>關閉保護對話框的預設選項是非破壞性的，誤按 <span class="kbd">Enter</span> 不會取消工作。</li>
+  </ul>
+
+  <h2>12.4 高對比與減少動畫</h2>
+  <p>Windows 高對比主題啟用時，主視窗與設定對話框會把顏色對應到系統調色盤，邊框與焦點框仍然可見。介面不單靠
+  顏色區分選取列，還會畫出焦點框與狀態條。若 Windows 回報用戶端區域動畫已停用，進度填色與其他動畫會直接切換，
+  不做漸變。</p>
+
+  <h2>12.5 每螢幕 DPI</h2>
+  <p>應用程式資訊清單宣告 Per-Monitor V2 DPI 感知，並為較舊 Windows 提供每螢幕後援。主視窗移到不同縮放比例的
+  螢幕時會重新套用 DPI；設定對話框也會處理 DPI 變更。文字與控制項以裝置無關像素配置，125%、150% 與 200% 縮放
+  都保持可讀。視窗有最小尺寸，並會重新排列目的端、動作與狀態列，讓它們在小工作區仍留在畫面上。</p>
+
+  <h2>12.6 螢幕閱讀器</h2>
+  <p>主視窗的按鈕是原生 Win32 控制項，透過標準視窗訊息曝露。設定對話框是混合式：頁面自訂繪製，欄位是原生
+  控制項。此版本的標籤是相鄰的靜態文字，並未以程式方式與每個編輯框關聯，因此螢幕閱讀器可能把編輯框讀成沒有名稱。
+  鍵盤焦點與可見標籤仍可辨識欄位。這個限制如實記錄，不以含糊文字掩蓋；若必須使用螢幕閱讀器，請同時依靠 Tab 順序
+  與可見標籤。</p>
+
+  <h2>12.7 無音效</h2>
+  <p>SuperCopy 從不使用音效提示或通知。所有警告都是視覺的：對話框、狀態行、列狀態或系統匣氣泡。這是為了共用與
+  無障礙環境而刻意設計。</p>
+</section>
+
+<!-- ============================== 13 ============================== -->
+<section class="chapter" id="ch13">
+  <h1><span class="n">13</span>常見問題</h1>
+
+  <div class="faq-q">SuperCopy 免費嗎？</div>
+  <p class="faq-a">免費版已是完整的複製／移動／刪除／校驗工具，包含 FTP/FTPS 與過濾器。專業版加入 WebDAV、
+  超過兩個手動工作線程、ACL／擁有者保留，以及建立排程任務。詳見第 9 章。</p>
+
+  <div class="faq-q">需要安裝任何東西嗎？</div>
+  <p class="faq-a">不需要。從任何資料夾執行 <span class="path">SuperCopy.exe</span> 即可。選擇性的
+  <span class="path">--install</span> 會把程式複製到 LocalAppData 並安裝檔案總管選單，但不是必需。</p>
+
+  <div class="faq-q">支援 Windows 7 嗎？</div>
+  <p class="faq-a">支援，但需要 Service Pack 1 與平台更新 KB2670838。Windows 7 已終止支援，僅作盡力而為的
+  相容。Windows 8 以後不需額外更新。</p>
+
+  <div class="faq-q">可以複製其他程式正在開啟的檔案嗎？</div>
+  <p class="faq-a">只有當對方以允許讀取的共用模式開啟時可以。被獨佔鎖定的檔案會在重試次數用盡後回報共享衝突。
+  請關閉該程式，或改用支援磁碟區快照的備份工具；SuperCopy 沒有實作 VSS。</p>
+
+  <div class="faq-q">支援長路徑嗎？</div>
+  <p class="faq-a">支援。達到或超過舊有 248 字元門檻的路徑會自動加上 <span class="path">\\?\</span>（或
+  <span class="path">\\?\UNC\</span>）前置詞。Windows 約 32,767 字元的上限仍然適用。</p>
+
+  <div class="faq-q">可以從一個 FTP 伺服器直接複製到另一個嗎？</div>
+  <p class="faq-a">不行。此版本沒有遠端對遠端傳輸。請先下載到本機資料夾，再上傳。</p>
+
+  <div class="faq-q">「移動」會刪除來源嗎？</div>
+  <p class="faq-a">會，在檔案成功寫入之後。同磁碟區是重新命名，瞬間完成；跨磁碟區則複製、必要時校驗，然後刪除。
+  複製失敗不會刪除來源。</p>
+
+  <div class="faq-q">為甚麼速度比磁碟規格慢？</div>
+  <p class="faq-a">請檢查來源與目的端是否共用同一顆實體磁碟（詳情行顯示 Same HDD）、是否開啟校驗、是否設了速度
+  限制，以及是否大量小檔案。單一機械硬碟對拷受磁頭移動限制，不是介面頻寬限制。</p>
+
+  <div class="faq-q">為甚麼緩衝區設定好像沒有作用？</div>
+  <p class="faq-a">傳輸分頁的<strong>單一 I/O 區塊 (MB)</strong>優先，且預設非零。請改該欄位來改變串流區塊，見 3.2。</p>
+
+  <div class="faq-q">設定與已儲存站點在哪裡？</div>
+  <p class="faq-a">設定與任務在 <span class="path">%APPDATA%\SuperCopy\settings.json</span>；站點在
+  <span class="path">%LOCALAPPDATA%\SuperCopy\ftp_sites.json</span>；預設日誌在
+  <span class="path">%LOCALAPPDATA%\SuperCopy\logs\</span>。</p>
+
+  <div class="faq-q">會傳送遙測資料嗎？</div>
+  <p class="faq-a">沒有實作遙測。選擇性的更新檢查只讀取 JSON 資訊，不會傳送本機識別碼、授權金鑰或檔名。</p>
+
+  <div class="faq-q">可以同時執行兩個複製嗎？</div>
+  <p class="faq-a">可以，再啟動一個執行個體即可。「最大並行程序數」在此版本不會強制執行，因此只有 Windows 的
+  限制。同一顆機械硬碟同時跑兩個工作會讓兩者都變慢。</p>
+
+  <div class="faq-q">為甚麼沒有「差異 (較舊者)」模式？</div>
+  <p class="faq-a">此版本實作的比較規則就是 2.3 節列出的十二種。若要用較舊檔案覆蓋較新檔案，可對調路徑後使用
+  「差異 (較新者覆蓋)」，或使用「複製 (全部覆蓋)」配合過濾器選出所需檔案。</p>
+
+  <div class="faq-q">如何移除檔案總管選單？</div>
+  <p class="faq-a">選擇<strong>選項 → 移除檔案總管選單</strong>，或使用<strong>設定 → 整合 → 解除右鍵選單整合</strong>。
+  登錄機碼位於 HKCU，不需要提高權限。</p>
+</section>
+
+<!-- ============================== 14 ============================== -->
+<section class="chapter" id="ch14">
+  <h1><span class="n">14</span>名詞解釋</h1>
+
+  <dl class="glossary">
+    <dt>ACL（存取控制清單）</dt>
+    <dd>Windows 的安全描述元，列出誰可以讀取、寫入或變更檔案。複製 ACL 會保留來源權限，而不是繼承目的端資料夾的
+    權限。</dd>
+
+    <dt>ADS（備用資料流）</dt>
+    <dd>附加在 NTFS 檔案上的具名資料流，例如記錄下載來源的 <span class="path">Zone.Identifier</span> 標記。</dd>
+
+    <dt>緩衝區／I/O 單位</dt>
+    <dd>一次讀寫使用的記憶體區塊。較大區塊減少呼叫開銷；較小區塊佔用較少記憶體。</dd>
+
+    <dt>校驗和／雜湊</dt>
+    <dd>檔案位元組的固定長度指紋。若兩個檔案使用強演算法得到相同雜湊值，內容幾乎肯定相同。</dd>
+
+    <dt>差異 (Diff)</dt>
+    <dd>比較模式：只有來源與目的端依指定規則不同時才複製。</dd>
+
+    <dt>Direct I/O（直接 I/O）</dt>
+    <dd>繞過 Windows 檔案快取的無緩衝 I/O。API 支援，但此版本尚未套用於傳輸。</dd>
+
+    <dt>提高權限 (Elevated)</dt>
+    <dd>經 UAC 同意提示後以系統管理員權限執行。受保護資料夾與 ACL／擁有者操作需要它。</dd>
+
+    <dt>剩餘時間 (ETA)</dt>
+    <dd>依剩餘位元組與最近傳輸速度估算的完成時間。</dd>
+
+    <dt>FTPS 顯式／隱式</dt>
+    <dd>以 TLS 保護的 FTP。顯式在連接埠 21 開始並以 AUTH TLS 升級；隱式一開始就使用 TLS，慣例為連接埠 990。</dd>
+
+    <dt>任務 (Job)</dt>
+    <dd>任務管理中一組有名字的來源／目的端／模式／時間。它不是背景服務，會在載入或由工作排程器啟動時執行。</dd>
+
+    <dt>本機識別碼 (Machine ID)</dt>
+    <dd>本機推導的機器指紋，用於把離線專業版金鑰綁定到一部電腦。</dd>
+
+    <dt>移動 (Move)</dt>
+    <dd>先複製資料，成功後刪除來源。同磁碟區移動是重新命名。</dd>
+
+    <dt>免安裝 (Portable)</dt>
+    <dd>從單一執行檔執行，不需安裝程式或執行環境；資料檔放在使用者設定檔。</dd>
+
+    <dt>重新剖析點 (Reparse point)</dt>
+    <dd>重新導向到其他路徑的檔案系統物件：符號連結、聯結點或雲端預留位置。此版本複製時會略過。</dd>
+
+    <dt>同步 (Sync)</dt>
+    <dd>差異比對加上刪除來源端沒有的目的端項目，使目的端依所選規則鏡像來源。</dd>
+
+    <dt>UNC 路徑</dt>
+    <dd>形如 <span class="path">\\server\share\folder</span> 的網路路徑，由一般 Windows 檔案 API 處理，不使用獨立
+    網路用戶端。</dd>
+
+    <dt>校驗 (Verify)</dt>
+    <dd>讀回已寫入的檔案，並與來源比對雜湊值。與複製結束時一定會做的 size 檢查不同。</dd>
+
+    <dt>WebDAV</dt>
+    <dd>以 HTTP 為基礎的檔案存取。SuperCopy 使用原生 WinHTTP 堆疊處理 PROPFIND、GET、PUT、MKCOL、DELETE 與
+    MOVE。</dd>
+
+    <dt>工作線程 (Worker)</dt>
+    <dd>平行複製檔案的執行緒之一。每個工作線程一次串流一個檔案。</dd>
+
+    <dt>Write-Through（寫入穿透）</dt>
+    <dd>要求裝置每次寫入都提交，而不是留在快取。對斷電較安全，通常較慢。</dd>
+  </dl>
+
+  <div class="footer-note">
+    SuperCopy 1.0.0 · 使用者手冊 · 2026 年 11 月 10 日。本手冊描述 1.0.0 隨附的版本；介面與引擎有差異時，
+    手冊會明確說明。產品名稱與 Windows 術語屬各自擁有者所有。
+  </div>
+</section>
+
+</body>
+</html>

@@ -1,0 +1,51 @@
+# Build output
+build/
+dist/
+out/
+figma/
+# Compiled objects / binaries
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.exp
+*.tlog
+*.lastbuildstate
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+
+# Visual Studio
+.vs/
+*.vcxproj.user
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+
+# Rust
+target/
+.agents/
+**/*.rs.bk
+.env
+.agent-teams/
+.cargo/
+.figma/
+node_modules/
+
+# Signing material must never be committed
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Local reference material / scratch
+ui_setting_reffernce/
