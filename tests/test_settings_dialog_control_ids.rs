@@ -160,6 +160,7 @@ fn mark_inert_block(source: &str) -> &str {
     let rest = &source[start..];
     let end = rest
         .find("\n}\n")
+        .or_else(|| rest.find("\n}\r\n"))
         .expect("mark_inert_controls has no closing brace");
     &rest[..end]
 }
@@ -265,6 +266,13 @@ fn accessible_names_are_wired_for_the_owner_drawn_dialogs() {
 fn inert_marks_match_the_unwired_settings() {
     let source = dialog_source();
     let block = mark_inert_block(&source);
+    let crlf_source = source.replace("\r\n", "\n").replace('\n', "\r\n");
+    let crlf_block = mark_inert_block(&crlf_source);
+    assert_eq!(
+        context_fields(crlf_block),
+        context_fields(block),
+        "mark_inert_controls parsing must work with Windows CRLF line endings"
+    );
 
     let mut marked = context_fields(block);
     marked.sort_unstable();
