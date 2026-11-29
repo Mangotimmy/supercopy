@@ -1322,11 +1322,11 @@ impl Shared {
         if !self.is_paused.load(Ordering::SeqCst) {
             return;
         }
+        self.is_paused.store(false, Ordering::SeqCst);
+        self.state_machine.transition_to(EngineState::Copying);
         if self.pause_event.is_valid() {
             let _ = unsafe { SetEvent(self.pause_event.get()) };
         }
-        self.is_paused.store(false, Ordering::SeqCst);
-        self.state_machine.transition_to(EngineState::Copying);
     }
 
     /// Test-only deterministic pause/cancel barrier (see the engine unit tests).

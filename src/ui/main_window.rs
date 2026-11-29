@@ -21128,7 +21128,7 @@ impl MainWindow {
         if anim_advances {
             keep_alive = true;
         }
-        let transfer_live = ((self.running && !self.paused) || self.lan_ws.transfer_active)
+        let transfer_live = (self.running || self.lan_ws.transfer_active)
             && !self.reduced_motion;
 
         // 5. Direct2D GPU sidebar pill glide, page slide-up, and Fluent ContentDialog pop-in
@@ -24427,8 +24427,9 @@ fn advance_transfer_anim(
     if reduced_motion {
         return (phase, false);
     }
-    if (running && !paused) || lan_active {
-        return ((phase + dt * 0.92).rem_euclid(1.0), true);
+    if running || lan_active {
+        let speed = if running && paused { 0.32 } else { 0.92 };
+        return ((phase + dt * speed).rem_euclid(1.0), true);
     }
     (phase, false)
 }
@@ -24586,4 +24587,3 @@ mod phase2_workflow_tests {
         assert!(right2.is_active);
     }
 }
-
