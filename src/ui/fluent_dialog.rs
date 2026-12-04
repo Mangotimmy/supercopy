@@ -979,6 +979,10 @@ impl FluentThemeResources {
     }
 
     /// Standard `WM_ERASEBKGND` / `WM_CTLCOLOR*` / `WM_GETOBJECT` handling shared by all Fluent modals.
+    ///
+    /// # Safety
+    /// `hwnd` must be a live window. For color messages, `wparam` must contain the valid device
+    /// context supplied by Windows for that message.
     pub unsafe fn handle_common_message(
         &self,
         hwnd: HWND,

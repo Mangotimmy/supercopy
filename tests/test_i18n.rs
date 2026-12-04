@@ -412,9 +412,14 @@ fn every_fluent_tf_key_exists_in_catalog() {
 fn no_hardcoded_cjk_literals_in_ui_outside_i18n() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ui");
     let mut violations: Vec<String> = Vec::new();
+    let mut paths = std::fs::read_dir(&root)
+        .expect("src/ui must be readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.push(root.join("main_window").join("mod.rs"));
 
-    for entry in std::fs::read_dir(&root).expect("src/ui must be readable").flatten() {
-        let path = entry.path();
+    for path in paths {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
@@ -427,6 +432,7 @@ fn no_hardcoded_cjk_literals_in_ui_outside_i18n() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("readable");
+        let is_main_window = path.ends_with(Path::new("main_window").join("mod.rs"));
         let mut in_tests = false;
         for (idx, raw_line) in text.lines().enumerate() {
             let trimmed = raw_line.trim();
@@ -447,7 +453,7 @@ fn no_hardcoded_cjk_literals_in_ui_outside_i18n() {
             }
             // Allow non-display localized OS/error substring matchers.
             let is_matcher = code.contains(".contains(\"")
-                || (fname == "main_window.rs"
+                || (is_main_window
                     && (code.trim() == "\"失敗\"," || code.trim() == "\"無法\","));
             if is_matcher {
                 continue;
