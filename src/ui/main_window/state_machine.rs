@@ -84,6 +84,9 @@ pub(super) fn advance_transfer_anim(
     if (running && !paused) || lan_active {
         return ((phase + dt * 0.92).rem_euclid(1.0), true);
     }
+    if running && paused {
+        return ((phase + dt * 0.32).rem_euclid(1.0), true);
+    }
     (phase, false)
 }
 
