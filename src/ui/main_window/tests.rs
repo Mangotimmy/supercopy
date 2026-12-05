@@ -61,3 +61,25 @@ fn dual_pane_focus_model_dims_inactive_pane() {
     assert!(!left2.is_active);
     assert!(right2.is_active);
 }
+
+#[test]
+fn scan_worker_publishes_window_target_before_starting() {
+    let mut worker = ScanWorker::start_with_target(
+        ScanRequest {
+            entries: Vec::new(),
+            normalized_destination: String::new(),
+            kind: JobKind::Copy,
+            transfer_mode: TransferMode::DiffSizeDate,
+            filter: FileFilter::default(),
+            symlink_policy: SymlinkPolicy::Skip,
+            large_fetch: false,
+        },
+        1,
+    )
+    .unwrap();
+
+    worker.thread.take().unwrap().join().unwrap();
+
+    assert_eq!(worker.shared.post_target.load(Ordering::Acquire), 1);
+    assert!(worker.take_outcome().is_some());
+}

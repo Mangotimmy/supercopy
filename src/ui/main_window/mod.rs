@@ -8269,12 +8269,12 @@ struct ScanJobState {
 }
 
 impl ScanJobShared {
-    fn new() -> Self {
+    fn new(post_target: usize) -> Self {
         Self {
             mutex: Mutex::new(ScanJobState::default()),
             cancel: AtomicBool::new(false),
             torn_down: AtomicBool::new(false),
-            post_target: AtomicUsize::new(0),
+            post_target: AtomicUsize::new(post_target),
             progress_posted: AtomicBool::new(false),
             thread_id: Mutex::new(None),
         }
@@ -8340,7 +8340,11 @@ pub struct ScanWorker {
 impl ScanWorker {
     /// Starts the worker thread for `request`.
     pub fn start(request: ScanRequest) -> Result<Self, String> {
-        let shared = Arc::new(ScanJobShared::new());
+        Self::start_with_target(request, 0)
+    }
+
+    fn start_with_target(request: ScanRequest, post_target: usize) -> Result<Self, String> {
+        let shared = Arc::new(ScanJobShared::new(post_target));
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("supercopy-scan".to_owned())
@@ -17475,9 +17479,8 @@ impl MainWindow {
         self.display_progress = 0.0;
         self.start_motion(240);
 
-        match ScanWorker::start(request) {
+        match ScanWorker::start_with_target(request, self.hwnd.0 as usize) {
             Ok(worker) => {
-                worker.set_post_target(self.hwnd.0 as usize);
                 self.scan_worker = Some(worker);
             }
             Err(error) => {
