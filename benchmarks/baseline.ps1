@@ -1,11 +1,14 @@
 [CmdletBinding()]
 param(
     [string]$SampleRoot = (Join-Path $env:TEMP 'SuperCopy-Bench'),
-    [string]$Binary = (Join-Path $PSScriptRoot '..\target\release\supercopy.exe'),
+    [string]$Binary = '',
     [int]$LargeFileGiB = 4,
     [int]$SmallFileCount = 10000,
     [int]$Runs = 3,
     [int]$TimeoutSeconds = 1800,
+    [int]$CooldownSeconds = 15,
+    [switch]$Quick,
+    [switch]$SkipBuild,
     [switch]$PrepareOnly,
     [switch]$UiOnly,
     [switch]$IncludeUi,
@@ -15,16 +18,28 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-if ($LargeFileGiB -lt 1 -or $SmallFileCount -lt 1 -or $Runs -lt 1 -or
-    $TimeoutSeconds -lt 1) {
-    throw 'LargeFileGiB, SmallFileCount, Runs, and TimeoutSeconds must all be positive.'
+if ($Quick) {
+    $LargeFileGiB = 0
+    $SmallFileCount = 10
+}
+if ($LargeFileGiB -lt 0 -or (-not $Quick -and $LargeFileGiB -lt 1) -or
+    $SmallFileCount -lt 1 -or $Runs -lt 1 -or $TimeoutSeconds -lt 1 -or
+    $CooldownSeconds -lt 0) {
+    throw 'LargeFileGiB, SmallFileCount, Runs, and TimeoutSeconds must be positive; CooldownSeconds cannot be negative.'
 }
 
 $SampleRoot = [IO.Path]::GetFullPath($SampleRoot)
-$Binary = [IO.Path]::GetFullPath($Binary)
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$customBinary = $PSBoundParameters.ContainsKey('Binary') -and -not [string]::IsNullOrWhiteSpace($Binary)
+if ($customBinary) {
+    $Binary = [IO.Path]::GetFullPath($Binary)
+}
+else {
+    $Binary = Join-Path $repoRoot 'target\release\supercopy.exe'
+}
 $samples = Join-Path $SampleRoot 'samples'
 $largeDir = Join-Path $samples 'single'
-$smallDir = Join-Path $samples 'small'
+$smallDir = Join-Path $samples $(if ($Quick) { 'small-quick' } else { 'small' })
 $largeFile = Join-Path $largeDir 'payload.bin'
 $expectedLargeBytes = [long]$LargeFileGiB * 1GB
 $expectedSmallBytes = [long]$SmallFileCount * 4096
@@ -59,15 +74,17 @@ function New-DeterministicFile {
 }
 
 New-Item -ItemType Directory -Force -Path $SampleRoot | Out-Null
-New-Item -ItemType Directory -Force -Path $largeDir | Out-Null
-if (Test-Path $largeFile) {
-    if ((Get-Item $largeFile).Length -ne $expectedLargeBytes) {
-        throw "Existing sample has the wrong size; refusing to overwrite: $largeFile"
+if (-not $Quick) {
+    New-Item -ItemType Directory -Force -Path $largeDir | Out-Null
+    if (Test-Path $largeFile) {
+        if ((Get-Item $largeFile).Length -ne $expectedLargeBytes) {
+            throw "Existing sample has the wrong size; refusing to overwrite: $largeFile"
+        }
     }
-}
-else {
-    Write-Host "Generating $LargeFileGiB GiB deterministic random sample: $largeFile"
-    New-DeterministicFile -Path $largeFile -Length $expectedLargeBytes -Seed 1504
+    else {
+        Write-Host "Generating $LargeFileGiB GiB deterministic random sample: $largeFile"
+        New-DeterministicFile -Path $largeFile -Length $expectedLargeBytes -Seed 1504
+    }
 }
 
 if (Test-Path $smallDir) {
@@ -91,19 +108,117 @@ else {
 
 Write-Host ("Samples ready: large={0:N0} bytes; small={1:N0} files / {2:N0} bytes" -f
     $expectedLargeBytes, $SmallFileCount, $expectedSmallBytes)
+if ($Quick) {
+    Write-Host 'Quick mode: skipping the large-file and manifest workloads; using ten 4 KiB files.'
+}
 
 if ($PrepareOnly) {
     return
 }
-if (-not (Test-Path $Binary -PathType Leaf)) {
-    throw "Release executable not found. Build it first with: cargo build --release --bin supercopy"
+
+if (-not $customBinary) {
+    $needsBuild = -not (Test-Path -LiteralPath $Binary -PathType Leaf)
+    if (-not $needsBuild) {
+        $binaryTime = (Get-Item -LiteralPath $Binary).LastWriteTimeUtc
+        $buildInputs = @(@(
+            Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -File -Recurse
+            Get-Item -LiteralPath (Join-Path $repoRoot 'Cargo.toml')
+            Get-Item -LiteralPath (Join-Path $repoRoot 'Cargo.lock') -ErrorAction SilentlyContinue
+            Get-Item -LiteralPath (Join-Path $repoRoot 'build.rs') -ErrorAction SilentlyContinue
+        ) | Where-Object { $_ -and $_.LastWriteTimeUtc -gt $binaryTime })
+        $needsBuild = $buildInputs.Count -gt 0
+    }
+    if ($needsBuild -and -not $SkipBuild) {
+        Write-Host "Release executable is missing or stale; building: $Binary"
+        & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --bin supercopy
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release --bin supercopy failed (exit $LASTEXITCODE)."
+        }
+    }
+    elseif ($needsBuild) {
+        Write-Warning 'Release executable is missing or stale; -SkipBuild was specified, so no build was run.'
+    }
 }
+if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+    throw "Executable not found: $Binary"
+}
+
+$binaryMode = if ($Binary -match '[\\/]target[\\/]debug[\\/]') {
+    'debug'
+} elseif ($Binary -match '[\\/]target[\\/]release[\\/]') {
+    'release'
+} else {
+    'custom/unknown'
+}
+$Binary = (Resolve-Path -LiteralPath $Binary).Path
+Write-Host "Executable: $Binary (mode=$binaryMode)"
 
 $runRoot = Join-Path $SampleRoot ('results-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $runRoot | Out-Null
 $rows = [Collections.Generic.List[object]]::new()
 $csvPath = Join-Path $runRoot 'results.csv'
 $logicalProcessors = [Environment]::ProcessorCount
+$executionOrder = 0
+
+function New-IsolatedConfig {
+    param([Parameter(Mandatory)][string]$Name)
+
+    $root = Join-Path $runRoot ('isolated-config\' + $Name)
+    if (Test-Path -LiteralPath $root) {
+        throw "Refusing to reuse a non-empty isolated config directory: $root"
+    }
+    $appData = Join-Path $root 'roaming'
+    $localAppData = Join-Path $root 'local'
+    $profile = Join-Path $root 'profile'
+    $jobLogs = Join-Path $root 'job-logs'
+    foreach ($directory in @($appData, $localAppData, $profile, $jobLogs)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+
+    $settingsDir = Join-Path $appData 'SuperCopy'
+    New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+    $settings = [ordered]@{
+        filterIncludeFiles = '*'
+        filterExcludeFiles = ''
+        filterExcludeFolders = ''
+        filterMinSizeBytes = 0
+        filterMaxSizeBytes = 0
+        filterFromDate = ''
+        filterToDate = ''
+        speedLimitBytesPerSec = 0
+        verifyByDefault = $false
+        verifyPerfect = $false
+        hashAlgo = 'xxh64'
+        precheckDiskSpace = $false
+        fileLogEnabled = $false
+        errorLogEnabled = $false
+    }
+    $settingsPath = Join-Path $settingsDir 'settings.json'
+    $json = ConvertTo-Json -InputObject $settings -Depth 4
+    [IO.File]::WriteAllText($settingsPath, $json, [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetLastWriteTimeUtc($settingsPath, [DateTime]::UtcNow)
+
+    $exeSettingsPath = Join-Path (Split-Path -Parent $Binary) 'SuperCopy.settings.json'
+    if (Test-Path -LiteralPath $exeSettingsPath) {
+        throw "Executable-adjacent settings could override isolated defaults; move it out of the way before benchmarking: $exeSettingsPath"
+    }
+
+    [pscustomobject]@{
+        Root = $root
+        AppData = $appData
+        LocalAppData = $localAppData
+        UserProfile = $profile
+        JobLogs = $jobLogs
+        SettingsPath = $settingsPath
+    }
+}
+
+function Wait-BenchmarkCooldown {
+    if ($script:executionOrder -gt 0 -and $CooldownSeconds -gt 0) {
+        Write-Host "Cooldown: waiting $CooldownSeconds second(s) before the next workload."
+        Start-Sleep -Seconds $CooldownSeconds
+    }
+}
 
 function Invoke-Benchmark {
     param(
@@ -112,10 +227,14 @@ function Invoke-Benchmark {
         [Parameter(Mandatory)][long]$Bytes,
         [Parameter(Mandatory)][long]$Files,
         [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string]$CacheState,
         [switch]$VerifyDestination,
         [switch]$CaptureProfile
     )
 
+    Wait-BenchmarkCooldown
+    $script:executionOrder++
+    $config = New-IsolatedConfig -Name ('{0}-order-{1:D3}' -f $Name, $script:executionOrder)
     $stdoutPath = Join-Path $runRoot "$Name.stdout.txt"
     $stderrPath = Join-Path $runRoot "$Name.stderr.txt"
     $tracePath = Join-Path $runRoot "$Name.etl"
@@ -139,6 +258,10 @@ function Invoke-Benchmark {
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    $startInfo.Environment['APPDATA'] = $config.AppData
+    $startInfo.Environment['LOCALAPPDATA'] = $config.LocalAppData
+    $startInfo.Environment['USERPROFILE'] = $config.UserProfile
+    $startInfo.Environment['SUPERCOPY_JOB_LOG_DIR'] = $config.JobLogs
     foreach ($argument in $Arguments) {
         $startInfo.ArgumentList.Add($argument)
     }
@@ -192,6 +315,12 @@ function Invoke-Benchmark {
             CpuPercent     = [Math]::Round($cpuPercent, 2)
             ExitCode       = $process.ExitCode
             Trace          = if ($profileActive) { $tracePath } else { '' }
+            ExecutablePath = $Binary
+            BuildMode      = $binaryMode
+            ExecutionOrder = $script:executionOrder
+            CacheState     = $CacheState
+            SettingsPath   = $config.SettingsPath
+            CooldownSeconds = $CooldownSeconds
         }
         $rows.Add($row)
         $rows | Export-Csv -LiteralPath $csvPath
@@ -208,15 +337,19 @@ function Invoke-Benchmark {
     }
 }
 
-$workloads = @(
-    [pscustomobject]@{ Name = 'large-headless'; Source = $largeFile; Bytes = $expectedLargeBytes; Files = 1L },
-    [pscustomobject]@{ Name = 'small-headless'; Source = $smallDir; Bytes = $expectedSmallBytes; Files = [long]$SmallFileCount }
-)
+$headlessWorkloads = @()
+$uiWorkloads = @()
+if (-not $Quick) {
+    $headlessWorkloads += [pscustomobject]@{ Name = 'large'; Source = $largeFile; Bytes = $expectedLargeBytes; Files = 1L }
+    $uiWorkloads += [pscustomobject]@{ Name = 'large'; Source = $largeFile; Bytes = $expectedLargeBytes; Files = 1L }
+}
+$headlessWorkloads += [pscustomobject]@{ Name = 'small'; Source = $smallDir; Bytes = $expectedSmallBytes; Files = [long]$SmallFileCount }
+$uiWorkloads += [pscustomobject]@{ Name = 'small'; Source = $smallDir; Bytes = $expectedSmallBytes; Files = [long]$SmallFileCount }
 
-if (-not $UiOnly) {
-    foreach ($workload in $workloads) {
-        for ($run = 1; $run -le $Runs; $run++) {
-            $name = '{0}-run-{1}' -f $workload.Name, $run
+for ($run = 1; $run -le $Runs; $run++) {
+    if (-not $UiOnly) {
+        foreach ($workload in $headlessWorkloads) {
+            $name = '{0}-headless-run-{1}' -f $workload.Name, $run
             $destination = Join-Path $runRoot "$name-dest"
             New-Item -ItemType Directory -Path $destination | Out-Null
             Invoke-Benchmark `
@@ -225,11 +358,36 @@ if (-not $UiOnly) {
                 -Bytes $workload.Bytes `
                 -Files $workload.Files `
                 -Destination $destination `
+                -CacheState 'uncontrolled; shared source; order recorded' `
                 -VerifyDestination `
                 -CaptureProfile:($run -eq 1)
         }
     }
 
+    if ($IncludeUi) {
+        foreach ($workload in $uiWorkloads) {
+            $name = if ($run -eq 1) {
+                '{0}-ui' -f $workload.Name
+            } else {
+                '{0}-ui-run-{1}' -f $workload.Name, $run
+            }
+            Write-Host "Starting visible UI benchmark '$name' (auto-confirm disabled, auto-close enabled)."
+            $destination = Join-Path $runRoot "$name-dest"
+            New-Item -ItemType Directory -Path $destination | Out-Null
+            Invoke-Benchmark `
+                -Name $name `
+                -Arguments @('--sources', $workload.Source, '--dest', $destination, '--no-confirm', '--auto-close') `
+                -Bytes $workload.Bytes `
+                -Files $workload.Files `
+                -Destination $destination `
+                -CacheState 'uncontrolled; shared source; order recorded' `
+                -VerifyDestination `
+                -CaptureProfile:($run -eq 1)
+        }
+    }
+}
+
+if (-not $UiOnly -and -not $Quick) {
     $manifest = Join-Path $runRoot 'large-sha256-manifest.json'
     $manifestDestination = Join-Path $runRoot 'hash-output'
     New-Item -ItemType Directory -Path $manifestDestination | Out-Null
@@ -239,26 +397,8 @@ if (-not $UiOnly) {
         -Bytes $expectedLargeBytes `
         -Files 1 `
         -Destination $manifestDestination `
+        -CacheState 'uncontrolled; shared source; after transfer workloads' `
         -CaptureProfile
-}
-
-if ($IncludeUi) {
-    foreach ($workload in @(
-        [pscustomobject]@{ Name = 'large-ui'; Source = $largeFile; Bytes = $expectedLargeBytes; Files = 1L },
-        [pscustomobject]@{ Name = 'small-ui'; Source = $smallDir; Bytes = $expectedSmallBytes; Files = [long]$SmallFileCount }
-    )) {
-        Write-Host "Starting visible UI benchmark '$($workload.Name)' (auto-confirm disabled, auto-close enabled)."
-        $destination = Join-Path $runRoot "$($workload.Name)-dest"
-        New-Item -ItemType Directory -Path $destination | Out-Null
-        Invoke-Benchmark `
-            -Name $workload.Name `
-            -Arguments @('--sources', $workload.Source, '--dest', $destination, '--no-confirm', '--auto-close') `
-            -Bytes $workload.Bytes `
-            -Files $workload.Files `
-            -Destination $destination `
-            -VerifyDestination `
-            -CaptureProfile
-    }
 }
 
 $rows | Export-Csv -LiteralPath $csvPath
