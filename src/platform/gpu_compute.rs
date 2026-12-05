@@ -94,6 +94,10 @@ fn load_d3d_compile() -> Option<FnD3DCompile> {
 /// Dynamically resolves `D3D11CreateDevice` from `d3d11.dll` at runtime (never hard-linked into
 /// the PE import table, so `ComputeMode::Cpu` never loads Direct3D 11 and unpatched Win7 SP1
 /// never hits an entry-point loader error).
+///
+/// # Safety
+/// A supplied adapter must be a live DXGI adapter compatible with `driver_type`, and every
+/// feature level must be valid for a D3D11 device-creation request.
 pub unsafe fn dynamic_d3d11_create_device(
     adapter: Option<&IDXGIAdapter>,
     driver_type: D3D_DRIVER_TYPE,

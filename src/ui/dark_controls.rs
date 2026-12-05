@@ -487,6 +487,9 @@ thread_local! {
 }
 
 /// Extracts physical pixel font height and family name from a DPI-scaled GDI `HFONT`.
+///
+/// # Safety
+/// A non-null `hfont` must refer to a live GDI font for the duration of the call.
 pub unsafe fn font_px_from_hfont(hfont: HFONT, fallback_px: f32) -> (f32, String) {
     use windows::Win32::Graphics::Gdi::{GetObjectW, HGDIOBJ, LOGFONTW};
 
@@ -608,6 +611,9 @@ where
 }
 
 /// Draws an anti-aliased Direct2D rounded rectangle with optional border into `rt`.
+///
+/// # Safety
+/// `rt` must be a live render target on its owning thread, inside an active Direct2D draw pass.
 pub unsafe fn d2d_fill_rounded_rect(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
     rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
@@ -633,6 +639,9 @@ pub unsafe fn d2d_fill_rounded_rect(
 }
 
 /// Draws ClearType DirectWrite text into `rt` using a cached `IDWriteTextFormat`.
+///
+/// # Safety
+/// `rt` must be a live render target on its owning thread, inside an active Direct2D draw pass.
 pub unsafe fn d2d_draw_text_family(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
     wf: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
@@ -719,6 +728,9 @@ pub unsafe fn d2d_draw_text_family(
 }
 
 /// Draws ClearType DirectWrite text into `rt` with Segoe UI.
+///
+/// # Safety
+/// `rt` must be a live render target on its owning thread, inside an active Direct2D draw pass.
 pub unsafe fn d2d_draw_text(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
     wf: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
@@ -733,6 +745,10 @@ pub unsafe fn d2d_draw_text(
 }
 
 /// Draws ClearType DirectWrite text matching the pixel height & family of a DPI-scaled `HFONT`.
+///
+/// # Safety
+/// `rt` must be a live render target on its owning thread, inside an active Direct2D draw pass.
+/// A non-null `hfont` must refer to a live GDI font for the duration of the call.
 pub unsafe fn d2d_draw_text_with_font(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
     wf: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,

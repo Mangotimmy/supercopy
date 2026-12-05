@@ -95,7 +95,7 @@ same code path writes the log correctly when `SUPERCOPY_JOB_LOG_DIR` points into
 ### 4.1 F1 (blocker) — `/job=` with no preloadable source never exits
 
 Reproduction above (§3.1). Root cause: `preload_from_command_line`
-(`src\ui\main_window.rs:1329-1345`) only posts `MSG_BEGIN_SHELL_TRANSFER` when at least one source
+(`src\ui\main_window\mod.rs:1329-1345`) only posts `MSG_BEGIN_SHELL_TRANSFER` when at least one source
 path was added to the list (`shell_auto_start_pending = !self.entries.is_empty()`, `:1340`).
 `begin_shell_transfer` (`:4400-4441`) — which contains the unattended watchdogs for "no source
 items" (`:4409-4414`) and "the transfer did not start" (`:4422-4424`) — is therefore never
@@ -108,7 +108,7 @@ directly after `apply_job_definition`/preload.
 
 ### 4.2 F2 (low) — job-log counters stale on fast completions
 
-`finish_unattended` (`src\ui\main_window.rs:1601-1640`) formats `completed/failed/skipped/bytes`
+`finish_unattended` (`src\ui\main_window\mod.rs:1601-1640`) formats `completed/failed/skipped/bytes`
 from `self.progress` at the moment the terminal state message is handled. For a two-file copy the
 final progress snapshot had not arrived, so the log says `completed=0 … bytes=0/0` although the
 files were copied and `state=Completed` (exit 0). Exit code and state are correct; only the
@@ -150,7 +150,7 @@ blocker.
 ### 4.5 t22 resolution
 
 F1 is fixed: `run()` fails an unattended run whose source list stayed empty
-(`src\ui\main_window.rs:10374-10390`). Re-verified with
+(`src\ui\main_window\mod.rs:10374-10390`). Re-verified with
 `dist\SuperCopy.exe /job=T22Missing` -> exit 1 in 1.2 s and the job log line
 `exit=1 state=failed reason=the job has no source items`; a valid two-file job still exits 0 with
 `completed=2` (F2 fixed too), and a BOM-prefixed `jobs.json` is read (F3 fixed). See

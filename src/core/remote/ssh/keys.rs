@@ -184,7 +184,7 @@ fn parse_openssh_container(decoded: &[u8]) -> Result<ParsedPrivateKey, String> {
                 );
             }
             let bits = n.len() * 8;
-            let mut secrets = vec![n, d, p, q];
+            let mut secrets = [n, d, p, q];
             for secret in secrets.iter_mut() {
                 cng::secure_zero(secret);
             }

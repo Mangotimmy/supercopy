@@ -135,10 +135,10 @@ valid source, or with a valid source but an impossible destination, is fine (the
 0.1 s with `state=failed reason=the transfer did not start`).
 
 *Root cause (read-only analysis):* `MainWindow::preload_from_command_line`
-(`src\ui\main_window.rs:1329`) sets `shell_auto_start_pending = !self.entries.is_empty()`
+(`src\ui\main_window\mod.rs:1329`) sets `shell_auto_start_pending = !self.entries.is_empty()`
 (`:1340`) and only posts `MSG_BEGIN_SHELL_TRANSFER` when that is true. With every source missing,
 no message is posted, `begin_shell_transfer` (`:4400`) is never entered, and none of its
-unattended watchdogs (`src\ui\main_window.rs:4404-4431`) run. The hidden unattended window then
+unattended watchdogs (`src\ui\main_window\mod.rs:4404-4431`) run. The hidden unattended window then
 sits in `run_message_loop` forever: there is no timeout or exit path.
 
 *Impact:* a scheduled `/job=` task whose source is offline/unplugged/renamed never finishes, so
@@ -156,7 +156,7 @@ a message that is never posted.
 
 *Evidence:* the successful isolated job copied two files and exited 0, but its log line was
 `exit=0 state=Completed mode=Copy (Overwrite) completed=0 failed=0 skipped=0 bytes=0/0 …`.
-`finish_unattended` (`src\ui\main_window.rs:1601-1640`) builds the line from `self.progress` when
+`finish_unattended` (`src\ui\main_window\mod.rs:1601-1640`) builds the line from `self.progress` when
 the terminal state message arrives, which can precede the final progress snapshot; the
 compensating `completed_files.max(total_files)` also sees 0/0. The exit code and `state=Completed`
 are correct; only the counters are misleading.
@@ -203,8 +203,8 @@ The three findings above were fixed and re-verified without touching any other b
 
 | Finding | Fix | Verification |
 |---|---|---|
-| **F1** `/job=` with no preloadable source hung forever | `run()` now fails the unattended run right after `apply_job_definition` when the source list is empty: `finish_unattended(1, "state=failed reason=the job has no source items")` (`src\ui\main_window.rs:10374-10390`). Every other unattended start path already funnels through `begin_shell_transfer`'s watchdogs (`:4404-4431`) or `start_scanned_run`/`fail_scan`. | `dist\SuperCopy.exe /job=T22Missing` (source path does not exist, isolated `SUPERCOPY_JOBS_FILE`/`SUPERCOPY_JOB_LOG_DIR`) -> **exit 1 in 1.2 s**; log: `exit=1 state=failed reason=the job has no source items ...` |
-| **F2** unattended job-log counters stale | `finish_unattended` now formats `completed/failed/skipped/bytes` from the engine's terminal `CopyProgress` snapshot (`engine.progress()`) whenever the state is terminal, falling back to the UI snapshot otherwise (`src\ui\main_window.rs:1611-1635`). | two-file `verify: true` job -> log `completed=2 failed=0 skipped=0 bytes=28/14`; the same job with `verify: false` -> `bytes=14/14`. (Bytes above the total with verification on are the documented `rateIncludesVerify` semantics: the verify pass counts toward the rate.) |
+| **F1** `/job=` with no preloadable source hung forever | `run()` now fails the unattended run right after `apply_job_definition` when the source list is empty: `finish_unattended(1, "state=failed reason=the job has no source items")` (`src\ui\main_window\mod.rs:10374-10390`). Every other unattended start path already funnels through `begin_shell_transfer`'s watchdogs (`:4404-4431`) or `start_scanned_run`/`fail_scan`. | `dist\SuperCopy.exe /job=T22Missing` (source path does not exist, isolated `SUPERCOPY_JOBS_FILE`/`SUPERCOPY_JOB_LOG_DIR`) -> **exit 1 in 1.2 s**; log: `exit=1 state=failed reason=the job has no source items ...` |
+| **F2** unattended job-log counters stale | `finish_unattended` now formats `completed/failed/skipped/bytes` from the engine's terminal `CopyProgress` snapshot (`engine.progress()`) whenever the state is terminal, falling back to the UI snapshot otherwise (`src\ui\main_window\mod.rs:1611-1635`). | two-file `verify: true` job -> log `completed=2 failed=0 skipped=0 bytes=28/14`; the same job with `verify: false` -> `bytes=14/14`. (Bytes above the total with verification on are the documented `rateIncludesVerify` semantics: the verify pass counts toward the rate.) |
 | **F3** a UTF-8 BOM made `jobs.json` parse as empty | `parse_jobs` strips a leading `U+FEFF` before the array check (`src\platform\jobs.rs:151-157`), with a lib unit test (`parse_jobs_ignores_a_utf8_bom`). | A BOM-prefixed `jobs.json` (bytes `EF BB BF`) was read at runtime: the missing-source job was found and failed with F1's message (not "job not found"), and the valid job ran. |
 
 Verification commands: `cargo check --all-targets` (exit 0),

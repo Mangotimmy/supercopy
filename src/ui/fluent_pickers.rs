@@ -582,7 +582,10 @@ pub fn show_fluent_calendar_popup(
 
         let mut msg = MSG::default();
         let mut got_quit = false;
-        while !state.done {
+        loop {
+            if state.done {
+                break;
+            }
             let ret = GetMessageW(&mut msg, None, 0, 0).0;
             if ret <= 0 {
                 if ret == 0 {
@@ -1165,7 +1168,10 @@ pub fn show_fluent_clock_popup(
 
         let mut msg = MSG::default();
         let mut got_quit = false;
-        while !state.done {
+        loop {
+            if state.done {
+                break;
+            }
             let ret = GetMessageW(&mut msg, None, 0, 0).0;
             if ret <= 0 {
                 if ret == 0 {
