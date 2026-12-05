@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -889,6 +889,159 @@ impl Drop for HardlinkPublisher<'_> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct VolumeFacts {
+    disk_number: Option<u32>,
+    is_network: bool,
+    supports_block_cloning: bool,
+}
+
+/// Run-scoped cache for repeated volume probes. Entries are keyed by normalized volume root and
+/// are cleared at every `start()` so hot-plugged devices and remounted shares are re-queried.
+struct VolumeProbeCache {
+    facts: RwLock<HashMap<String, VolumeFacts>>,
+}
+
+impl VolumeProbeCache {
+    fn new() -> Self {
+        Self {
+            facts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn clear(&self) {
+        self.facts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn root_for(path: &str) -> String {
+        if is_remote_url(path) {
+            let lower = path.trim().to_ascii_lowercase();
+            if let Some(pos) = lower.find("://") {
+                if let Some(host) = lower[pos + 3..].split(['/', '\\']).next() {
+                    if !host.is_empty() {
+                        return format!("remote:{}:{}", &lower[..pos], host);
+                    }
+                }
+            }
+            return format!("remote:{}", lower);
+        }
+
+        let clean = strip_extended_prefix(path.trim());
+        if let Some(drive) = crate::platform::topology::extract_drive_letter(&clean) {
+            return format!("{}:\\", drive.to_ascii_uppercase());
+        }
+
+        let unc_rest = clean
+            .strip_prefix(r"\\")
+            .or_else(|| clean.strip_prefix(r"//"));
+        if let Some(rest) = unc_rest {
+            let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+            if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+                return format!(
+                    "\\\\{}\\{}",
+                    server.to_ascii_lowercase(),
+                    share.to_ascii_lowercase()
+                );
+            }
+        }
+
+        "local:default".to_owned()
+    }
+
+    fn facts_for(&self, path: &str) -> VolumeFacts {
+        let root = Self::root_for(path);
+        if let Some(facts) = self
+            .facts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&root)
+            .cloned()
+        {
+            return facts;
+        }
+
+        let mut guard = self
+            .facts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(facts) = guard.get(&root).cloned() {
+            return facts;
+        }
+
+        let clean = strip_extended_prefix(path.trim());
+        let drive = crate::platform::topology::extract_drive_letter(&clean);
+        let facts = if is_remote_url(path) {
+            VolumeFacts {
+                is_network: true,
+                ..VolumeFacts::default()
+            }
+        } else if let Some(drive) = drive {
+            VolumeFacts {
+                disk_number: crate::platform::topology::get_drive_device_number(drive),
+                is_network: crate::core::fs_extra::is_network_drive_or_unc(path),
+                supports_block_cloning:
+                    crate::platform::block_clone::volume_supports_block_cloning(path),
+            }
+        } else {
+            VolumeFacts {
+                is_network: clean.starts_with(r"\\") || clean.starts_with(r"//"),
+                ..VolumeFacts::default()
+            }
+        };
+        guard.insert(root, facts.clone());
+        facts
+    }
+
+    fn disk_queue_key(&self, destination: &str) -> String {
+        match RemoteEndpoint::parse(destination) {
+            RemoteEndpoint::Ftp { host, port, .. } => {
+                format!("ftp:{}:{}", host.to_ascii_lowercase(), port)
+            }
+            RemoteEndpoint::WebDav { host, port, .. } => {
+                format!("webdav:{}:{}", host.to_ascii_lowercase(), port)
+            }
+            RemoteEndpoint::Sftp { host, port, .. } => {
+                format!("sftp:{}:{}", host.to_ascii_lowercase(), port)
+            }
+            RemoteEndpoint::Nfs3 {
+                host, port, export, ..
+            } => {
+                format!(
+                    "nfs3:{}:{}:{}",
+                    host.to_ascii_lowercase(),
+                    port,
+                    export.to_ascii_lowercase()
+                )
+            }
+            RemoteEndpoint::Local(_) | RemoteEndpoint::Nfs(_) => {
+                let facts = self.facts_for(destination);
+                if let Some(disk_num) = facts.disk_number {
+                    return format!("disk:{disk_num}");
+                }
+                if let Some(drive) = crate::platform::topology::extract_drive_letter(destination) {
+                    return format!("drive:{}", drive.to_ascii_uppercase());
+                }
+                let root = Self::root_for(destination);
+                if root.starts_with(r"\\") {
+                    return format!("unc:{root}");
+                }
+                "local:default".to_owned()
+            }
+        }
+    }
+
+    fn supports_block_cloning(&self, path: &str) -> bool {
+        self.facts_for(path).supports_block_cloning
+    }
+
+    fn is_network(&self, path: &str) -> bool {
+        self.facts_for(path).is_network
+    }
+}
+
 /// All state a worker thread needs. The owner (`CopyEngine`) keeps the joiner handles separate.
 struct Shared {
     queue: JobQueue,
@@ -943,6 +1096,8 @@ struct Shared {
     rate_limiter: Arc<crate::core::rate_limiter::TokenBucketRateLimiter>,
     /// Per-drive/mount serialization locks when `disk_aware_queue` is enabled.
     drive_queue_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Run-scoped volume topology and filesystem capability cache.
+    volume_probe_cache: VolumeProbeCache,
     #[cfg(test)]
     test_pause_on_next_progress: AtomicBool,
     #[cfg(test)]
@@ -950,6 +1105,7 @@ struct Shared {
 }
 
 /// Computes the physical drive/mount serialization key for disk-aware queueing.
+#[cfg(test)]
 pub(crate) fn disk_queue_key(destination: &str) -> String {
     match RemoteEndpoint::parse(destination) {
         RemoteEndpoint::Ftp { host, port, .. } => {
@@ -1061,6 +1217,22 @@ mod phase3_engine_tests {
     }
 
     #[test]
+    fn volume_probe_cache_normalizes_local_and_unc_roots() {
+        assert_eq!(
+            VolumeProbeCache::root_for(r"c:\alpha\one.bin"),
+            VolumeProbeCache::root_for(r"C:\beta\two.bin")
+        );
+        assert_eq!(
+            VolumeProbeCache::root_for(r"\\?\UNC\NAS01\Media\a.bin"),
+            VolumeProbeCache::root_for(r"\\NAS01\MEDIA\b.bin")
+        );
+        assert_eq!(
+            VolumeProbeCache::root_for(r"\\NAS01\Media\a.bin"),
+            r"\\nas01\media"
+        );
+    }
+
+    #[test]
     fn copy_engine_older_or_diff_and_blake3_verify_sets_verified_flag() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -1161,7 +1333,7 @@ mod phase3_engine_tests {
 
 impl Shared {
     fn drive_queue_mutex(&self, destination: &str) -> Arc<Mutex<()>> {
-        let key = disk_queue_key(destination);
+        let key = self.volume_probe_cache.disk_queue_key(destination);
         let mut locks = self
             .drive_queue_locks
             .lock()
@@ -2824,8 +2996,8 @@ impl Shared {
             && !options.dry_run
             && !options.verify
             && item.size > 0
-            && crate::platform::block_clone::volume_supports_block_cloning(&item.source)
-            && crate::platform::block_clone::volume_supports_block_cloning(&item.destination)
+            && self.volume_probe_cache.supports_block_cloning(&item.source)
+            && self.volume_probe_cache.supports_block_cloning(&item.destination)
         {
             if crate::platform::block_clone::try_block_clone_paths(
                 &source_extended,
@@ -2874,7 +3046,7 @@ impl Shared {
             && item.kind == JobKind::Copy
             && !options.verify
             && !Self::direct_io_eligible(&item, options)
-            && !crate::core::fs_extra::is_network_drive_or_unc(&item.destination)
+            && !self.volume_probe_cache.is_network(&item.destination)
         {
             if self.execute_small_file_copy(
                 &mut item,
@@ -6793,6 +6965,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.volume_probe_cache.clear();
 
         self.total_files.store(items.len() as u64, Ordering::SeqCst);
         self.completed_files.store(0, Ordering::SeqCst);
@@ -6904,6 +7077,7 @@ impl CopyEngine {
                 undo_log: Mutex::new(None),
                 rate_limiter: Arc::new(crate::core::rate_limiter::TokenBucketRateLimiter::new(0)),
                 drive_queue_locks: Mutex::new(HashMap::new()),
+                volume_probe_cache: VolumeProbeCache::new(),
                 #[cfg(test)]
                 test_pause_on_next_progress: AtomicBool::new(false),
                 #[cfg(test)]
@@ -7006,6 +7180,10 @@ impl CopyEngine {
             .and_then(|p| crate::core::undo::UndoLog::create(p).ok());
 
         self.shared.reset_for_start(active_items);
+        for item in active_items {
+            let _ = self.shared.volume_probe_cache.facts_for(&item.source);
+            let _ = self.shared.volume_probe_cache.facts_for(&item.destination);
+        }
         *self
             .shared
             .options
@@ -7168,8 +7346,8 @@ impl CopyEngine {
                         // Single-channel SD/USB flash controllers thrash heavily under >2 concurrent readers/writers.
                         count = count.min(2);
                     }
-                    if crate::core::fs_extra::is_network_drive_or_unc(src)
-                        || crate::core::fs_extra::is_network_drive_or_unc(dst)
+                    if self.shared.volume_probe_cache.is_network(src)
+                        || self.shared.volume_probe_cache.is_network(dst)
                     {
                         // Cap concurrent SMB/UNC streams so 32 workers do not saturate a single SMB session.
                         count = count.min(4);
