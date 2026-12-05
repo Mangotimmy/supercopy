@@ -17,7 +17,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-use crate::core::hash::{HashAlgo, StreamHasher};
+use crate::core::hash::{FileHasher, HashAlgo};
 use crate::core::remote::mask_url_password;
 use crate::core::types::CopyOptions;
 
@@ -266,7 +266,7 @@ fn escape(value: &str) -> String {
 fn source_hash(path: &str, algo: HashAlgo) -> Option<Vec<u8>> {
     let extended = crate::core::path_utils::to_extended_path(path);
     let mut file = std::fs::File::open(&extended).ok()?;
-    let mut hasher = StreamHasher::new(algo);
+    let mut hasher = FileHasher::new(algo);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         use std::io::Read;
@@ -274,7 +274,7 @@ fn source_hash(path: &str, algo: HashAlgo) -> Option<Vec<u8>> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        hasher.update(&buffer[..read]).ok()?;
     }
-    Some(hasher.finish())
+    hasher.finish().ok()
 }

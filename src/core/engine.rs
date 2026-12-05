@@ -7981,7 +7981,7 @@ fn hash_file_opt_cancel(
     })?;
     let handle = ScopedHandle::new(handle);
 
-    let mut hasher = crate::core::hash::StreamHasher::new(algo);
+    let mut hasher = crate::core::hash::FileHasher::new(algo);
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -8009,9 +8009,11 @@ fn hash_file_opt_cancel(
         if bytes_read == 0 {
             break;
         }
-        hasher.update(&buffer[..bytes_read as usize]);
+        hasher
+            .update(&buffer[..bytes_read as usize])
+            .map_err(|_| ERROR_READ_FAULT.0)?;
     }
-    Ok(hasher.finish())
+    hasher.finish().map_err(|_| ERROR_READ_FAULT.0)
 }
 
 /// Computes the SHA-256 of the file at `path`. Public to the crate's tests; the engine uses it for

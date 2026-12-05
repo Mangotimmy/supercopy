@@ -1,11 +1,12 @@
 //! Zero-dependency streaming hash algorithms used by verification.
 //!
 //! Supported (settings `hash_algo`): xxHash64, MD5, SHA-1, SHA-256, SHA-512, SHA3-256, SHA3-512.
-//! Everything is implemented in pure Rust so the executable stays runtime-free and offline.
+//! Algorithm state is implemented in pure Rust; file-oriented SHA-256 uses Windows CNG when
+//! available and falls back to the portable implementation.
 
 use std::sync::OnceLock;
 
-use crate::core::crypto_hash::Sha256;
+use crate::core::crypto_hash::{CngSha256, Sha256};
 
 /// Hash algorithm selected for verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,6 +129,41 @@ impl StreamHasher {
             Self::Sha256(h) => h.finalize().to_vec(),
             Self::Sha512(h) => h.finish().to_vec(),
             Self::Sha3(h) => h.finish(),
+        }
+    }
+}
+
+/// File-oriented hasher that accelerates SHA-256 with CNG and falls back to the portable
+/// implementation when the provider cannot be initialized.
+pub(crate) enum FileHasher {
+    CngSha256(CngSha256),
+    Portable(StreamHasher),
+}
+
+impl FileHasher {
+    pub(crate) fn new(algo: HashAlgo) -> Self {
+        if algo == HashAlgo::Sha256 {
+            if let Ok(hasher) = CngSha256::new() {
+                return Self::CngSha256(hasher);
+            }
+        }
+        Self::Portable(StreamHasher::new(algo))
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::CngSha256(hasher) => hasher.update(data),
+            Self::Portable(hasher) => {
+                hasher.update(data);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::CngSha256(hasher) => hasher.finalize().map(|digest| digest.to_vec()),
+            Self::Portable(hasher) => Ok(hasher.finish()),
         }
     }
 }

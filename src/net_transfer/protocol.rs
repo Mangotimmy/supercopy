@@ -2,14 +2,9 @@
 //! zero-allocation 64 KiB payload streaming, hand-written JSON manifest serialization, and
 //! path-traversal sanitization for P2P LAN file transfer.
 
+pub use crate::core::crypto_hash::CngSha256;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use windows::core::PCWSTR;
-use windows::Win32::Security::Cryptography::{
-    BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
-    BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
-    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
-};
 
 /// Magic header prefix `"SC"` (`[0x53, 0x43]`).
 pub const MAGIC_BYTES: [u8; 2] = [0x53, 0x43];
@@ -154,91 +149,6 @@ impl PacketHeader {
             .read_exact(&mut buf)
             .map_err(|e| format!("Failed to read packet header: {e}"))?;
         Self::from_bytes(&buf)
-    }
-}
-
-/// Hardware-accelerated Win32 Cryptography Next Generation (CNG) SHA-256 streaming hasher.
-pub struct CngSha256 {
-    alg: BCRYPT_ALG_HANDLE,
-    hash: BCRYPT_HASH_HANDLE,
-}
-
-impl CngSha256 {
-    /// Opens a Win32 CNG `BCRYPT_SHA256_ALGORITHM` provider and creates a streaming hash handle.
-    pub fn new() -> Result<Self, String> {
-        unsafe {
-            let mut alg = BCRYPT_ALG_HANDLE::default();
-            let status = BCryptOpenAlgorithmProvider(
-                &mut alg,
-                BCRYPT_SHA256_ALGORITHM,
-                PCWSTR::null(),
-                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
-            );
-            if status.0 < 0 {
-                return Err(format!(
-                    "BCryptOpenAlgorithmProvider(SHA256) failed: 0x{:08X}",
-                    status.0 as u32
-                ));
-            }
-            let mut hash = BCRYPT_HASH_HANDLE::default();
-            let hstatus = BCryptCreateHash(alg, &mut hash, None, None, 0);
-            if hstatus.0 < 0 {
-                let _ = BCryptCloseAlgorithmProvider(alg, 0);
-                return Err(format!(
-                    "BCryptCreateHash(SHA256) failed: 0x{:08X}",
-                    hstatus.0 as u32
-                ));
-            }
-            Ok(Self { alg, hash })
-        }
-    }
-
-    /// Feeds a byte slice into the running SHA-256 calculation.
-    pub fn update(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        unsafe {
-            let status = BCryptHashData(self.hash, data, 0);
-            if status.0 < 0 {
-                return Err(format!("BCryptHashData failed: 0x{:08X}", status.0 as u32));
-            }
-            Ok(())
-        }
-    }
-
-    /// Finalizes the SHA-256 calculation and returns the 32-byte raw digest.
-    pub fn finalize(self) -> Result<[u8; 32], String> {
-        let mut digest = [0u8; 32];
-        unsafe {
-            let status = BCryptFinishHash(self.hash, &mut digest, 0);
-            if status.0 < 0 {
-                return Err(format!("BCryptFinishHash failed: 0x{:08X}", status.0 as u32));
-            }
-        }
-        Ok(digest)
-    }
-
-    /// Computes the SHA-256 digest of a slice in one shot.
-    pub fn digest_bytes(data: &[u8]) -> Result<[u8; 32], String> {
-        let mut hasher = Self::new()?;
-        hasher.update(data)?;
-        hasher.finalize()
-    }
-}
-
-impl Drop for CngSha256 {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hash.is_invalid() {
-                let _ = BCryptDestroyHash(self.hash);
-                self.hash = BCRYPT_HASH_HANDLE::default();
-            }
-            if !self.alg.is_invalid() {
-                let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
-                self.alg = BCRYPT_ALG_HANDLE::default();
-            }
-        }
     }
 }
 
