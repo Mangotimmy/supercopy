@@ -55,6 +55,8 @@ impl TrayMenuCommand {
 pub struct TrayIcon {
     data: NOTIFYICONDATAW,
     added: bool,
+    last_icon: isize,
+    last_tooltip: String,
 }
 
 impl TrayIcon {
@@ -63,6 +65,8 @@ impl TrayIcon {
         Self {
             data: NOTIFYICONDATAW::default(),
             added: false,
+            last_icon: 0,
+            last_tooltip: String::new(),
         }
     }
 
@@ -81,6 +85,8 @@ impl TrayIcon {
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) };
         if ok.as_bool() {
             self.added = true;
+            self.last_icon = icon.0 as isize;
+            self.last_tooltip = tooltip.to_owned();
             true
         } else {
             false
@@ -89,15 +95,36 @@ impl TrayIcon {
 
     /// Updates icon and tooltip of an already-added icon.
     ///
+    /// Skips the synchronous `Shell_NotifyIconW` Explorer IPC call when neither icon nor tooltip
+    /// changed, and avoids re-sending `NIF_ICON` when only the tooltip text changed.
+    ///
     /// Port of `TrayIcon::Update`.
     pub fn update(&mut self, icon: HICON, tooltip: &str) -> bool {
         if !self.added {
             return false;
         }
-        self.data.uFlags = NIF_ICON | NIF_TIP;
-        self.data.hIcon = icon;
+        let icon_raw = icon.0 as isize;
+        let icon_changed = icon_raw != self.last_icon;
+        let tip_changed = tooltip != self.last_tooltip.as_str();
+        if !icon_changed && !tip_changed {
+            return true;
+        }
+        self.data.uFlags = if icon_changed {
+            NIF_ICON | NIF_TIP
+        } else {
+            NIF_TIP
+        };
+        if icon_changed {
+            self.data.hIcon = icon;
+        }
         copy_to_slice(&mut self.data.szTip, tooltip);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool() }
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool() };
+        if ok {
+            self.last_icon = icon_raw;
+            self.last_tooltip.clear();
+            self.last_tooltip.push_str(tooltip);
+        }
+        ok
     }
 
     /// Removes the icon from the notification area (safe to call repeatedly).
@@ -110,6 +137,8 @@ impl TrayIcon {
         self.data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) };
         self.added = false;
+        self.last_icon = 0;
+        self.last_tooltip.clear();
     }
 
     /// True while the icon is registered with the shell.

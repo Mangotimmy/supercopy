@@ -120,6 +120,16 @@ fn format_help_text() -> String {
            --manifest-scrub <path>     Verify files against an existing manifest\n\
            --report-html <path>        Export transfer report as HTML\n\
            --report-csv <path>         Export transfer report as CSV\n\
+           --pack-sfx <out.exe>        Package --sources into a Self-Hosting SFX executable\n\
+           --pack-iso <out.iso>        Package --sources into a mountable ISO 9660 + Joliet image\n\
+           --iso-label <label>         Volume label for --pack-iso (default: SUPERCOPY)\n\
+           --skip-build-caches         Exclude node_modules/target/.vs/.git when packing SFX/ISO\n\
+           --no-sfx / --silent         Bypass or run SFX auto-extraction silently\n\
+         \n\
+         AGENT CLI & MCP MODE:\n\
+           cli <cmd> [options]         Run unified Agent CLI subcommand (or use SuperCopyCLI.exe)\n\
+           SuperCopyCLI.exe schema     Print machine-readable command & exit-code schema (JSON)\n\
+           SuperCopyCLI.exe mcp        Start zero-crate MCP JSON-RPC 2.0 stdio server\n\
          \n\
          INSTALLATION & SHELL INTEGRATION:\n\
            --install                   Install SuperCopy into %LOCALAPPDATA%\\Programs\\SuperCopy\n\
@@ -234,6 +244,17 @@ fn main() -> ExitCode {
     install_crash_and_panic_hooks();
     let raw_args: Vec<String> = std::env::args().collect();
 
+    // Unified Agent CLI subcommand mode (`SuperCopy.exe cli <subcommand> ...`) sharing the
+    // exact same dispatcher as the synchronous console-subsystem `SuperCopyCLI.exe`.
+    if raw_args
+        .get(1)
+        .map(|a| a.eq_ignore_ascii_case("cli"))
+        .unwrap_or(false)
+    {
+        let code = supercopy::platform::agent_cli::run_cli_args(&raw_args[2..]);
+        return ExitCode::from(code);
+    }
+
     if raw_args.iter().skip(1).any(|a| {
         a.eq_ignore_ascii_case("--help") || a == "-h" || a == "/?" || a.eq_ignore_ascii_case("/help")
     }) {
@@ -313,6 +334,31 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
 
+    // Self-Hosting SFX auto-extraction: if this executable carries an appended `SCPYSFX!` footer,
+    // extract its payload to a sibling folder (or `--dest`) with our Fluent progress window.
+    if !options.no_sfx && !options.install_app && !options.uninstall_app && !options.install_shell && !options.uninstall_shell {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Ok(Some(footer)) = supercopy::core::sfx::detect_sfx_footer(&exe_path) {
+                let dest_override = if options.destination.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&options.destination))
+                };
+                let code = supercopy::ui::sfx_window::run_sfx_self_extract(
+                    &exe_path,
+                    &footer,
+                    dest_override.as_deref(),
+                    options.silent,
+                    !options.silent,
+                );
+                if com_result.is_ok() {
+                    unsafe { CoUninitialize() };
+                }
+                return ExitCode::from(code);
+            }
+        }
+    }
+
     // Application self-installation / uninstallation (docs/function.md section 6).
     //
     // `--install` copies the executable into %LOCALAPPDATA%\Programs\SuperCopy, registers the
@@ -389,6 +435,79 @@ fn try_run_headless_cli(options: &CommandLineOptions) -> Option<u8> {
     use supercopy::core::types::{CopyOptions, CopyProgress, JobItem, JobKind, TransferMode};
     use supercopy::core::undo::rollback_transaction;
     use supercopy::platform::network_monitor::{NetworkGuard, NetworkMonitorConfig, NetworkTarget};
+
+    if !options.pack_sfx_path.is_empty() {
+        if options.sources.is_empty() {
+            eprintln!("--pack-sfx requires --sources");
+            return Some(HeadlessExitCode::PreflightFailed as u8);
+        }
+        let srcs: Vec<PathBuf> = options.sources.iter().map(PathBuf::from).collect();
+        return Some(
+            match supercopy::core::sfx::create_sfx_executable(
+                &srcs,
+                Path::new(&options.pack_sfx_path),
+                None,
+                options.skip_build_caches,
+                &mut |_| {},
+            ) {
+                Ok(s) => {
+                    println!(
+                        "sfx created: files={} dirs={} uncompressed={} payload={} total={}",
+                        s.files_packed,
+                        s.dirs_packed,
+                        s.uncompressed_bytes,
+                        s.compressed_payload_bytes,
+                        s.total_output_bytes
+                    );
+                    HeadlessExitCode::Success as u8
+                }
+                Err(e) => {
+                    eprintln!("sfx pack failed: {e}");
+                    HeadlessExitCode::RuntimeError as u8
+                }
+            },
+        );
+    }
+
+    if !options.pack_iso_path.is_empty() {
+        if options.sources.is_empty() {
+            eprintln!("--pack-iso requires --sources");
+            return Some(HeadlessExitCode::PreflightFailed as u8);
+        }
+        let srcs: Vec<PathBuf> = options.sources.iter().map(PathBuf::from).collect();
+        let iso_opts = supercopy::core::iso_writer::IsoOptions {
+            volume_label: if options.iso_label.is_empty() {
+                "SUPERCOPY".to_string()
+            } else {
+                options.iso_label.clone()
+            },
+            skip_build_caches: options.skip_build_caches,
+        };
+        return Some(
+            match supercopy::core::iso_writer::create_iso_image(
+                &srcs,
+                Path::new(&options.pack_iso_path),
+                &iso_opts,
+                &mut |_, _| {},
+            ) {
+                Ok(s) => {
+                    println!(
+                        "iso created: files={} dirs={} file_bytes={} iso_bytes={} sectors={}",
+                        s.files_written,
+                        s.directories_written,
+                        s.total_file_bytes,
+                        s.iso_bytes,
+                        s.total_sectors
+                    );
+                    HeadlessExitCode::Success as u8
+                }
+                Err(e) => {
+                    eprintln!("iso pack failed: {e}");
+                    HeadlessExitCode::RuntimeError as u8
+                }
+            },
+        );
+    }
 
     if !options.undo_rollback_path.is_empty() {
         return Some(

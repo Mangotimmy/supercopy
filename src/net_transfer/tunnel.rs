@@ -34,8 +34,8 @@ use crate::net_transfer::discovery::is_public_ipv4;
 
 /// 256 KB proxy splice buffer for high-throughput Bore forwarding.
 const PROXY_COPY_BUF_SIZE: usize = 256 * 1024;
-/// 2 MB WinSock send/recv buffer for high-BDP WAN tunnels.
-const TUNNEL_SOCKET_BUF_BYTES: i32 = 2 * 1024 * 1024;
+/// 8 MB WinSock send/recv buffer for high-BDP WAN tunnels.
+const TUNNEL_SOCKET_BUF_BYTES: i32 = 8 * 1024 * 1024;
 /// Win32 `CREATE_NO_WINDOW` process creation flag.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Official Cloudflare Tunnel release download URL (downloaded ONLY on explicit user click).
@@ -704,17 +704,34 @@ impl Drop for CloudflaredProcess {
     }
 }
 
-/// Starts `cloudflared tunnel --url tcp://127.0.0.1:<local_port> --protocol quic` and parses the
-/// assigned `<slug>.trycloudflare.com` hostname from stderr.
-pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, String), String> {
-    let bin = find_cloudflared_binary()
-        .ok_or_else(|| "cloudflared.exe not found (install in Settings → LAN P2P)".to_owned())?;
-    let url = format!("tcp://127.0.0.1:{local_port}");
-    let mut proc = CloudflaredProcess::spawn(
-        &bin,
-        &["tunnel", "--url", &url, "--protocol", "quic", "--no-autoupdate"],
-        true,
-    )?;
+/// Builds CLI arguments for `cloudflared tunnel` with explicit edge protocol (`quic` or `http2`),
+/// `--no-autoupdate`, and `--loglevel error` to eliminate background overhead.
+pub fn build_cloudflared_tunnel_args(local_port: u16, protocol: &str) -> Vec<String> {
+    let proto = match protocol.trim().to_ascii_lowercase().as_str() {
+        "http2" => "http2",
+        _ => "quic",
+    };
+    vec![
+        "tunnel".to_owned(),
+        "--url".to_owned(),
+        format!("tcp://127.0.0.1:{local_port}"),
+        "--protocol".to_owned(),
+        proto.to_owned(),
+        "--no-autoupdate".to_owned(),
+        "--loglevel".to_owned(),
+        "error".to_owned(),
+    ]
+}
+
+fn try_start_cloudflare_sender_with_protocol(
+    bin: &Path,
+    local_port: u16,
+    protocol: &str,
+    wait_timeout: Duration,
+) -> Result<(CloudflaredProcess, String), String> {
+    let args = build_cloudflared_tunnel_args(local_port, protocol);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut proc = CloudflaredProcess::spawn(bin, &arg_refs, true)?;
     let stderr = proc
         .child
         .stderr
@@ -740,9 +757,38 @@ pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, S
             }
         }
     });
-    match rx.recv_timeout(Duration::from_secs(20)) {
+    match rx.recv_timeout(wait_timeout) {
         Ok(slug) => Ok((proc, slug)),
-        Err(_) => Err("Timed out waiting for Cloudflare Quick Tunnel hostname".to_owned()),
+        Err(_) => Err(format!(
+            "Timed out waiting for Cloudflare Quick Tunnel hostname ({protocol})"
+        )),
+    }
+}
+
+/// Starts `cloudflared tunnel --url tcp://127.0.0.1:<local_port> --protocol quic --no-autoupdate --loglevel error`
+/// and automatically falls back to `--protocol http2` if UDP 7844 / QUIC is blocked by the ISP/firewall.
+pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, String), String> {
+    let bin = find_cloudflared_binary()
+        .ok_or_else(|| "cloudflared.exe not found (install in Settings → LAN P2P)".to_owned())?;
+    match try_start_cloudflare_sender_with_protocol(
+        &bin,
+        local_port,
+        "quic",
+        Duration::from_secs(10),
+    ) {
+        Ok(ready) => Ok(ready),
+        Err(quic_err) => {
+            crate::platform::console::log_event(
+                "P2P-CF",
+                &format!("QUIC tunnel failed ({quic_err}); falling back to HTTP/2"),
+            );
+            try_start_cloudflare_sender_with_protocol(
+                &bin,
+                local_port,
+                "http2",
+                Duration::from_secs(12),
+            )
+        }
     }
 }
 
@@ -784,6 +830,28 @@ pub fn start_cloudflare_receiver_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudflared_arg_builder_enforces_quic_no_autoupdate_error_log_and_http2_fallback() {
+        let quic = build_cloudflared_tunnel_args(53319, "quic");
+        assert_eq!(
+            quic,
+            vec![
+                "tunnel",
+                "--url",
+                "tcp://127.0.0.1:53319",
+                "--protocol",
+                "quic",
+                "--no-autoupdate",
+                "--loglevel",
+                "error",
+            ]
+        );
+        let http2 = build_cloudflared_tunnel_args(53319, "http2");
+        assert!(http2.contains(&"http2".to_string()));
+        assert!(http2.contains(&"--no-autoupdate".to_string()));
+        assert!(http2.contains(&"--loglevel".to_string()));
+    }
 
     #[test]
     fn parses_trycloudflare_slug_from_stderr_banner() {

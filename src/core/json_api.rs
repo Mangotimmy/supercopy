@@ -25,6 +25,8 @@ pub enum HeadlessExitCode {
     Cancelled = 3,
     /// Pre-flight safety check failed (e.g. insufficient free disk space).
     PreflightFailed = 4,
+    /// Blocked by agent safety policy (e.g. path escaped `--root` / `SUPERCOPY_AGENT_ROOT` jail).
+    PolicyBlocked = 5,
 }
 
 impl HeadlessExitCode {

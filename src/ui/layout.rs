@@ -1863,9 +1863,9 @@ impl Layout {
         let search_center = (nav_edge + search_min_right) * 0.5;
         layout.search_box = theme::rect(
             search_center - search_w * 0.5,
-            7.0,
+            8.0,
             search_center + search_w * 0.5,
-            41.0,
+            40.0,
         );
         let panel_w = 400.0f32.max(search_w).min((width - 24.0).max(200.0));
         let panel_l = (search_center - panel_w * 0.5)

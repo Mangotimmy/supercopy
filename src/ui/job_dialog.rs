@@ -721,37 +721,50 @@ unsafe fn step_time_value(control: HWND, delta_minutes: i32) {
     set_time_value(control, &formatted);
 }
 
-/// Pops up a menu of saved Remote Sites (FTP/FTPS/SFTP/WebDAV/NFS) + UNC network share preset.
-unsafe fn pick_remote_or_unc_location(owner: HWND, target_edit: HWND, append: bool) {
+/// Pops up a Windows 11 Fluent menu of saved Remote Sites (FTP/FTPS/SFTP/WebDAV/NFS) + UNC network share preset.
+unsafe fn pick_remote_or_unc_location(
+    owner: HWND,
+    target_edit: HWND,
+    append: bool,
+    is_dark: bool,
+    dpi: u32,
+) {
+    use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
     let sites = crate::core::remote::credentials::load_sites();
-    if let Ok(menu) = CreatePopupMenu() {
-        for (i, site) in sites.iter().enumerate() {
-            let label = format!("{} ({} · {}:{})", site.name, site.protocol.to_ascii_uppercase(), site.host, site.port);
-            let w = to_wide(&label);
-            let _ = AppendMenuW(menu, MF_STRING, 5000 + i, PCWSTR::from_raw(w.as_ptr()));
-        }
-        if !sites.is_empty() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let unc_label = to_wide(crate::ui::i18n::tf("job.unc_label"));
-        let _ = AppendMenuW(menu, MF_STRING, 5999, PCWSTR::from_raw(unc_label.as_ptr()));
-
-        let mut pt = windows::Win32::Foundation::POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            0,
-            owner,
-            None,
+    let mut menu = FluentMenu::new();
+    for (i, site) in sites.iter().enumerate() {
+        let label = format!(
+            "{} ({} · {}:{})",
+            site.name,
+            site.protocol.to_ascii_uppercase(),
+            site.host,
+            site.port
         );
-        let _ = DestroyMenu(menu);
-        let chosen = if cmd.0 == 5999 {
+        menu = menu.item((5000 + i) as u32, label).icon(MenuIcon::Globe);
+    }
+    if !sites.is_empty() {
+        menu = menu.separator();
+    }
+    menu = menu
+        .item(5999, crate::ui::i18n::tf("job.unc_label"))
+        .icon(MenuIcon::Drive);
+
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let mut client_anim: i32 = 1;
+    let reduced_motion = SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        Some(&mut client_anim as *mut i32 as *mut std::ffi::c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok()
+        && client_anim == 0;
+    if let Some(cmd) = menu.show(owner, pt, is_dark, dpi, reduced_motion) {
+        let chosen = if cmd == 5999 {
             Some("\\\\server\\share".to_string())
-        } else if cmd.0 >= 5000 && ((cmd.0 - 5000) as usize) < sites.len() {
-            Some(sites[(cmd.0 - 5000) as usize].to_url(None))
+        } else if cmd >= 5000 && ((cmd - 5000) as usize) < sites.len() {
+            Some(sites[(cmd - 5000) as usize].to_url(None))
         } else {
             None
         };
@@ -1113,7 +1126,13 @@ unsafe fn handle_job_dlg_msg(
                     }
                 }
                 ID_BTN_SRC_REMOTE => {
-                    pick_remote_or_unc_location(hwnd, state.source_edit, true);
+                    pick_remote_or_unc_location(
+                        hwnd,
+                        state.source_edit,
+                        true,
+                        state.is_dark,
+                        state.dpi,
+                    );
                 }
                 ID_BTN_DEST_DIR => {
                     if let Some(folder) = crate::ui::dialogs::browse_for_folder(hwnd) {
@@ -1121,7 +1140,13 @@ unsafe fn handle_job_dlg_msg(
                     }
                 }
                 ID_BTN_DEST_REMOTE => {
-                    pick_remote_or_unc_location(hwnd, state.dest_edit, false);
+                    pick_remote_or_unc_location(
+                        hwnd,
+                        state.dest_edit,
+                        false,
+                        state.is_dark,
+                        state.dpi,
+                    );
                 }
                 ID_BTN_SAVE => {
                     let name = get_text(state.name_edit).trim().to_string();

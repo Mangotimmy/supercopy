@@ -16,6 +16,7 @@ use crate::core::path_utils::to_wide;
 // `Win32::System::WindowsProgramming`, so the non-duplicate ones used locally are kept here.
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
 
 /// One present drive letter with the details the topology page shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,10 +101,100 @@ fn human_gb(bytes: u64) -> String {
     }
 }
 
+/// Queries `GetVolumeInformationW` + `GetDiskFreeSpaceExW` for a single drive root.
+/// For potentially slow remote/cloud/virtual drives (`DRIVE_REMOTE` or cloud DOS targets),
+/// executes the kernel probe on a bounded helper thread with a 600 ms timeout so a hung
+/// SMB share or cloud filter driver (`drivefsext`, `CoreSync`, WebDAV) never stalls the caller.
+fn probe_volume_and_space(
+    root: &str,
+    potentially_slow: bool,
+) -> (bool, String, String, bool, u64) {
+    let probe = move |root_owned: String| -> (bool, String, String, bool, u64) {
+        let root_wide = to_wide(&root_owned);
+        let mut label_buf = [0u16; 64];
+        let mut fs_buf = [0u16; 32];
+        // SAFETY: all out-buffers are sized for their documented maximums.
+        let info_ok = unsafe {
+            GetVolumeInformationW(
+                PCWSTR::from_raw(root_wide.as_ptr()),
+                Some(&mut label_buf),
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+        }
+        .is_ok();
+        let label = if info_ok {
+            String::from_utf16_lossy(&label_buf[..label_len(&label_buf)])
+        } else {
+            String::new()
+        };
+        let file_system = if info_ok {
+            String::from_utf16_lossy(&fs_buf[..label_len(&fs_buf)])
+        } else {
+            String::new()
+        };
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let mut available: u64 = 0;
+        // SAFETY: out-parameters point at live locals.
+        let space_ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR::from_raw(root_wide.as_ptr()),
+                Some(&mut available),
+                Some(&mut total),
+                Some(&mut free),
+            )
+        }
+        .is_ok();
+        (info_ok, label, file_system, space_ok, if space_ok { total } else { 0 })
+    };
+
+    if !potentially_slow {
+        return probe(root.to_owned());
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root_owned = root.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("drive-probe".to_owned())
+        .spawn(move || {
+            let _ = tx.send(probe(root_owned));
+        });
+    rx.recv_timeout(std::time::Duration::from_millis(600))
+        .unwrap_or((false, String::new(), String::new(), false, 0))
+}
+
+fn is_potentially_slow_drive(drive_type: u32, dos_target: Option<&str>) -> bool {
+    if drive_type == DRIVE_REMOTE || drive_type == DRIVE_CDROM {
+        return true;
+    }
+    if let Some(target) = dos_target {
+        let lower = target.to_ascii_lowercase();
+        if lower.contains("lanmanredirector")
+            || lower.contains("mup\\")
+            || lower.contains("webdav")
+            || lower.contains("drivefs")
+            || lower.contains("google")
+            || lower.contains("rclone")
+            || lower.contains("winfsp")
+            || lower.contains("dokan")
+            || lower.contains("cbFS")
+            || lower.contains("cbfs")
+            || lower.contains("cloud")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Enumerates every present drive letter, sorted alphabetically.
 ///
 /// Never fails: a drive that cannot be queried (empty card reader, permission-restricted network
-/// share) is still returned with `ready = false` so the user can see and select the letter.
+/// share, or hung cloud filter driver) is still returned with `ready = false` so the user can see
+/// and select the letter without blocking the caller indefinitely.
 pub fn enumerate_drives() -> Vec<DriveEntry> {
     // SAFETY: GetLogicalDrives takes no parameters and returns a bitmask.
     let mask = unsafe { GetLogicalDrives() };
@@ -117,52 +208,19 @@ pub fn enumerate_drives() -> Vec<DriveEntry> {
         let root = format!("{letter}:\\");
         let root_wide = to_wide(&root);
 
-        // SAFETY: the root path is NUL-terminated and outlives the calls.
+        // SAFETY: the root path is NUL-terminated and outlives the call.
         let drive_type = unsafe { GetDriveTypeW(PCWSTR::from_raw(root_wide.as_ptr())) };
 
-        let mut label_buf = [0u16; 64];
-        let mut fs_buf = [0u16; 32];
-        // SAFETY: all out-buffers are sized for their documented maximums; the three optional u32
-        // out-parameters are not needed and are passed as `None`.
-        let info_ok = unsafe {
-            GetVolumeInformationW(
-                PCWSTR::from_raw(root_wide.as_ptr()),
-                Some(&mut label_buf),
-                None,
-                None,
-                None,
-                Some(&mut fs_buf),
-            )
-        }
-        .is_ok();
-
-        let label = if info_ok {
-            String::from_utf16_lossy(&label_buf[..label_len(&label_buf)])
-        } else {
-            String::new()
-        };
-        let file_system = if info_ok {
-            String::from_utf16_lossy(&fs_buf[..label_len(&fs_buf)])
-        } else {
-            String::new()
-        };
-
-        let mut total: u64 = 0;
-        let mut free: u64 = 0;
-        let mut available: u64 = 0;
-        // SAFETY: the out-parameters point at live locals.
-        let space_ok = unsafe {
-            GetDiskFreeSpaceExW(
-                PCWSTR::from_raw(root_wide.as_ptr()),
-                Some(&mut available),
-                Some(&mut total),
-                Some(&mut free),
-            )
-        }
-        .is_ok();
-
+        // Pure kernel object-namespace lookup (never blocks on SMB/cloud filter drivers).
         let dos_target = crate::platform::topology::query_dos_device_target(letter);
-        let physical_disk = crate::platform::topology::get_drive_device_number(letter);
+        let slow = is_potentially_slow_drive(drive_type, dos_target.as_deref());
+        let (info_ok, label, file_system, space_ok, total) = probe_volume_and_space(&root, slow);
+
+        let physical_disk = if slow {
+            None
+        } else {
+            crate::platform::topology::get_drive_device_number(letter)
+        };
         let kind = crate::platform::topology::classify_drive_kind(
             drive_type,
             dos_target.as_deref(),
@@ -189,7 +247,7 @@ pub fn enumerate_drives() -> Vec<DriveEntry> {
             ready: ready && space_ok,
             physical_disk,
             rotational,
-            total_bytes: if space_ok { total } else { 0 },
+            total_bytes: total,
         });
     }
 

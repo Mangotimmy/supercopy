@@ -7,6 +7,7 @@
 //! - UDP Multicast discovery on `224.0.0.167:53318` with `SO_REUSEADDR`.
 //! - Manual `IP:Port` endpoint parser for restricted/AP-isolated networks.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::time::Duration;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -215,6 +216,159 @@ pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
             curr = adapter.Next;
         }
         results
+    }
+}
+
+/// Enumerates **all** active unicast IPv4 addresses on this machine (physical, virtual/VPN,
+/// loopback) for strict self-machine filtering in LAN discovery so secondary SuperCopy instances
+/// on the same computer never appear as remote LAN devices.
+pub fn enumerate_all_local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32_768;
+    let mut buffer = vec![0u8; buf_len as usize];
+    let mut results = vec![Ipv4Addr::LOCALHOST];
+
+    unsafe {
+        let first_try = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut buf_len,
+        );
+        if first_try == 111 {
+            buffer.resize(buf_len as usize, 0);
+            if GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            ) != 0
+            {
+                return results;
+            }
+        } else if first_try != 0 {
+            return results;
+        }
+
+        let mut curr = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !curr.is_null() {
+            let adapter = &*curr;
+            if adapter.OperStatus == IfOperStatusUp {
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let ua = &*unicast;
+                    let sa = ua.Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let octets = sin.sin_addr.S_un.S_addr.to_ne_bytes();
+                        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                        if !ip.is_unspecified() && !ip.is_multicast() && !results.contains(&ip) {
+                            results.push(ip);
+                        }
+                    }
+                    unicast = ua.Next;
+                }
+            }
+            curr = adapter.Next;
+        }
+    }
+    results
+}
+
+/// Deduplicated LAN peer table that:
+/// 1. Filters out every beacon belonging to this machine (matching `self_instance_id`, loopback,
+///    or any local interface IPv4 — preventing multiple SuperCopy windows on the same PC from
+///    discovering each other).
+/// 2. Collapses multiple SuperCopy instances running on the same remote host (`Ipv4Addr`) into a
+///    single visible device entry, deterministically preferring the lowest active `tcp_port`
+///    (e.g. `53318`) with automatic failover if that primary instance closes and expires.
+#[derive(Debug, Default)]
+pub struct PeerTable {
+    by_host: HashMap<Ipv4Addr, HashMap<u16, DiscoveredPeer>>,
+    last_snapshot: Vec<DiscoveredPeer>,
+}
+
+impl PeerTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or refreshes a discovered beacon if it is not from this local machine.
+    /// Returns `Some(updated_list)` when the visible deduplicated peer list changed.
+    pub fn record_beacon(
+        &mut self,
+        peer: DiscoveredPeer,
+        packet_src_ip: Option<Ipv4Addr>,
+        self_instance_id: &str,
+        local_ips: &[Ipv4Addr],
+    ) -> Option<Vec<DiscoveredPeer>> {
+        if peer.instance_id == self_instance_id || peer.ip.is_loopback() {
+            return None;
+        }
+        if local_ips.contains(&peer.ip) {
+            return None;
+        }
+        if let Some(src_ip) = packet_src_ip {
+            if src_ip.is_loopback() || local_ips.contains(&src_ip) {
+                return None;
+            }
+        }
+        self.by_host
+            .entry(peer.ip)
+            .or_default()
+            .insert(peer.tcp_port, peer);
+        self.snapshot_if_changed()
+    }
+
+    /// Removes any endpoints not seen within `ttl_ms` (and purges any hosts matching `local_ips`
+    /// if the machine's IP changed). Returns `Some(updated_list)` if the visible list changed.
+    pub fn prune(
+        &mut self,
+        now_ms: u64,
+        ttl_ms: u64,
+        local_ips: &[Ipv4Addr],
+    ) -> Option<Vec<DiscoveredPeer>> {
+        self.by_host.retain(|ip, ports| {
+            if ip.is_loopback() || local_ips.contains(ip) {
+                return false;
+            }
+            ports.retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= ttl_ms);
+            !ports.is_empty()
+        });
+        self.snapshot_if_changed()
+    }
+
+    /// Projects the deduplicated peer list: at most one entry per `Ipv4Addr` (lowest active port),
+    /// sorted by `(hostname, ip)`.
+    pub fn deduplicated(&self) -> Vec<DiscoveredPeer> {
+        let mut list: Vec<DiscoveredPeer> = self
+            .by_host
+            .values()
+            .filter_map(|ports| {
+                ports
+                    .iter()
+                    .min_by_key(|(port, _)| **port)
+                    .map(|(_, peer)| peer.clone())
+            })
+            .collect();
+        list.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.ip.cmp(&b.ip)));
+        list
+    }
+
+    fn snapshot_if_changed(&mut self) -> Option<Vec<DiscoveredPeer>> {
+        let next = self.deduplicated();
+        let changed = next.len() != self.last_snapshot.len()
+            || next.iter().zip(self.last_snapshot.iter()).any(|(a, b)| {
+                a.ip != b.ip || a.tcp_port != b.tcp_port || a.hostname != b.hostname
+            });
+        if changed {
+            self.last_snapshot = next.clone();
+            Some(next)
+        } else {
+            None
+        }
     }
 }
 
@@ -990,5 +1144,83 @@ mod tests {
         wrong_type[1] = 0x02;
         assert_eq!(parse_stun_mapped_endpoint(&wrong_type), None);
         assert_eq!(build_stun_binding_request()[1], 0x01);
+    }
+
+    #[test]
+    fn peer_table_filters_self_instances_and_deduplicates_remote_hosts() {
+        let mut table = PeerTable::new();
+        let local_ips = [Ipv4Addr::new(192, 168, 5, 10), Ipv4Addr::LOCALHOST];
+        let self_id = "sc-100-53318";
+
+        // Another SuperCopy instance on THIS SAME PC (different pid & port 53320) must be ignored.
+        let self_second_instance = DiscoveredPeer {
+            instance_id: "sc-200-53320".to_owned(),
+            hostname: "LAPTOP-MANGO".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 5, 10),
+            tcp_port: 53320,
+            last_seen_ms: 1_000,
+        };
+        assert!(table
+            .record_beacon(
+                self_second_instance,
+                Some(Ipv4Addr::new(192, 168, 5, 10)),
+                self_id,
+                &local_ips
+            )
+            .is_none());
+        assert!(table.deduplicated().is_empty());
+
+        // Remote PC running TWO instances (ports 53321 and 53318) collapses to ONE row preferring 53318.
+        let remote_second = DiscoveredPeer {
+            instance_id: "sc-301-53321".to_owned(),
+            hostname: "MANGOAU_DESKTOP".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 5, 5),
+            tcp_port: 53321,
+            last_seen_ms: 1_000,
+        };
+        let list = table
+            .record_beacon(remote_second, Some(Ipv4Addr::new(192, 168, 5, 5)), self_id, &local_ips)
+            .expect("first remote host emits update");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tcp_port, 53321);
+
+        let remote_primary = DiscoveredPeer {
+            instance_id: "sc-300-53318".to_owned(),
+            hostname: "MANGOAU_DESKTOP".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 5, 5),
+            tcp_port: 53318,
+            last_seen_ms: 2_000,
+        };
+        let list = table
+            .record_beacon(remote_primary, Some(Ipv4Addr::new(192, 168, 5, 5)), self_id, &local_ips)
+            .expect("lower primary port replaces secondary");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tcp_port, 53318);
+
+        // Refreshing the secondary instance keeps the single entry pinned to primary 53318.
+        let remote_second_refresh = DiscoveredPeer {
+            instance_id: "sc-301-53321".to_owned(),
+            hostname: "MANGOAU_DESKTOP".to_owned(),
+            ip: Ipv4Addr::new(192, 168, 5, 5),
+            tcp_port: 53321,
+            last_seen_ms: 16_000,
+        };
+        assert!(table
+            .record_beacon(
+                remote_second_refresh,
+                Some(Ipv4Addr::new(192, 168, 5, 5)),
+                self_id,
+                &local_ips
+            )
+            .is_none());
+        assert_eq!(table.deduplicated().len(), 1);
+        assert_eq!(table.deduplicated()[0].tcp_port, 53318);
+
+        // Once the primary instance (last seen at 2_000) expires (> 15_000 ms), 53321 promotes automatically.
+        let list = table
+            .prune(18_000, 15_000, &local_ips)
+            .expect("failover to 53321 emits update");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tcp_port, 53321);
     }
 }

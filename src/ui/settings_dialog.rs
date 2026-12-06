@@ -5714,6 +5714,7 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     let mut y = K_PAGE_PADDING_DIP + K_PAGE_TITLE_BLOCK_DIP;
 
     // Top: Enable checkbox + Elevate button + Caption
+    let is_elevated = crate::platform::security::is_process_elevated();
     context.shell_enable = add_check_row(
         context,
         page,
@@ -5727,13 +5728,22 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         FieldKind::ButtonA,
         FontKind::Body,
         "BUTTON",
-        t("settings.shell.elevate"),
+        if is_elevated {
+            t("settings.shell.elevated_btn")
+        } else {
+            t("settings.shell.elevate")
+        },
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         y + 4,
         K_CONTROL_HEIGHT_DIP,
         140,
         ID_SHELL_ELEVATE,
     );
+    if is_elevated && !context.shell_elevate_button.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(context.shell_elevate_button, false);
+        }
+    }
     y += K_ROW_HEIGHT_DIP;
 
     let _caption_ctrl = create_page_control(
@@ -5742,7 +5752,11 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         FieldKind::Caption,
         FontKind::Caption,
         "STATIC",
-        t("settings.shell.for_current_user"),
+        if is_elevated {
+            t("settings.shell.elevated_status")
+        } else {
+            t("settings.shell.for_current_user")
+        },
         SS_LEFT.0,
         y,
         18,
@@ -7533,7 +7547,11 @@ fn handle_command(context: &mut DialogContext, id: i32) {
             let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
         }
         CommandTarget::ShellElevate => {
-            let _ = crate::platform::security::relaunch_elevated(&["--settings-dialog"]);
+            if !crate::platform::security::is_process_elevated()
+                && crate::platform::security::relaunch_elevated(&["--settings-dialog"])
+            {
+                let _ = unsafe { DestroyWindow(context.hwnd) };
+            }
         }
         CommandTarget::ShellEnable => {
             let enabled = is_checked(context.shell_enable);

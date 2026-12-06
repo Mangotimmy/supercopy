@@ -5,6 +5,7 @@
 //! The module list is fixed by the Phase 0 scaffold.
 
 pub mod activation;
+pub mod agent_cli;
 pub mod block_clone;
 pub mod console;
 pub mod cpu_info;
@@ -16,6 +17,7 @@ pub mod drives;
 pub mod folder_watch;
 pub mod gpu_compute;
 pub mod instance;
+pub mod ioring_rio;
 pub mod jobs;
 pub mod jumplist;
 pub mod license;
@@ -33,6 +35,7 @@ pub mod toast;
 pub mod tray;
 pub mod uninstall;
 pub mod updater;
+pub mod virtual_dnd;
 pub mod vss;
 pub mod webhook;
 

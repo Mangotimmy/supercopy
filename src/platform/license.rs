@@ -50,9 +50,16 @@ impl std::fmt::Display for LicenseError {
     }
 }
 
-/// Generates a stable, hardware-locked Machine ID for this computer.
+/// Generates a stable, hardware-locked Machine ID for this computer (cached process-wide).
 /// Format: `SC-XXXX-XXXX-XXXX-XXXX`
 pub fn get_machine_id() -> String {
+    static CACHED_MACHINE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED_MACHINE_ID
+        .get_or_init(compute_machine_id_uncached)
+        .clone()
+}
+
+fn compute_machine_id_uncached() -> String {
     let mut tokens = Vec::new();
 
     // 1. System volume serial number (typically C:\)

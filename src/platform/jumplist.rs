@@ -4,7 +4,10 @@
 //! Remote Sites, History, Settings) bound to the same AppUserModelID as [`crate::platform::toast`].
 
 use windows::core::{Interface, PROPVARIANT, PCWSTR};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
@@ -37,6 +40,27 @@ pub fn register_jump_list(tasks: &[(&str, &str)]) {
             &format!("Taskbar Jump List registration skipped: {err}"),
         );
     }
+}
+
+/// Registers taskbar Jump List tasks asynchronously on a detached STA COM worker thread so
+/// Explorer Shell COM calls can never stall UI startup or cross-instance launches.
+pub fn register_jump_list_async(tasks: Vec<(String, String)>) {
+    if tasks.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("jumplist-reg".to_owned())
+        .spawn(move || {
+            let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let refs: Vec<(&str, &str)> = tasks
+                .iter()
+                .map(|(title, args)| (title.as_str(), args.as_str()))
+                .collect();
+            register_jump_list(&refs);
+            if com_hr.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+        });
 }
 
 fn register_jump_list_inner(tasks: &[(&str, &str)]) -> windows::core::Result<()> {

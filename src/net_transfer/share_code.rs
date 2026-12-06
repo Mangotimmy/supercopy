@@ -27,21 +27,30 @@ use crate::net_transfer::protocol::{
     resolve_safe_destination_path, CngSha256, ManifestAccept, ManifestOffer, MsgType,
     PacketHeader, ResumeOffset, ShareHandshakePayload, MAX_CONTROL_PAYLOAD_LEN,
 };
+use crate::net_transfer::striped_transport::{
+    check_file_unchanged_fast, preallocate_file_win32,
+};
 use crate::net_transfer::udp_transport::{
     receive_writer_over_rudp, send_reader_over_rudp, LanTransferConfig,
+};
+use crate::net_transfer::wan_crypto::{
+    derive_session_keys, generate_session_secret, mutual_handshake_host, mutual_handshake_peer,
+    AutoCloseStatus, AutoCloseWatchdog, EncryptedFrameCodec, FrameDirection, IpBanTracker,
+    CONNECTED_IDLE_AUTO_CLOSE_SECS, MAX_AUTH_FAILURES_PER_IP, SESSION_SECRET_LEN,
 };
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 
 pub const SHARE_CODE_VERSION: u8 = 0x01;
 pub const SHARE_CODE_VERSION_V2: u8 = 0x02;
+pub const SHARE_CODE_VERSION_V3: u8 = 0x03;
 pub const SHARE_CODE_PREFIX: &str = "COPY-";
 /// 32-character anti-typo Base32 dictionary (strictly excludes `0`, `O`, `1`, `I`, `L`).
 /// Crockford Base32 alphabet (32 pure alphanumeric chars; excludes `I`, `L`, `O`, `U` and never
@@ -52,8 +61,8 @@ pub const DEFAULT_HANDSHAKE_RACE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_UDP_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(45);
-/// How long a persistent sender holds a connected peer while no batch is queued.
-pub const DEFAULT_PERSISTENT_IDLE_HOLD: Duration = Duration::from_secs(120);
+/// How long a persistent sender holds a connected peer while no batch is queued (Stage 2: 600s).
+pub const DEFAULT_PERSISTENT_IDLE_HOLD: Duration = Duration::from_secs(CONNECTED_IDLE_AUTO_CLOSE_SECS);
 /// How often the "connected, no files yet" manifest beacon is re-sent while idle.
 pub const PERSISTENT_BEACON_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -127,6 +136,14 @@ pub enum ShareCodeEvent {
     SenderTunnelReady { endpoint: SocketAddrV4, share_code: String },
     /// The router itself sits behind another NAT: direct WAN transfer is impossible.
     SenderCgnat,
+    /// Periodic countdown tick while waiting for a peer before the 180s Stage-1 auto-close.
+    AutoCloseCountdown { remaining_secs: u64 },
+    /// A clipboard item (UTF-8 text or lossless PNG screenshot) arrived over the encrypted v3 session.
+    ClipboardReceived {
+        payload: crate::net_transfer::clipboard_portal::ClipboardPayload,
+    },
+    /// A clipboard item was sent to the peer over the encrypted v3 session.
+    ClipboardSent { is_image: bool, bytes: usize },
     /// The session was cancelled/stopped by the user.
     Stopped,
 }
@@ -242,8 +259,10 @@ pub struct ShareCodePayload {
     pub mode: ShareTransportMode,
     pub session_id: u32,
     pub endpoints: Vec<SocketAddrV4>,
-    /// Optional `<slug>` for `v2` Cloudflare Tunnel codes (`<slug>.trycloudflare.com`).
+    /// Optional `<slug>` for `v2`/`v3` Cloudflare Tunnel codes (`<slug>.trycloudflare.com`).
     pub tunnel_slug: Option<String>,
+    /// Optional 128-bit cryptographic session secret for `v3` E2EE share codes (`BCryptGenRandom`).
+    pub session_secret: Option<[u8; SESSION_SECRET_LEN]>,
 }
 
 /// Computes CRC-8/SMBUS (polynomial `0x07`, init `0x00`) over `data`.
@@ -311,6 +330,41 @@ pub fn serialize_share_payload(payload: &ShareCodePayload) -> Result<Vec<u8>, St
         buf.push(checksum);
         return Ok(buf);
     }
+    if payload.version == SHARE_CODE_VERSION_V3 {
+        let secret = payload
+            .session_secret
+            .ok_or_else(|| "v3 share code requires a 16-byte cryptographic session_secret".to_owned())?;
+        if payload.endpoints.len() > 3 {
+            return Err(format!(
+                "Share code endpoint count must be 0..=3, got {}",
+                payload.endpoints.len()
+            ));
+        }
+        let slug = payload.tunnel_slug.as_deref().unwrap_or("");
+        if slug.len() > 63 || !slug.is_ascii() {
+            return Err("v3 share code tunnel slug must be 0..=63 ASCII chars".to_owned());
+        }
+        if payload.endpoints.is_empty() && slug.is_empty() {
+            return Err("v3 share code requires at least one endpoint or tunnel slug".to_owned());
+        }
+        let mut buf = Vec::with_capacity(
+            1 + 1 + 4 + SESSION_SECRET_LEN + 1 + payload.endpoints.len() * 6 + 1 + slug.len() + 1,
+        );
+        buf.push(SHARE_CODE_VERSION_V3);
+        buf.push(payload.mode as u8);
+        buf.extend_from_slice(&payload.session_id.to_be_bytes());
+        buf.extend_from_slice(&secret);
+        buf.push(payload.endpoints.len() as u8);
+        for ep in &payload.endpoints {
+            buf.extend_from_slice(&ep.ip().octets());
+            buf.extend_from_slice(&ep.port().to_be_bytes());
+        }
+        buf.push(slug.len() as u8);
+        buf.extend_from_slice(slug.as_bytes());
+        let checksum = crc8_smbus(&buf);
+        buf.push(checksum);
+        return Ok(buf);
+    }
     Err(format!("Unsupported share code version: 0x{:02X}", payload.version))
 }
 
@@ -359,6 +413,7 @@ pub fn deserialize_share_payload(bytes: &[u8]) -> Result<ShareCodePayload, Strin
             session_id,
             endpoints,
             tunnel_slug: None,
+            session_secret: None,
         });
     }
     if version == SHARE_CODE_VERSION_V2 {
@@ -407,6 +462,71 @@ pub fn deserialize_share_payload(bytes: &[u8]) -> Result<ShareCodePayload, Strin
             session_id,
             endpoints,
             tunnel_slug: Some(slug),
+            session_secret: None,
+        });
+    }
+    if version == SHARE_CODE_VERSION_V3 {
+        let min_len = 1 + 1 + 4 + SESSION_SECRET_LEN + 1 + 1 + 1;
+        if bytes.len() < min_len {
+            return Err(format!("Truncated v3 share code payload ({} bytes)", bytes.len()));
+        }
+        let mode = ShareTransportMode::from_u8(bytes[1])?;
+        let session_id = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let mut secret = [0u8; SESSION_SECRET_LEN];
+        secret.copy_from_slice(&bytes[6..6 + SESSION_SECRET_LEN]);
+        let count_idx = 6 + SESSION_SECRET_LEN;
+        let count = bytes[count_idx] as usize;
+        if count > 3 {
+            return Err(format!("Invalid share code endpoint count: {count}"));
+        }
+        let slug_len_idx = count_idx + 1 + count * 6;
+        if bytes.len() < slug_len_idx + 2 {
+            return Err("Truncated v3 share code payload".to_owned());
+        }
+        let slug_len = bytes[slug_len_idx] as usize;
+        if slug_len > 63 {
+            return Err(format!("Invalid v3 tunnel slug length: {slug_len}"));
+        }
+        let expected_len = slug_len_idx + 1 + slug_len + 1;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "Share code payload length mismatch: expected {expected_len}, got {}",
+                bytes.len()
+            ));
+        }
+        let expected_crc = crc8_smbus(&bytes[..expected_len - 1]);
+        let actual_crc = bytes[expected_len - 1];
+        if expected_crc != actual_crc {
+            return Err(format!(
+                "Share code checksum mismatch (expected 0x{expected_crc:02X}, got 0x{actual_crc:02X})"
+            ));
+        }
+        let mut endpoints = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = count_idx + 1 + i * 6;
+            let ip = Ipv4Addr::new(bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]);
+            let port = u16::from_be_bytes([bytes[base + 4], bytes[base + 5]]);
+            endpoints.push(SocketAddrV4::new(ip, port));
+        }
+        let tunnel_slug = if slug_len > 0 {
+            let slug_bytes = &bytes[slug_len_idx + 1..slug_len_idx + 1 + slug_len];
+            let slug = std::str::from_utf8(slug_bytes)
+                .map_err(|_| "Invalid UTF-8 in v3 tunnel slug".to_owned())?
+                .to_owned();
+            Some(slug)
+        } else {
+            None
+        };
+        if endpoints.is_empty() && tunnel_slug.is_none() {
+            return Err("v3 share code has neither endpoints nor tunnel slug".to_owned());
+        }
+        return Ok(ShareCodePayload {
+            version,
+            mode,
+            session_id,
+            endpoints,
+            tunnel_slug,
+            session_secret: Some(secret),
         });
     }
     Err(format!("Unsupported share code version: 0x{version:02X}"))
@@ -467,6 +587,59 @@ pub fn base32_decode(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Upgrades a freshly accepted host TCP socket using the `v3` share-code secret:
+/// performs the replay-proof mutual HMAC-SHA256 handshake (3s deadline, silent drop on failure)
+/// and returns a ready [`EncryptedFrameCodec`] for AES-256-GCM framing.
+pub fn upgrade_host_stream_v3(
+    stream: &mut TcpStream,
+    session_id: u32,
+    secret: &[u8; SESSION_SECRET_LEN],
+) -> Result<EncryptedFrameCodec, String> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+    let keys = derive_session_keys(secret, session_id)?;
+    mutual_handshake_host(stream, &keys.auth_key)?;
+    configure_tcp_stream(stream, 30);
+    EncryptedFrameCodec::new(&keys.enc_key, FrameDirection::HostToPeer)
+}
+
+/// Upgrades a connected peer TCP socket using the `v3` share-code secret:
+/// performs the mutual HMAC-SHA256 handshake and returns an [`EncryptedFrameCodec`].
+pub fn upgrade_peer_stream_v3(
+    stream: &mut TcpStream,
+    session_id: u32,
+    secret: &[u8; SESSION_SECRET_LEN],
+) -> Result<EncryptedFrameCodec, String> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+    let keys = derive_session_keys(secret, session_id)?;
+    mutual_handshake_peer(stream, &keys.auth_key)?;
+    configure_tcp_stream(stream, 30);
+    EncryptedFrameCodec::new(&keys.enc_key, FrameDirection::PeerToHost)
+}
+
+/// Encodes a `v3` E2EE share code with a freshly generated 128-bit `BCryptGenRandom` secret.
+pub fn encode_v3_share_code(
+    mode: ShareTransportMode,
+    session_id: u32,
+    endpoints: Vec<SocketAddrV4>,
+    tunnel_slug: Option<String>,
+) -> Result<(String, [u8; SESSION_SECRET_LEN]), String> {
+    let secret = generate_session_secret()?;
+    let payload = ShareCodePayload {
+        version: SHARE_CODE_VERSION_V3,
+        mode,
+        session_id,
+        endpoints,
+        tunnel_slug,
+        session_secret: Some(secret),
+    };
+    let code = encode_share_code(&payload)?;
+    Ok((code, secret))
+}
+
 /// Encodes a [`ShareCodePayload`] into a formatted `COPY-XXXX-XXXX-...` share code string.
 pub fn encode_share_code(payload: &ShareCodePayload) -> Result<String, String> {
     let raw = serialize_share_payload(payload)?;
@@ -480,6 +653,45 @@ pub fn encode_share_code(payload: &ShareCodePayload) -> Result<String, String> {
         formatted.push(ch);
     }
     Ok(formatted)
+}
+
+/// Scans arbitrary clipboard/chat text (e.g. from Discord or Telegram) for a valid
+/// `COPY-XXXX-...` share code, validates its CRC-8 checksum via [`decode_share_code`],
+/// and returns the canonical formatted share code if found.
+pub fn detect_share_code_in_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    // Fast path: the entire clipboard string is a share code.
+    if trimmed.len() <= 160 && trimmed.to_ascii_uppercase().starts_with("COPY") {
+        if let Ok(payload) = decode_share_code(trimmed) {
+            if let Ok(canonical) = encode_share_code(&payload) {
+                return Some(canonical);
+            }
+        }
+    }
+    // Token scan: extract `COPY-...` embedded inside chat prose.
+    let upper = trimmed.to_ascii_uppercase();
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = upper[search_from..].find("COPY-") {
+        let start = search_from + rel_pos;
+        let rest = &upper[start..];
+        let token_len = rest
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            .count();
+        let candidate = &rest[..token_len];
+        if candidate.len() >= 12 && candidate.len() <= 160 {
+            if let Ok(payload) = decode_share_code(candidate) {
+                if let Ok(canonical) = encode_share_code(&payload) {
+                    return Some(canonical);
+                }
+            }
+        }
+        search_from = start + 5;
+    }
+    None
 }
 
 /// Decodes a `COPY-XXXX-XXXX-...` share code string, verifying version and CRC-8 checksum.
@@ -624,6 +836,105 @@ fn decode_udp_control_datagram(buf: &[u8]) -> Result<(PacketHeader, Vec<u8>), St
         return Err("Truncated UDP control datagram".to_string());
     }
     Ok((hdr, buf[16..expected].to_vec()))
+}
+
+/// Parallel TCP race for `v3` E2EE share codes: connects to the winning endpoint,
+/// completes the `SCW1` mutual HMAC-SHA256 challenge-response handshake, and returns
+/// `(TcpStream, EncryptedFrameCodec, winning_endpoint)`.
+pub fn race_tcp_connect_and_handshake_v3(
+    endpoints: &[SocketAddrV4],
+    session_id: u32,
+    secret: &[u8; SESSION_SECRET_LEN],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(TcpStream, EncryptedFrameCodec, SocketAddrV4), String> {
+    if endpoints.is_empty() {
+        return Err("No endpoints to connect".to_string());
+    }
+    let secret_copy = *secret;
+    async_rt::block_on(async move {
+        let winner = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        let mut set = tokio::task::JoinSet::new();
+        for &endpoint in endpoints {
+            let attempt_winner = Arc::clone(&winner);
+            set.spawn(async move {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || attempt_winner.load(Ordering::Acquire) {
+                    return Err(format!("Timeout/aborted before connect to {endpoint}"));
+                }
+                let stream = match tokio::time::timeout(
+                    remaining,
+                    tokio::net::TcpStream::connect(SocketAddr::V4(endpoint)),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(format!("TCP connect to {endpoint} failed: {e}")),
+                    Err(_) => return Err(format!("TCP connect to {endpoint} failed: timed out")),
+                };
+                let _ = stream.set_nodelay(true);
+                let std_stream = stream
+                    .into_std()
+                    .map_err(|e| format!("TCP connect to {endpoint} failed: {e}"))?;
+                let _ = std_stream.set_nonblocking(false);
+                tokio::task::spawn_blocking(move || {
+                    if attempt_winner.load(Ordering::Acquire) {
+                        return Err(format!("Lost race to {endpoint}"));
+                    }
+                    let mut s = std_stream;
+                    let codec = crate::net_transfer::v3_session::connect_v3_peer_codec(
+                        &mut s,
+                        session_id,
+                        &secret_copy,
+                    )
+                    .map_err(|e| format!("E2EE handshake to {endpoint} failed: {e}"))?;
+                    Ok((s, codec, endpoint))
+                })
+                .await
+                .map_err(|e| format!("E2EE handshake task failed for {endpoint}: {e}"))?
+            });
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                winner.store(true, Ordering::SeqCst);
+                set.abort_all();
+                return Err("Transfer cancelled".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                winner.store(true, Ordering::SeqCst);
+                set.abort_all();
+                return Err(join_race_errors(&errors));
+            }
+            match tokio::time::timeout(
+                remaining.min(Duration::from_millis(100)),
+                set.join_next(),
+            )
+            .await
+            {
+                Err(_) => continue,
+                Ok(None) => return Err(join_race_errors(&errors)),
+                Ok(Some(Ok(Ok(win)))) => {
+                    winner.store(true, Ordering::SeqCst);
+                    set.abort_all();
+                    return Ok(win);
+                }
+                Ok(Some(Ok(Err(err)))) => {
+                    if !errors.contains(&err) {
+                        errors.push(err);
+                    }
+                }
+                Ok(Some(Err(join_err))) => {
+                    if !join_err.is_cancelled() {
+                        return Err(format!("Connection race task failed: {join_err}"));
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Parallel TCP connection race across all decoded endpoints (`TCP_NODELAY = true`, `timeout`).
@@ -969,6 +1280,7 @@ pub fn start_share_code_sender(
                 session_id,
                 endpoints: endpoints.clone(),
                 tunnel_slug: None,
+                session_secret: None,
             };
             let share_code = encode_share_code(&payload)?;
             let join = std::thread::spawn(move || {
@@ -1005,6 +1317,7 @@ pub fn start_share_code_sender(
                 session_id,
                 endpoints: endpoints.clone(),
                 tunnel_slug: None,
+                session_secret: None,
             };
             let share_code = encode_share_code(&payload)?;
             let join = std::thread::spawn(move || {
@@ -1251,7 +1564,7 @@ fn send_file_over_tcp_frame(
     cancel: &AtomicBool,
     on_chunk: &mut dyn FnMut(u64),
 ) -> Result<u64, String> {
-    let mut file = open_shared_read(src_path)?;
+    let mut file = crate::net_transfer::engine::open_shared_read_resilient(src_path)?;
     let mut hasher = CngSha256::new()?;
     let mut buf = [0u8; 65_536];
 
@@ -1604,7 +1917,9 @@ fn receive_via_share_code_inner(
                 dest_dir,
                 &client_id,
                 &cancel,
+                lan_cfg.parallel_streams.clamp(1, 8) as usize,
                 attempt_no,
+                None,
                 on_status,
             ),
             ShareTransportMode::CloudflareTcp => {
@@ -1619,7 +1934,9 @@ fn receive_via_share_code_inner(
                                 dest_dir,
                                 &client_id,
                                 &cancel,
+                                lan_cfg.parallel_streams.clamp(1, 8) as usize,
                                 attempt_no,
+                                None,
                                 on_status,
                             )
                         }
@@ -1678,10 +1995,36 @@ fn receive_tcp_attempt(
     payload: &ShareCodePayload,
     dest_dir: &Path,
     client_id: &str,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    parallel_streams: usize,
     _attempt: u32,
+    outbound_clipboard_rx: Option<&mpsc::Receiver<crate::net_transfer::clipboard_portal::ClipboardPayload>>,
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) -> Result<u64, String> {
+    // Automatic v3 E2EE + Multi-Stream Dual-Lane + SmallFileBatch + ntdll + DuplicateOf upgrade.
+    if let Some(secret) = payload.session_secret {
+        let (mut stream, mut codec, winner) = race_tcp_connect_and_handshake_v3(
+            &payload.endpoints,
+            payload.session_id,
+            &secret,
+            DEFAULT_HANDSHAKE_RACE_TIMEOUT,
+            cancel,
+        )?;
+        return crate::net_transfer::v3_session::receive_v3_encrypted_stream(
+            &mut stream,
+            &mut codec,
+            winner,
+            payload.session_id,
+            secret,
+            parallel_streams,
+            dest_dir,
+            cancel,
+            DEFAULT_PERSISTENT_IDLE_HOLD,
+            outbound_clipboard_rx,
+            on_status,
+        );
+    }
+
     let (mut stream, _winner) = race_tcp_connect_and_handshake(
         &payload.endpoints,
         payload.session_id,
@@ -1699,9 +2042,8 @@ fn receive_tcp_attempt(
     for f in &offer.files {
         let target = resolve_safe_destination_path(dest_dir, &f.relative_path)?;
         let part_path = PathBuf::from(format!("{}.scpart", target.display()));
-        let offset = if target.exists()
-            && std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == f.size
-        {
+        // Fast single-syscall GetFileAttributesExW incremental skip check (no CreateFileW open).
+        let offset = if check_file_unchanged_fast(&target, f.size, f.last_write_time_100ns) {
             f.size
         } else if part_path.exists() {
             std::fs::metadata(&part_path).map(|m| m.len().min(f.size)).unwrap_or(0)
@@ -1752,6 +2094,9 @@ fn receive_tcp_attempt(
             .write(true)
             .open(&part_path)
             .map_err(|e| format!("Failed opening .scpart: {e}"))?;
+        if seek_off == 0 && entry.size > 0 {
+            let _ = preallocate_file_win32(&file, entry.size);
+        }
 
         let mut hasher = CngSha256::new()?;
         if seek_off > 0 {
@@ -1983,9 +2328,8 @@ fn receive_udp_attempt(
     for f in &offer.files {
         let target = resolve_safe_destination_path(dest_dir, &f.relative_path)?;
         let part_path = PathBuf::from(format!("{}.scpart", target.display()));
-        let offset = if target.exists()
-            && std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) == f.size
-        {
+        // Fast single-syscall GetFileAttributesExW incremental skip check (no CreateFileW open).
+        let offset = if check_file_unchanged_fast(&target, f.size, f.last_write_time_100ns) {
             f.size
         } else if part_path.exists() {
             std::fs::metadata(&part_path).map(|m| m.len().min(f.size)).unwrap_or(0)
@@ -2114,6 +2458,16 @@ pub struct WanShareSenderHandle {
     /// Managed optional `cloudflared.exe` process when `lan_relay_mode == "cloudflare"`.
     /// Dropping or calling `stop()` terminates it cleanly via its Job Object.
     cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
+    /// When `true`, the streaming walker skips `node_modules`, `target`, `.vs`, `.git`, etc.
+    skip_build_caches: Arc<AtomicBool>,
+    /// Active Cloudflare Quick Tunnel slug (when ready) for browser QR download URLs.
+    tunnel_slug: Arc<Mutex<Option<String>>>,
+    /// Whether this session uses `v3` E2EE (CNG AES-256-GCM + mutual HMAC-SHA256).
+    e2ee_enabled: bool,
+    /// Maximum files dispatched per streaming wave (default `2000` for 100 GB instant start).
+    wave_max_files: Arc<AtomicUsize>,
+    /// Outbound Cross-Network Clipboard Portal channel (UTF-8 text / lossless PNG).
+    clipboard_tx: mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>,
 }
 
 impl WanShareSenderHandle {
@@ -2123,6 +2477,57 @@ impl WanShareSenderHandle {
             .lock()
             .map(|code| code.clone())
             .unwrap_or_default()
+    }
+
+    /// Toggles whether the sender skips build-cache folders (`node_modules`, `target`, `.vs`).
+    pub fn set_skip_build_caches(&self, skip: bool) {
+        self.skip_build_caches.store(skip, Ordering::SeqCst);
+    }
+
+    /// Overrides the streaming wave file count (default `2000`; useful for testing multi-wave streaming).
+    pub fn set_streaming_wave_max_files(&self, max_files: usize) {
+        self.wave_max_files.store(max_files.max(1), Ordering::SeqCst);
+    }
+
+    /// Returns `true` when this session enforces `v3` E2EE mutual auth + AES-256-GCM.
+    pub fn is_e2ee(&self) -> bool {
+        self.e2ee_enabled
+    }
+
+    /// Returns a browser-accessible HTTP/HTTPS URL for same-port QR code scanning
+    /// (`https://<slug>.trycloudflare.com/` when Cloudflare Tunnel is active, or
+    /// `http://<wan_or_lan_ip>:<port>/` otherwise).
+    pub fn browser_download_url(&self) -> Option<String> {
+        if let Ok(guard) = self.tunnel_slug.lock() {
+            if let Some(slug) = guard.as_deref() {
+                if !slug.is_empty() {
+                    return Some(format!("https://{slug}.trycloudflare.com/"));
+                }
+            }
+        }
+        if let Some(ip) = self.wan_ip {
+            let p = self.wan_port.unwrap_or(self.port);
+            return Some(format!("http://{ip}:{p}/"));
+        }
+        if let Some(ip) = self.lan_ip {
+            return Some(format!("http://{ip}:{}/", self.port));
+        }
+        self.endpoints
+            .first()
+            .map(|ep| format!("http://{}:{}/", ep.ip(), ep.port()))
+    }
+
+    /// Pushes a clipboard item (UTF-8 text or lossless PNG) to the connected `v3` peer.
+    pub fn send_clipboard(
+        &self,
+        payload: crate::net_transfer::clipboard_portal::ClipboardPayload,
+    ) -> Result<(), String> {
+        if !self.e2ee_enabled {
+            return Err("Clipboard portal requires an encrypted v3 session".to_string());
+        }
+        self.clipboard_tx
+            .send(payload)
+            .map_err(|_| "Share session has closed".to_string())
     }
 
     pub fn cancel(&self) {
@@ -2171,14 +2576,39 @@ impl Drop for WanShareSenderHandle {
     }
 }
 
-/// Starts a persistent share-code sender with explicit options (the testable core).
+/// Starts a persistent share-code sender with explicit options (legacy v1 wire compatibility).
 pub fn start_persistent_share_sender(
     options: PersistentSenderOptions,
     initial_paths: Vec<PathBuf>,
     lan_cfg: LanTransferConfig,
     on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
 ) -> Result<WanShareSenderHandle, String> {
-    start_persistent_share_sender_inner(options, None, initial_paths, lan_cfg, Arc::new(on_status))
+    start_persistent_share_sender_inner(
+        options,
+        None,
+        initial_paths,
+        lan_cfg,
+        false,
+        Arc::new(on_status),
+    )
+}
+
+/// Starts a persistent share-code sender with `v3` E2EE + SmallFileBatch + `ntdll` compression
+/// + `DuplicateOf` + first/last 4 MiB media preview streaming enabled.
+pub fn start_persistent_share_sender_v3(
+    options: PersistentSenderOptions,
+    initial_paths: Vec<PathBuf>,
+    lan_cfg: LanTransferConfig,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<WanShareSenderHandle, String> {
+    start_persistent_share_sender_inner(
+        options,
+        None,
+        initial_paths,
+        lan_cfg,
+        true,
+        Arc::new(on_status),
+    )
 }
 
 fn start_persistent_share_sender_inner(
@@ -2186,10 +2616,23 @@ fn start_persistent_share_sender_inner(
     bore_server: Option<String>,
     initial_paths: Vec<PathBuf>,
     lan_cfg: LanTransferConfig,
+    enable_v3_e2ee: bool,
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
 ) -> Result<WanShareSenderHandle, String> {
     let session_id = generate_session_id();
+    let session_secret = if enable_v3_e2ee {
+        Some(generate_session_secret()?)
+    } else {
+        None
+    };
+    let skip_build_caches = Arc::new(AtomicBool::new(false));
+    let tunnel_slug_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let wave_max_files = Arc::new(AtomicUsize::new(
+        crate::net_transfer::v3_session::DEFAULT_STREAMING_WAVE_MAX_FILES,
+    ));
     let (batch_tx, batch_rx) = mpsc::channel::<Vec<PathBuf>>();
+    let (clipboard_tx, clipboard_rx) =
+        mpsc::channel::<crate::net_transfer::clipboard_portal::ClipboardPayload>();
     if !initial_paths.is_empty() {
         let _ = batch_tx.send(initial_paths);
     }
@@ -2237,11 +2680,16 @@ fn start_persistent_share_sender_inner(
                 ..=crate::net_transfer::discovery::MAX_LAN_PORT)
                 .contains(&port);
             let payload = ShareCodePayload {
-                version: SHARE_CODE_VERSION,
+                version: if session_secret.is_some() {
+                    SHARE_CODE_VERSION_V3
+                } else {
+                    SHARE_CODE_VERSION
+                },
                 mode: ShareTransportMode::Tcp,
                 session_id,
                 endpoints: endpoints.clone(),
                 tunnel_slug: None,
+                session_secret,
             };
             let share_code = encode_share_code(&payload)?;
             on_status(ShareCodeEvent::SenderMapping {
@@ -2273,6 +2721,7 @@ fn start_persistent_share_sender_inner(
                 let status_cf = Arc::clone(&on_status);
                 let eps_cf = endpoints.clone();
                 let bore_cancel_cf = nat_session.tunnel_token();
+                let slug_shared_cf = Arc::clone(&tunnel_slug_shared);
                 std::thread::spawn(move || {
                     match crate::net_transfer::tunnel::start_cloudflare_sender(port) {
                         Ok((proc, slug)) => {
@@ -2283,16 +2732,24 @@ fn start_persistent_share_sender_inner(
                             if let Ok(mut slot) = cf_proc_bg.lock() {
                                 *slot = Some(proc);
                             }
+                            if let Ok(mut slug_slot) = slug_shared_cf.lock() {
+                                *slug_slot = Some(slug.clone());
+                            }
                             cf_ready_bg.store(true, Ordering::SeqCst);
                             if let Some(tok) = bore_cancel_cf {
                                 tok.cancel();
                             }
                             let cf_payload = ShareCodePayload {
-                                version: SHARE_CODE_VERSION,
+                                version: if session_secret.is_some() {
+                                    SHARE_CODE_VERSION_V3
+                                } else {
+                                    SHARE_CODE_VERSION_V2
+                                },
                                 mode: ShareTransportMode::CloudflareTcp,
                                 session_id,
                                 endpoints: eps_cf,
                                 tunnel_slug: Some(slug.clone()),
+                                session_secret,
                             };
                             if let Ok(code) = encode_share_code(&cf_payload) {
                                 if let Ok(mut slot) = code_cf.lock() {
@@ -2323,6 +2780,7 @@ fn start_persistent_share_sender_inner(
                     endpoints.clone(),
                     ShareTransportMode::Tcp,
                     session_id,
+                    session_secret,
                     Arc::clone(&share_code_shared),
                     Arc::clone(&cf_ready),
                     Arc::clone(&on_status),
@@ -2336,17 +2794,25 @@ fn start_persistent_share_sender_inner(
             let cancel_bg = Arc::clone(&cancel);
             let on_status_bg = Arc::clone(&on_status);
             let peer_reset_bg = Arc::clone(&peer_reset);
+            let cf_proc_worker = Arc::clone(&cloudflare_proc);
+            let skip_cache_worker = Arc::clone(&skip_build_caches);
+            let wave_max_worker = Arc::clone(&wave_max_files);
             std::thread::spawn(move || {
                 run_persistent_tcp_worker(
                     listener,
                     session_id,
+                    session_secret,
                     batch_rx,
+                    clipboard_rx,
                     state_bg,
                     cancel_bg,
                     claimed,
                     active,
                     peer_reset_bg,
+                    skip_cache_worker,
+                    wave_max_worker,
                     tunnel_token,
+                    cf_proc_worker,
                     on_status_bg,
                 );
             });
@@ -2366,6 +2832,11 @@ fn start_persistent_share_sender_inner(
                 peer_reset,
                 nat_session: Some(nat_session),
                 cloudflare_proc,
+                skip_build_caches,
+                tunnel_slug: tunnel_slug_shared,
+                e2ee_enabled: session_secret.is_some(),
+                wave_max_files,
+                clipboard_tx,
             })
         }
         ShareTransportMode::Udp => {
@@ -2403,6 +2874,7 @@ fn start_persistent_share_sender_inner(
                 session_id,
                 endpoints: endpoints.clone(),
                 tunnel_slug: None,
+                session_secret: None,
             };
             let share_code = Arc::new(Mutex::new(encode_share_code(&payload)?));
             on_status(ShareCodeEvent::SenderMapping {
@@ -2447,6 +2919,11 @@ fn start_persistent_share_sender_inner(
                 peer_reset: Arc::new(AtomicBool::new(false)),
                 nat_session: Some(nat_session),
                 cloudflare_proc: Arc::new(Mutex::new(None)),
+                skip_build_caches,
+                tunnel_slug: tunnel_slug_shared,
+                e2ee_enabled: false,
+                wave_max_files,
+                clipboard_tx,
             })
         }
     }
@@ -2498,6 +2975,7 @@ pub fn start_wan_persistent_share_sender_with_relay(
         bore_server,
         initial_paths,
         lan_cfg,
+        true,
         Arc::new(on_status),
     )
 }
@@ -2524,11 +3002,13 @@ fn merge_tunnel_endpoint(
 ///
 /// The initial code is returned before this thread starts, so the user can share it immediately;
 /// when the relay is ready the code (and the open dialog) updates to include `bore.pub:<port>`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_tunnel_code_updater(
     tunnel_rx: std::sync::mpsc::Receiver<SocketAddrV4>,
     initial_endpoints: Vec<SocketAddrV4>,
     mode: ShareTransportMode,
     session_id: u32,
+    session_secret: Option<[u8; SESSION_SECRET_LEN]>,
     share_code: Arc<Mutex<String>>,
     superseded_by_cloudflare: Arc<AtomicBool>,
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
@@ -2541,11 +3021,16 @@ fn spawn_tunnel_code_updater(
             }
             endpoints = merge_tunnel_endpoint(&endpoints, endpoint);
             let payload = ShareCodePayload {
-                version: SHARE_CODE_VERSION,
+                version: if session_secret.is_some() {
+                    SHARE_CODE_VERSION_V3
+                } else {
+                    SHARE_CODE_VERSION
+                },
                 mode,
                 session_id,
                 endpoints: endpoints.clone(),
                 tunnel_slug: None,
+                session_secret,
             };
             let Ok(code) = encode_share_code(&payload) else {
                 continue;
@@ -2587,42 +3072,275 @@ impl Drop for ClaimReleaseGuard {
     }
 }
 
+/// RAII guard that releases `active` and clears the active `v3` session channels when the
+/// background `sc-v3-session` thread finishes.
+struct V3SessionCleanupGuard {
+    active: Arc<AtomicBool>,
+    data_tx: Arc<Mutex<Option<mpsc::Sender<crate::net_transfer::v3_session::AcceptedDataStream>>>>,
+    batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>>,
+    clip_tx: Arc<
+        Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
+    >,
+}
+
+impl Drop for V3SessionCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.data_tx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.batch_tx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.clip_tx.lock() {
+            *slot = None;
+        }
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_persistent_tcp_worker(
     listener: TcpListener,
     session_id: u32,
+    session_secret: Option<[u8; SESSION_SECRET_LEN]>,
     batch_rx: mpsc::Receiver<Vec<PathBuf>>,
+    clipboard_rx: mpsc::Receiver<crate::net_transfer::clipboard_portal::ClipboardPayload>,
     state: Arc<Mutex<ShareSessionState>>,
     cancel: Arc<AtomicBool>,
     claimed: Arc<Mutex<Option<String>>>,
     active: Arc<AtomicBool>,
     peer_reset: Arc<AtomicBool>,
+    skip_build_caches: Arc<AtomicBool>,
+    wave_max_files: Arc<AtomicUsize>,
     tunnel_cancel: Option<CancellationToken>,
+    cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
 ) {
     let _ = listener.set_nonblocking(true);
     let mut pending: Option<Vec<PathBuf>> = None;
     let mut waiting_announced = false;
+    // Stage-1 (180s unconnected) & Stage-2 (600s connected idle) two-stage auto-close watchdog.
+    let watchdog = Arc::new(AutoCloseWatchdog::default());
+    let mut last_countdown_emit = Instant::now() - Duration::from_secs(10);
+    // Pre-auth brute-force protection: ban scanning IPs after 3 failed handshakes (loopback
+    // exempt so local relay bridges do not self-ban).
+    let ip_bans = Arc::new(IpBanTracker::new(MAX_AUTH_FAILURES_PER_IP, true));
+
+    // Channels bridging the non-blocking accept loop with an active spawned `v3` E2EE session
+    // so secondary `SCW2` parallel data sockets are accepted concurrently without blocking!
+    let active_v3_data_tx: Arc<
+        Mutex<Option<mpsc::Sender<crate::net_transfer::v3_session::AcceptedDataStream>>>,
+    > = Arc::new(Mutex::new(None));
+    let active_v3_batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>> =
+        Arc::new(Mutex::new(None));
+    let active_v3_clip_tx: Arc<
+        Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
+    > = Arc::new(Mutex::new(None));
+
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        let wd_status = watchdog.evaluate();
+        if cancel.load(Ordering::Relaxed) || wd_status == AutoCloseStatus::ExpiredUnconnected {
+            if let Some(tok) = tunnel_cancel.as_ref() {
+                tok.cancel();
+            }
+            if let Ok(mut guard) = cloudflare_proc.lock() {
+                *guard = None;
+            }
             set_session_state(&state, ShareSessionState::Cancelled);
             on_status(ShareCodeEvent::Stopped);
             return;
         }
-        while let Ok(paths) = batch_rx.try_recv() {
-            if !paths.is_empty() {
-                pending.get_or_insert_with(Vec::new).extend(paths);
+        if let AutoCloseStatus::Active {
+            connected: false,
+            remaining_secs,
+        } = wd_status
+        {
+            if last_countdown_emit.elapsed() >= Duration::from_secs(5) {
+                on_status(ShareCodeEvent::AutoCloseCountdown { remaining_secs });
+                last_countdown_emit = Instant::now();
             }
         }
-        if !waiting_announced {
+        while let Ok(paths) = batch_rx.try_recv() {
+            if !paths.is_empty() {
+                let forwarded = active_v3_batch_tx
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|tx| tx.send(paths.clone()).is_ok()))
+                    .unwrap_or(false);
+                if !forwarded {
+                    pending.get_or_insert_with(Vec::new).extend(paths);
+                }
+            }
+        }
+        while let Ok(clip) = clipboard_rx.try_recv() {
+            if let Ok(slot) = active_v3_clip_tx.lock() {
+                if let Some(tx) = slot.as_ref() {
+                    let _ = tx.send(clip);
+                }
+            }
+        }
+        if !waiting_announced && !active.load(Ordering::Acquire) {
             on_status(ShareCodeEvent::SenderWaitingForPeer);
             waiting_announced = true;
         }
         match listener.accept() {
-            Ok((mut stream, _peer)) => {
+            Ok((mut stream, peer)) => {
+                // Silent drop for banned IPs before reading or writing any bytes.
+                if ip_bans.is_banned(peer.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 let _ = stream.set_nonblocking(false);
+
+                // Non-blocking multi-stream v3 E2EE dispatch: keeps accept loop alive for SCW2!
+                if let Some(secret) = session_secret {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
+                    let mut prefix = [0u8; 4];
+                    let n = stream.peek(&mut prefix).unwrap_or(0);
+                    if n == 4
+                        && crate::net_transfer::http_fallback::is_http_request_prefix(&prefix)
+                    {
+                        let shared_files = pending
+                            .as_deref()
+                            .and_then(|paths| collect_manifest_files(paths).ok())
+                            .map(|(pairs, _)| pairs)
+                            .unwrap_or_default();
+                        let _ = std::thread::spawn(move || {
+                            let _ = crate::net_transfer::http_fallback::serve_http_fallback_request(
+                                &mut stream,
+                                &shared_files,
+                            );
+                            let _ = stream.shutdown(Shutdown::Both);
+                        });
+                        continue;
+                    }
+                    if n == 4 && &prefix == crate::net_transfer::v3_session::DATA_STREAM_MAGIC {
+                        let tx_opt = active_v3_data_tx.lock().ok().and_then(|s| s.clone());
+                        if let Some(data_tx) = tx_opt {
+                            let bans_bg = Arc::clone(&ip_bans);
+                            let peer_ip = peer.ip();
+                            let _ = std::thread::Builder::new()
+                                .name("sc-v3-data-auth".into())
+                                .spawn(move || {
+                                    match crate::net_transfer::v3_session::accept_v3_data_stream_codec(
+                                        &mut stream,
+                                        session_id,
+                                        &secret,
+                                    ) {
+                                        Ok((sid, codec)) => {
+                                            bans_bg.record_success(peer_ip);
+                                            let _ = data_tx.send((sid, stream, codec));
+                                        }
+                                        Err(_) => {
+                                            bans_bg.record_failure(peer_ip);
+                                        }
+                                    }
+                                });
+                        } else {
+                            drop(stream);
+                        }
+                        continue;
+                    }
+                    if n == 4 && &prefix == crate::net_transfer::wan_crypto::HANDSHAKE_MAGIC {
+                        if active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            drop(stream);
+                            continue;
+                        }
+                        let mut codec = match crate::net_transfer::v3_session::accept_v3_host_codec(
+                            &mut stream,
+                            session_id,
+                            &secret,
+                        ) {
+                            Ok(c) => {
+                                ip_bans.record_success(peer.ip());
+                                c
+                            }
+                            Err(_) => {
+                                active.store(false, Ordering::SeqCst);
+                                ip_bans.record_failure(peer.ip());
+                                continue;
+                            }
+                        };
+                        waiting_announced = false;
+                        // Direct peer teardown of Bore / Cloudflare relay
+                        let direct = !peer.ip().is_loopback();
+                        if direct {
+                            if let Some(token) = tunnel_cancel.as_ref() {
+                                token.cancel();
+                            }
+                            if let Ok(mut cf_slot) = cloudflare_proc.lock() {
+                                if cf_slot.take().is_some() {
+                                    crate::platform::console::log_event(
+                                        "P2P-CF",
+                                        "direct v3 peer connected; cloudflared Job Object terminated",
+                                    );
+                                }
+                            }
+                        }
+                        let (data_tx, data_rx) = mpsc::channel();
+                        let (sbatch_tx, sbatch_rx) = mpsc::channel();
+                        let (sclip_tx, sclip_rx) = mpsc::channel();
+                        if let Ok(mut slot) = active_v3_data_tx.lock() {
+                            *slot = Some(data_tx);
+                        }
+                        if let Ok(mut slot) = active_v3_batch_tx.lock() {
+                            *slot = Some(sbatch_tx);
+                        }
+                        if let Ok(mut slot) = active_v3_clip_tx.lock() {
+                            *slot = Some(sclip_tx);
+                        }
+                        let mut initial_pending = pending.take();
+                        let cleanup = V3SessionCleanupGuard {
+                            active: Arc::clone(&active),
+                            data_tx: Arc::clone(&active_v3_data_tx),
+                            batch_tx: Arc::clone(&active_v3_batch_tx),
+                            clip_tx: Arc::clone(&active_v3_clip_tx),
+                        };
+                        let state_s = Arc::clone(&state);
+                        let cancel_s = Arc::clone(&cancel);
+                        let reset_s = Arc::clone(&peer_reset);
+                        let skip_s = Arc::clone(&skip_build_caches);
+                        let wd_s = Arc::clone(&watchdog);
+                        let status_s = Arc::clone(&on_status);
+                        let wave_limit = wave_max_files.load(Ordering::Relaxed);
+                        let _ = std::thread::Builder::new()
+                            .name("sc-v3-session".into())
+                            .spawn(move || {
+                                let _guard = cleanup;
+                                crate::net_transfer::v3_session::serve_v3_encrypted_peer(
+                                    &mut stream,
+                                    &mut codec,
+                                    session_id,
+                                    &mut initial_pending,
+                                    &sbatch_rx,
+                                    &data_rx,
+                                    Some(&sclip_rx),
+                                    &state_s,
+                                    &cancel_s,
+                                    &reset_s,
+                                    &skip_s,
+                                    &wd_s,
+                                    wave_limit,
+                                    status_s.as_ref(),
+                                );
+                            });
+                        continue;
+                    }
+                    // Anything else (including plaintext v1 frames) -> silent drop + IP strike.
+                    ip_bans.record_failure(peer.ip());
+                    drop(stream);
+                    continue;
+                }
+
                 waiting_announced = false;
                 serve_persistent_tcp_peer(
                     &mut stream,
+                    peer.ip(),
                     session_id,
                     &mut pending,
                     &batch_rx,
@@ -2633,6 +3351,9 @@ fn run_persistent_tcp_worker(
                     &active,
                     &peer_reset,
                     tunnel_cancel.as_ref(),
+                    &cloudflare_proc,
+                    &watchdog,
+                    &ip_bans,
                 );
             }
             Err(e)
@@ -2655,8 +3376,10 @@ fn run_persistent_tcp_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_persistent_tcp_peer(
     stream: &mut TcpStream,
+    peer_ip: std::net::IpAddr,
     session_id: u32,
     pending: &mut Option<Vec<PathBuf>>,
     batch_rx: &mpsc::Receiver<Vec<PathBuf>>,
@@ -2667,23 +3390,50 @@ fn serve_persistent_tcp_peer(
     active: &Arc<AtomicBool>,
     peer_reset: &Arc<AtomicBool>,
     tunnel_cancel: Option<&CancellationToken>,
+    cloudflare_proc: &Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
+    watchdog: &AutoCloseWatchdog,
+    ip_bans: &IpBanTracker,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
 
+    // Same-port HTTP browser fallback: peek the first 4 bytes so iPhone/iPad/Mac browsers
+    // connecting via Cloudflare Tunnel or LAN receive a direct HTML download page without
+    // triggering an IP auth failure strike.
+    let mut peek_prefix = [0u8; 4];
+    let peeked = stream.peek(&mut peek_prefix).unwrap_or(0);
+    if peeked == 4 && crate::net_transfer::http_fallback::is_http_request_prefix(&peek_prefix) {
+        let shared_files = pending
+            .as_deref()
+            .and_then(|paths| collect_manifest_files(paths).ok())
+            .map(|(pairs, _)| pairs)
+            .unwrap_or_default();
+        let _ = crate::net_transfer::http_fallback::serve_http_fallback_request(
+            stream,
+            &shared_files,
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+
     let Ok((hdr, body)) = read_control_frame(stream) else {
+        ip_bans.record_failure(peer_ip);
         return;
     };
     if hdr.msg_type != MsgType::HelloHandshake {
+        ip_bans.record_failure(peer_ip);
         return;
     }
     let Ok(req) = ShareHandshakePayload::from_json(&String::from_utf8_lossy(&body)) else {
+        ip_bans.record_failure(peer_ip);
         return;
     };
     if req.session_id != session_id || req.client_instance_id.is_empty() {
+        ip_bans.record_failure(peer_ip);
         return;
     }
+    ip_bans.record_success(peer_ip);
     let mut reject = |reason: &str| {
         let rejected = ShareHandshakePayload {
             session_id,
@@ -2742,22 +3492,32 @@ fn serve_persistent_tcp_peer(
     }
     configure_tcp_stream(stream, 30);
 
-    // A non-loopback peer reached us directly (LAN, Tailscale, or a manual forward), so the relay
-    // is no longer needed: cancel it now. A loopback peer is the relay's local forward, so keep it
-    // alive until the transfer ends.
-    if let Some(token) = tunnel_cancel {
-        let direct = stream
-            .peer_addr()
-            .map(|peer| !peer.ip().is_loopback())
-            .unwrap_or(true);
-        if direct {
+    // A non-loopback peer reached us directly (LAN, Tailscale, or a manual forward), so any
+    // background relay (Bore or Cloudflare Quick Tunnel) is no longer needed: tear it down now.
+    let direct = stream
+        .peer_addr()
+        .map(|peer| !peer.ip().is_loopback())
+        .unwrap_or(true);
+    if direct {
+        if let Some(token) = tunnel_cancel {
             token.cancel();
+        }
+        if let Ok(mut cf_slot) = cloudflare_proc.lock() {
+            if cf_slot.take().is_some() {
+                crate::platform::console::log_event(
+                    "P2P-CF",
+                    "direct peer connected; cloudflared Job Object terminated",
+                );
+            }
+        }
+        if tunnel_cancel.is_some() {
             crate::platform::console::log_event(
                 "P2P-TUNNEL",
                 "direct peer connected; background relay cancelled",
             );
         }
     }
+    watchdog.mark_connected();
     on_status(ShareCodeEvent::SenderPeerConnected);
 
     while let Ok(paths) = batch_rx.try_recv() {
@@ -2767,7 +3527,6 @@ fn serve_persistent_tcp_peer(
     }
 
     let empty_offer = empty_manifest_offer_bytes(session_id);
-    let hold_deadline = Instant::now() + DEFAULT_PERSISTENT_IDLE_HOLD;
     let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
     loop {
         if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
@@ -2777,8 +3536,10 @@ fn serve_persistent_tcp_peer(
             return;
         }
         if pending.is_none() {
-            if Instant::now() >= hold_deadline {
+            if watchdog.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
+                let _ = write_control_frame(stream, MsgType::SessionClose, 0, &[]);
                 let _ = stream.shutdown(Shutdown::Both);
+                cancel.store(true, Ordering::SeqCst);
                 return;
             }
             while let Ok(paths) = batch_rx.try_recv() {
@@ -2887,6 +3648,7 @@ fn serve_persistent_tcp_peer(
         let mut last_emit = Instant::now() - Duration::from_millis(200);
         let batch_total = total_bytes.max(1);
         let mut failure: Option<String> = None;
+        watchdog.set_transfer_active(true);
         for (entry, src_path) in &file_pairs {
             let off = offset_map
                 .get(&entry.file_id)
@@ -2908,6 +3670,7 @@ fn serve_persistent_tcp_peer(
                 eta_seconds: 0,
             });
             let mut on_chunk = |delta: u64| {
+                watchdog.record_activity();
                 streamed_now += delta;
                 if last_emit.elapsed() >= Duration::from_millis(100)
                     || streamed_now >= batch_total
@@ -2943,6 +3706,7 @@ fn serve_persistent_tcp_peer(
                 }
             }
         }
+        watchdog.set_transfer_active(false);
         let _ = stream.shutdown(Shutdown::Both);
         match failure {
             None => on_status(ShareCodeEvent::SenderBatchDone { bytes }),
@@ -3088,6 +3852,29 @@ pub fn receive_via_share_code_persistent(
     cancel: Arc<AtomicBool>,
     on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    receive_via_share_code_persistent_with_clipboard(
+        share_code,
+        dest_dir,
+        lan_cfg,
+        cancel,
+        None,
+        on_status,
+    )
+}
+
+/// Same as [`receive_via_share_code_persistent`], with an optional outbound Cross-Network
+/// Clipboard Portal channel so the receiver can also push text & lossless PNG screenshots back
+/// to the host bidirectionally over the encrypted `v3` channel.
+pub fn receive_via_share_code_persistent_with_clipboard(
+    share_code: &str,
+    dest_dir: &Path,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+    outbound_clipboard_rx: Option<
+        mpsc::Receiver<crate::net_transfer::clipboard_portal::ClipboardPayload>,
+    >,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
     let payload = match decode_share_code(share_code) {
         Ok(payload) => payload,
         Err(e) => {
@@ -3123,7 +3910,9 @@ pub fn receive_via_share_code_persistent(
                 dest_dir,
                 &client_id,
                 &cancel,
+                lan_cfg.parallel_streams.clamp(1, 8) as usize,
                 attempt,
+                outbound_clipboard_rx.as_ref(),
                 &on_status,
             ),
             ShareTransportMode::CloudflareTcp => {
@@ -3138,7 +3927,9 @@ pub fn receive_via_share_code_persistent(
                                 dest_dir,
                                 &client_id,
                                 &cancel,
+                                lan_cfg.parallel_streams.clamp(1, 8) as usize,
                                 attempt,
+                                outbound_clipboard_rx.as_ref(),
                                 &on_status,
                             )
                         }

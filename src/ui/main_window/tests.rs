@@ -286,3 +286,84 @@ fn scan_worker_panic_drop_guard_records_error_outcome_without_hanging() {
     assert_eq!(window.engine_state, EngineState::Failed);
     assert!(window.last_failure_reason.contains("stopped unexpectedly"));
 }
+
+#[test]
+fn lan_manual_ip_edit_hidden_on_connected_peer_page_and_modals() {
+    // Visible only on LAN discovery page with no overlays active.
+    assert!(lan_manual_ip_edit_visible(
+        false,
+        false,
+        false,
+        false,
+        TAB_LAN_TRANSFER,
+        false,
+        false
+    ));
+    // Must be hidden when connected peer drop view ("已連線至 外網朋友") is open.
+    assert!(!lan_manual_ip_edit_visible(
+        false,
+        false,
+        false,
+        false,
+        TAB_LAN_TRANSFER,
+        true,
+        true
+    ));
+    // Must be hidden when any Fluent modal, composer, startup layer, onboarding, or other tab is active.
+    assert!(!lan_manual_ip_edit_visible(
+        false,
+        false,
+        true,
+        false,
+        TAB_LAN_TRANSFER,
+        false,
+        false
+    ));
+    assert!(!lan_manual_ip_edit_visible(
+        false,
+        true,
+        false,
+        false,
+        TAB_LAN_TRANSFER,
+        false,
+        false
+    ));
+    assert!(!lan_manual_ip_edit_visible(
+        true,
+        false,
+        false,
+        false,
+        TAB_LAN_TRANSFER,
+        false,
+        false
+    ));
+    assert!(!lan_manual_ip_edit_visible(
+        false,
+        false,
+        false,
+        true,
+        TAB_LAN_TRANSFER,
+        false,
+        false
+    ));
+    assert!(!lan_manual_ip_edit_visible(
+        false,
+        false,
+        false,
+        false,
+        TAB_HISTORY,
+        false,
+        false
+    ));
+}
+
+#[test]
+fn cli_settings_and_settings_page_flags_parse_correctly() {
+    let opts = CommandLineOptions::parse_args(["--tab", "settings", "--settings-page", "5"]);
+    assert_eq!(opts.initial_tab, Some(TAB_SETTINGS));
+    assert_eq!(opts.initial_settings_page, Some(5));
+
+    let opts2 = CommandLineOptions::parse_args(["--settings"]);
+    assert_eq!(opts2.initial_tab, Some(TAB_SETTINGS));
+    assert_eq!(opts2.initial_settings_page, None);
+}

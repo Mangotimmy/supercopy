@@ -5,8 +5,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER,
-    DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -15,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::core::path_utils::to_wide;
 use crate::platform::settings::Settings;
 use crate::ui::fluent_dialog::{
-    apply_dark_scrollbar_theme, run_fluent_modal, FluentThemeResources,
+    apply_dark_scrollbar_theme, run_fluent_modal, run_fluent_modal_ex, FluentThemeResources,
 };
 use crate::ui::i18n::{fill_template, t, tf};
 use crate::ui::theme::{draw_fluent_button, ColorToken};
@@ -838,6 +839,92 @@ fn shell_open_path(hwnd: HWND, path: &std::path::Path) {
     }
 }
 
+/// Computes the pixel width for the SHA-256 verified pill badge from its measured text width
+/// so localized strings (including CJK and German) never clip inside the pill.
+pub fn compute_verified_badge_width_px(
+    measured_text_px: i32,
+    pad_x_px: i32,
+    min_w_px: i32,
+    max_w_px: i32,
+) -> i32 {
+    let needed = measured_text_px.max(0).saturating_add(pad_x_px.max(0) * 2);
+    let upper = max_w_px.max(min_w_px);
+    needed.clamp(min_w_px, upper)
+}
+
+unsafe fn draw_fluent_item_glyph(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    size: i32,
+    is_dir: bool,
+    is_dark: bool,
+) {
+    let s = size.max(12);
+    if is_dir {
+        let tab_col = COLORREF(0x0000_B9FF); // RGB(255, 185, 0) Fluent folder tab
+        let body_col = COLORREF(0x003B_C8FF); // RGB(255, 200, 59) Fluent folder body
+        let border_col = COLORREF(0x0000_95E0);
+        let tab_br = CreateSolidBrush(tab_col);
+        let body_br = CreateSolidBrush(body_col);
+        let pen = CreatePen(PS_SOLID, 1, border_col);
+        let op = SelectObject(hdc, HGDIOBJ(pen.0));
+        let ob = SelectObject(hdc, HGDIOBJ(tab_br.0));
+        let _ = RoundRect(hdc, x, y + s / 8, x + (s * 5) / 10, y + (s * 5) / 10, 3, 3);
+        let _ = SelectObject(hdc, HGDIOBJ(body_br.0));
+        let _ = RoundRect(hdc, x, y + (s * 3) / 10, x + s, y + (s * 9) / 10, 3, 3);
+        let _ = SelectObject(hdc, op);
+        let _ = SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(tab_br.0));
+        let _ = DeleteObject(HGDIOBJ(body_br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    } else {
+        let fill_col = if is_dark {
+            COLORREF(0x0038_3838)
+        } else {
+            COLORREF(0x00FA_FAFA)
+        };
+        let stroke_col = if is_dark {
+            COLORREF(0x00B8_B8B8)
+        } else {
+            COLORREF(0x005C_5C5C)
+        };
+        let accent_line = if is_dark {
+            COLORREF(0x00FF_C24C)
+        } else {
+            COLORREF(0x00BD_6C0F)
+        };
+        let fill_br = CreateSolidBrush(fill_col);
+        let pen = CreatePen(PS_SOLID, 1, stroke_col);
+        let op = SelectObject(hdc, HGDIOBJ(pen.0));
+        let ob = SelectObject(hdc, HGDIOBJ(fill_br.0));
+        let left = x + s / 8;
+        let right = x + s - s / 8;
+        let top = y + s / 10;
+        let bottom = y + s - s / 10;
+        let _ = RoundRect(hdc, left, top, right, bottom, 3, 3);
+        let line_pen = CreatePen(PS_SOLID, 1, accent_line);
+        let _ = SelectObject(hdc, HGDIOBJ(line_pen.0));
+        let lx = left + (right - left) / 5;
+        let rx = right - (right - left) / 5;
+        for row_idx in 0..3 {
+            let ly = top + ((bottom - top) * (row_idx + 2)) / 6;
+            let end_x = if row_idx == 2 {
+                lx + ((rx - lx) * 2) / 3
+            } else {
+                rx
+            };
+            let _ = MoveToEx(hdc, lx, ly, None);
+            let _ = LineTo(hdc, end_x, ly);
+        }
+        let _ = SelectObject(hdc, op);
+        let _ = SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(fill_br.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(line_pen.0));
+    }
+}
+
 /// Shows a Fluent dark/light modal listing all received P2P files and folders on the target PC.
 pub fn show_p2p_received_dialog(
     parent: HWND,
@@ -856,6 +943,7 @@ pub fn show_p2p_received_dialog(
     let open_item_lbl = t("lan.received_dialog.open_item").to_string();
     let close_lbl = t("lan.received_dialog.close").to_string();
     let verified_lbl = t("lan.received_dialog.verified").to_string();
+    let folder_lbl = t("lan.received_dialog.folder").to_string();
 
     // Build deduplicated display entries; if items list is empty, fall back to receive_dir contents.
     let mut rows: Vec<(std::path::PathBuf, String, String, bool)> = Vec::new();
@@ -873,7 +961,7 @@ pub fn show_p2p_received_dialog(
         let meta = std::fs::metadata(&full).ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size_txt = if is_dir {
-            "Folder".to_string()
+            folder_lbl.clone()
         } else {
             meta.map(|m| format_recv_size(m.len())).unwrap_or_default()
         };
@@ -887,7 +975,7 @@ pub fn show_p2p_received_dialog(
         rows.push((
             receive_dir.to_path_buf(),
             receive_dir.to_string_lossy().into_owned(),
-            "Folder".to_string(),
+            folder_lbl,
             true,
         ));
     }
@@ -896,17 +984,78 @@ pub fn show_p2p_received_dialog(
     let rows_ptr = &rows as *const Vec<(std::path::PathBuf, String, String, bool)>;
     let mut list_hwnd = HWND::default();
     let list_hwnd_ptr = &mut list_hwnd as *mut HWND;
+    let mut btn_folder_hwnd = HWND::default();
+    let btn_folder_ptr = &mut btn_folder_hwnd as *mut HWND;
+    let mut btn_item_hwnd = HWND::default();
+    let btn_item_ptr = &mut btn_item_hwnd as *mut HWND;
+    let mut btn_close_hwnd = HWND::default();
+    let btn_close_ptr = &mut btn_close_hwnd as *mut HWND;
 
-    let width_dip = 560;
-    let height_dip = 420;
+    let width_dip = 580;
+    let height_dip = 440;
 
-    run_fluent_modal(
+    let layout_children = |hwnd: HWND, theme: &FluentThemeResources| unsafe {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(theme.px(420));
+        let h = (rc.bottom - rc.top).max(theme.px(300));
+        let pad = theme.px(24);
+        let card_top = theme.px(80);
+        let footer_h = theme.px(66);
+        let card_bottom = (h - footer_h).max(card_top + theme.px(80));
+        let inset = theme.px(4);
+
+        if !(*list_hwnd_ptr).is_invalid() {
+            let _ = MoveWindow(
+                *list_hwnd_ptr,
+                pad + inset,
+                card_top + inset,
+                (w - pad * 2 - inset * 2).max(theme.px(120)),
+                (card_bottom - card_top - inset * 2).max(theme.px(60)),
+                true,
+            );
+        }
+
+        let btn_h = theme.px(34);
+        let btn_y = h - theme.px(50);
+        let gap = theme.px(10);
+        let open_folder_w = theme.px(148);
+        let open_item_w = theme.px(148);
+        let close_w = theme.px(96);
+
+        if !(*btn_folder_ptr).is_invalid() {
+            let _ = MoveWindow(*btn_folder_ptr, pad, btn_y, open_folder_w, btn_h, true);
+        }
+        if !(*btn_item_ptr).is_invalid() {
+            let _ = MoveWindow(
+                *btn_item_ptr,
+                pad + open_folder_w + gap,
+                btn_y,
+                open_item_w,
+                btn_h,
+                true,
+            );
+        }
+        if !(*btn_close_ptr).is_invalid() {
+            let _ = MoveWindow(
+                *btn_close_ptr,
+                (w - pad - close_w).max(pad + open_folder_w + open_item_w + gap * 2),
+                btn_y,
+                close_w,
+                btn_h,
+                true,
+            );
+        }
+    };
+
+    run_fluent_modal_ex(
         parent,
         &title,
         width_dip,
         height_dip,
         is_dark,
         dpi,
+        true,
         |hwnd, theme| unsafe {
             let inst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
             let cls_list = to_wide("LISTBOX");
@@ -926,10 +1075,10 @@ pub fn show_p2p_received_dialog(
                         | (LBS_NOTIFY as u32)
                         | (LBS_NOINTEGRALHEIGHT as u32),
                 ),
-                theme.px(24),
-                theme.px(78),
-                theme.px(width_dip - 48),
-                theme.px(height_dip - 150),
+                theme.px(28),
+                theme.px(84),
+                theme.px(width_dip - 56),
+                theme.px(height_dip - 154),
                 Some(&hwnd),
                 Some(&HMENU(ID_LIST_RECV_ITEMS as usize as *mut _)),
                 inst,
@@ -945,58 +1094,71 @@ pub fn show_p2p_received_dialog(
                 let _ = SendMessageW(lb, LB_SETCURSEL, WPARAM(0), LPARAM(0));
             }
 
-            let btn_y = theme.px(height_dip - 54);
+            let btn_y = theme.px(height_dip - 50);
             let btn_h = theme.px(34);
-            let btn_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_OWNERDRAW as u32));
+            let btn_style =
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_OWNERDRAW as u32));
             let open_folder_w = to_wide(&open_folder_lbl);
             let open_item_w = to_wide(&open_item_lbl);
             let close_w = to_wide(&close_lbl);
 
-            let _ = CreateWindowExW(
+            if let Ok(b) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR::from_raw(cls_btn.as_ptr()),
                 PCWSTR::from_raw(open_folder_w.as_ptr()),
                 btn_style,
                 theme.px(24),
                 btn_y,
-                theme.px(150),
+                theme.px(148),
                 btn_h,
                 Some(&hwnd),
                 Some(&HMENU(ID_BTN_RECV_OPEN_FOLDER as usize as *mut _)),
                 inst,
                 None,
-            );
-            let _ = CreateWindowExW(
+            ) {
+                *btn_folder_ptr = b;
+            }
+            if let Ok(b) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR::from_raw(cls_btn.as_ptr()),
                 PCWSTR::from_raw(open_item_w.as_ptr()),
                 btn_style,
-                theme.px(184),
+                theme.px(182),
                 btn_y,
-                theme.px(136),
+                theme.px(148),
                 btn_h,
                 Some(&hwnd),
                 Some(&HMENU(ID_BTN_RECV_OPEN_ITEM as usize as *mut _)),
                 inst,
                 None,
-            );
-            let _ = CreateWindowExW(
+            ) {
+                *btn_item_ptr = b;
+            }
+            if let Ok(b) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR::from_raw(cls_btn.as_ptr()),
                 PCWSTR::from_raw(close_w.as_ptr()),
                 btn_style,
-                theme.px(width_dip - 124),
+                theme.px(width_dip - 120),
                 btn_y,
-                theme.px(100),
+                theme.px(96),
                 btn_h,
                 Some(&hwnd),
                 Some(&HMENU(ID_BTN_RECV_CLOSE as usize as *mut _)),
                 inst,
                 None,
-            );
+            ) {
+                *btn_close_ptr = b;
+            }
+            layout_children(hwnd, theme);
         },
         |hwnd, msg, wparam, lparam, theme| unsafe {
             match msg {
+                WM_SIZE => {
+                    layout_children(hwnd, theme);
+                    let _ = InvalidateRect(hwnd, None, true);
+                    Some(LRESULT(0))
+                }
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
@@ -1005,52 +1167,139 @@ pub fn show_p2p_received_dialog(
                     FillRect(hdc, &rc, theme.canvas_brush);
                     SetBkMode(hdc, TRANSPARENT);
 
+                    let pad = theme.px(24);
                     let old = SelectObject(hdc, HGDIOBJ(theme.bold_font.0));
-                    SetTextColor(hdc, theme.text_color);
-                    let mut tr = RECT {
-                        left: theme.px(24),
-                        top: theme.px(16),
-                        right: rc.right - theme.px(160),
-                        bottom: theme.px(44),
-                    };
-                    draw_text_line(hdc, &title, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
+                    // Measure SHA-256 verified pill dynamically so text never clips in any language/DPI.
+                    let mut title_right = rc.right - pad;
                     if verified {
-                        let ok_col = if theme.is_dark { COLORREF(0x005FCB6C) } else { COLORREF(0x00107C10) };
+                        let mut calc = RECT::default();
+                        let mut vw: Vec<u16> = verified_lbl.encode_utf16().collect();
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut vw,
+                            &mut calc,
+                            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        let badge_w = compute_verified_badge_width_px(
+                            calc.right - calc.left,
+                            theme.px(14),
+                            theme.px(110),
+                            ((rc.right - rc.left) / 2).max(theme.px(160)),
+                        );
                         let badge_rc = RECT {
-                            left: rc.right - theme.px(154),
-                            top: theme.px(18),
-                            right: rc.right - theme.px(24),
+                            left: (rc.right - pad - badge_w).max(pad + theme.px(120)),
+                            top: theme.px(16),
+                            right: rc.right - pad,
                             bottom: theme.px(42),
                         };
-                        let pen = CreatePen(PS_SOLID, 1, ok_col);
+                        title_right = badge_rc.left - theme.px(12);
+
+                        let (bg_col, bd_col, txt_col) = if theme.is_dark {
+                            (
+                                COLORREF(0x0024_321E), // soft dark emerald pill fill
+                                COLORREF(0x0049_7D38), // subtle emerald border
+                                COLORREF(0x005F_CB6C), // crisp Fluent green text
+                            )
+                        } else {
+                            (
+                                COLORREF(0x00DD_F6DF),
+                                COLORREF(0x008E_C68E),
+                                COLORREF(0x0010_7C10),
+                            )
+                        };
+                        let bg_br = CreateSolidBrush(bg_col);
+                        let pen = CreatePen(PS_SOLID, 1, bd_col);
                         let op = SelectObject(hdc, HGDIOBJ(pen.0));
-                        let ob = SelectObject(hdc, HGDIOBJ(theme.surface_brush.0));
-                        let _ = RoundRect(hdc, badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom, theme.px(6), theme.px(6));
+                        let ob = SelectObject(hdc, HGDIOBJ(bg_br.0));
+                        let rad = theme.px(12);
+                        let _ = RoundRect(
+                            hdc,
+                            badge_rc.left,
+                            badge_rc.top,
+                            badge_rc.right,
+                            badge_rc.bottom,
+                            rad,
+                            rad,
+                        );
                         let _ = SelectObject(hdc, op);
                         let _ = SelectObject(hdc, ob);
                         let _ = DeleteObject(HGDIOBJ(pen.0));
-                        SetTextColor(hdc, ok_col);
+                        let _ = DeleteObject(HGDIOBJ(bg_br.0));
+
+                        SetTextColor(hdc, txt_col);
                         let mut btr = badge_rc;
-                        draw_text_line(hdc, &verified_lbl, &mut btr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                        draw_text_line(
+                            hdc,
+                            &verified_lbl,
+                            &mut btr,
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                        );
                     }
+
+                    SetTextColor(hdc, theme.text_color);
+                    let mut tr = RECT {
+                        left: pad,
+                        top: theme.px(15),
+                        right: title_right.max(pad + theme.px(80)),
+                        bottom: theme.px(44),
+                    };
+                    draw_text_line(
+                        hdc,
+                        &title,
+                        &mut tr,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
 
                     let _ = SelectObject(hdc, HGDIOBJ(theme.font.0));
                     SetTextColor(hdc, theme.muted_color);
                     let mut sr = RECT {
-                        left: theme.px(24),
-                        top: theme.px(46),
-                        right: rc.right - theme.px(24),
-                        bottom: theme.px(70),
+                        left: pad,
+                        top: theme.px(48),
+                        right: rc.right - pad,
+                        bottom: theme.px(72),
                     };
-                    draw_text_line(hdc, &subtitle, &mut sr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    draw_text_line(
+                        hdc,
+                        &subtitle,
+                        &mut sr,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    // Rounded Fluent card container framing the owner-drawn list.
+                    let card_top = theme.px(80);
+                    let card_bottom = (rc.bottom - theme.px(66)).max(card_top + theme.px(80));
+                    let pal = if theme.is_dark {
+                        crate::ui::theme::make_dark_palette()
+                    } else {
+                        crate::ui::theme::make_light_palette()
+                    };
+                    let border_col = to_color_ref(pal.colors[ColorToken::BorderSubtle as usize]);
+                    let pen = CreatePen(PS_SOLID, 1, border_col);
+                    let op = SelectObject(hdc, HGDIOBJ(pen.0));
+                    let ob = SelectObject(hdc, HGDIOBJ(theme.surface_brush.0));
+                    let card_rad = theme.px(8);
+                    let _ = RoundRect(
+                        hdc,
+                        pad,
+                        card_top,
+                        rc.right - pad,
+                        card_bottom,
+                        card_rad,
+                        card_rad,
+                    );
+                    let _ = SelectObject(hdc, op);
+                    let _ = SelectObject(hdc, ob);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+
                     let _ = SelectObject(hdc, old);
                     let _ = EndPaint(hwnd, &ps);
                     Some(LRESULT(0))
                 }
                 WM_MEASUREITEM => {
-                    let mis = &mut *(lparam.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT);
-                    mis.itemHeight = theme.px(32) as u32;
+                    let mis =
+                        &mut *(lparam.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT);
+                    mis.itemHeight = theme.px(38) as u32;
                     Some(LRESULT(1))
                 }
                 WM_CTLCOLORLISTBOX => {
@@ -1063,7 +1312,8 @@ pub fn show_p2p_received_dialog(
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     if dis.CtlID == ID_LIST_RECV_ITEMS as u32 {
                         let hdc = dis.hDC;
-                        let selected = (dis.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0) != 0;
+                        let selected =
+                            (dis.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0) != 0;
                         FillRect(hdc, &dis.rcItem, theme.surface_brush);
                         if selected {
                             let pill = RECT {
@@ -1072,54 +1322,107 @@ pub fn show_p2p_received_dialog(
                                 right: dis.rcItem.right - theme.px(4),
                                 bottom: dis.rcItem.bottom - theme.px(2),
                             };
-                            let pen = CreatePen(PS_SOLID, 1, theme.accent_color);
+                            // Subtle Fluent selection surface + left 3-DIP rounded Accent indicator bar.
+                            let sel_fill = if theme.is_dark {
+                                COLORREF(0x0042_3932)
+                            } else {
+                                COLORREF(0x00FB_F1E5)
+                            };
+                            let sel_border = if theme.is_dark {
+                                COLORREF(0x0058_4C40)
+                            } else {
+                                COLORREF(0x00E4_C8A6)
+                            };
+                            let sel_br = CreateSolidBrush(sel_fill);
+                            let pen = CreatePen(PS_SOLID, 1, sel_border);
                             let op = SelectObject(hdc, HGDIOBJ(pen.0));
-                            let ob = SelectObject(hdc, HGDIOBJ(theme.accent_brush.0));
-                            let _ = RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, theme.px(6), theme.px(6));
+                            let ob = SelectObject(hdc, HGDIOBJ(sel_br.0));
+                            let _ = RoundRect(
+                                hdc,
+                                pill.left,
+                                pill.top,
+                                pill.right,
+                                pill.bottom,
+                                theme.px(6),
+                                theme.px(6),
+                            );
                             let _ = SelectObject(hdc, op);
                             let _ = SelectObject(hdc, ob);
                             let _ = DeleteObject(HGDIOBJ(pen.0));
-                        }
-                        if let Some((_, name, size_txt, is_dir)) = (&*rows_ptr).get(dis.itemID as usize) {
-                            let prefix = if *is_dir { "📁  " } else { "📄  " };
-                            let label = format!("{prefix}{name}");
-                            SetBkMode(hdc, TRANSPARENT);
-                            let old = SelectObject(hdc, HGDIOBJ(theme.font.0));
-                            SetTextColor(
+                            let _ = DeleteObject(HGDIOBJ(sel_br.0));
+
+                            let bar_pen = CreatePen(PS_SOLID, 1, theme.accent_color);
+                            let op2 = SelectObject(hdc, HGDIOBJ(bar_pen.0));
+                            let ob2 = SelectObject(hdc, HGDIOBJ(theme.accent_brush.0));
+                            let bar_w = theme.px(3).max(3);
+                            let bar_vpad = theme.px(7);
+                            let _ = RoundRect(
                                 hdc,
-                                if selected {
-                                    COLORREF(0x00FFFFFF)
-                                } else {
-                                    theme.text_color
-                                },
+                                pill.left + theme.px(3),
+                                pill.top + bar_vpad,
+                                pill.left + theme.px(3) + bar_w,
+                                pill.bottom - bar_vpad,
+                                bar_w,
+                                bar_w,
                             );
+                            let _ = SelectObject(hdc, op2);
+                            let _ = SelectObject(hdc, ob2);
+                            let _ = DeleteObject(HGDIOBJ(bar_pen.0));
+                        }
+                        if let Some((_, name, size_txt, is_dir)) =
+                            (&*rows_ptr).get(dis.itemID as usize)
+                        {
+                            let icon_sz = theme.px(16);
+                            let icon_x = dis.rcItem.left + theme.px(16);
+                            let icon_y =
+                                dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - icon_sz) / 2;
+                            draw_fluent_item_glyph(hdc, icon_x, icon_y, icon_sz, *is_dir, theme.is_dark);
+
+                            SetBkMode(hdc, TRANSPARENT);
+                            let old = SelectObject(
+                                hdc,
+                                HGDIOBJ(if selected { theme.bold_font.0 } else { theme.font.0 }),
+                            );
+                            SetTextColor(hdc, theme.text_color);
                             let mut nr = RECT {
-                                left: dis.rcItem.left + theme.px(12),
+                                left: icon_x + icon_sz + theme.px(10),
                                 top: dis.rcItem.top,
-                                right: dis.rcItem.right - theme.px(96),
+                                right: dis.rcItem.right - theme.px(108),
                                 bottom: dis.rcItem.bottom,
                             };
-                            draw_text_line(hdc, &label, &mut nr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                            draw_text_line(
+                                hdc,
+                                name,
+                                &mut nr,
+                                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                            let _ = SelectObject(hdc, HGDIOBJ(theme.font.0));
                             SetTextColor(
                                 hdc,
                                 if selected {
-                                    COLORREF(0x00FFFFFF)
+                                    theme.text_color
                                 } else {
                                     theme.muted_color
                                 },
                             );
                             let mut zr = RECT {
-                                left: dis.rcItem.right - theme.px(92),
+                                left: dis.rcItem.right - theme.px(104),
                                 top: dis.rcItem.top,
-                                right: dis.rcItem.right - theme.px(12),
+                                right: dis.rcItem.right - theme.px(14),
                                 bottom: dis.rcItem.bottom,
                             };
-                            draw_text_line(hdc, size_txt, &mut zr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                            draw_text_line(
+                                hdc,
+                                size_txt,
+                                &mut zr,
+                                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                            );
                             let _ = SelectObject(hdc, old);
                         }
                         return Some(LRESULT(1));
                     }
-                    let pressed = (dis.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0) != 0;
+                    let pressed =
+                        (dis.itemState.0 & windows::Win32::UI::Controls::ODS_SELECTED.0) != 0;
                     let (lbl, primary) = match dis.CtlID as i32 {
                         ID_BTN_RECV_OPEN_FOLDER => (open_folder_lbl.as_str(), true),
                         ID_BTN_RECV_OPEN_ITEM => (open_item_lbl.as_str(), false),
@@ -1147,7 +1450,8 @@ pub fn show_p2p_received_dialog(
                             Some(LRESULT(0))
                         }
                         ID_BTN_RECV_OPEN_ITEM => {
-                            let idx = SendMessageW(*list_hwnd_ptr, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                            let idx =
+                                SendMessageW(*list_hwnd_ptr, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                             if idx >= 0 {
                                 if let Some((path, _, _, _)) = (&*rows_ptr).get(idx as usize) {
                                     shell_open_path(hwnd, path);
@@ -1156,7 +1460,8 @@ pub fn show_p2p_received_dialog(
                             Some(LRESULT(0))
                         }
                         ID_LIST_RECV_ITEMS if code == LBN_DBLCLK => {
-                            let idx = SendMessageW(*list_hwnd_ptr, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                            let idx =
+                                SendMessageW(*list_hwnd_ptr, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                             if idx >= 0 {
                                 if let Some((path, _, _, _)) = (&*rows_ptr).get(idx as usize) {
                                     shell_open_path(hwnd, path);
@@ -1175,4 +1480,19 @@ pub fn show_p2p_received_dialog(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_verified_badge_width_px;
+
+    #[test]
+    fn verified_badge_width_accommodates_text_plus_padding_and_clamps() {
+        // CJK / localized string at 150% DPI (~190px text) gets full width + 2*21px padding = 232px
+        assert_eq!(compute_verified_badge_width_px(190, 21, 165, 420), 232);
+        // Short text respects minimum pill width
+        assert_eq!(compute_verified_badge_width_px(50, 14, 110, 300), 110);
+        // Very long text clamps safely to header budget
+        assert_eq!(compute_verified_badge_width_px(400, 14, 110, 280), 280);
+    }
 }

@@ -7,9 +7,15 @@
 //! - RAII [`VssSnapshotGuard`] that creates a shadow copy via `Win32_ShadowCopy` CIM (requires
 //!   elevation) and automatically deletes the shadow copy on `Drop`.
 
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_SHARING_VIOLATION: u32 = 32;
@@ -132,5 +138,112 @@ impl Drop for VssSnapshotGuard {
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+    }
+}
+
+/// A readable file handle backed either by direct shared access, `FILE_FLAG_BACKUP_SEMANTICS`,
+/// or an active RAII [`VssSnapshotGuard`] shadow copy for exclusively locked files.
+pub struct LockedFileReader {
+    pub file: File,
+    /// Kept alive until the reader is dropped so the shadow device stays mounted.
+    pub vss_guard: Option<VssSnapshotGuard>,
+    pub used_vss: bool,
+}
+
+impl Read for LockedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for LockedFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+/// Opens `path` for reading with progressive lock-bypass fallback:
+/// 1. Standard non-locking read (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+/// 2. On `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`, retries with
+///    `FILE_FLAG_BACKUP_SEMANTICS`.
+/// 3. If still exclusively locked (e.g. Excel / SQLite / running game), creates a temporary
+///    VSS snapshot via [`VssSnapshotGuard`] and opens the shadow copy read-only.
+pub fn open_file_with_lock_fallback(path: &Path) -> Result<LockedFileReader, String> {
+    let share_all = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    match OpenOptions::new().read(true).share_mode(share_all).open(path) {
+        Ok(file) => {
+            return Ok(LockedFileReader {
+                file,
+                vss_guard: None,
+                used_vss: false,
+            });
+        }
+        Err(first_err) => {
+            let code = first_err.raw_os_error().unwrap_or(0) as u32;
+            if !is_locked_file_error(code) {
+                return Err(format!("open {:?} failed: {first_err}", path));
+            }
+            // Tier 2: retry with FILE_FLAG_BACKUP_SEMANTICS
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .share_mode(share_all)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(path)
+            {
+                return Ok(LockedFileReader {
+                    file,
+                    vss_guard: None,
+                    used_vss: false,
+                });
+            }
+            // Tier 3: Volume Shadow Copy snapshot fallback (requires elevation)
+            let guard = VssSnapshotGuard::create_for_path(path)
+                .map_err(|vss_err| format!("file {:?} is locked ({first_err}); {vss_err}", path))?;
+            let shadow = guard.shadow_path(path)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode(share_all)
+                .open(&shadow)
+                .map_err(|e| format!("open VSS shadow {:?} failed: {e}", shadow))?;
+            Ok(LockedFileReader {
+                file,
+                vss_guard: Some(guard),
+                used_vss: true,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_file_with_lock_fallback_reads_regular_and_shared_files() {
+        let path = std::env::temp_dir().join(format!("supercopy_vss_rw_{}.bin", std::process::id()));
+        std::fs::write(&path, b"live-db-snapshot-bytes").unwrap();
+        let mut reader = open_file_with_lock_fallback(&path).expect("open regular file");
+        assert!(!reader.used_vss);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"live-db-snapshot-bytes");
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lock_error_detection_and_shadow_mapping() {
+        assert!(is_locked_file_error(32));
+        assert!(is_locked_file_error(33));
+        assert!(!is_locked_file_error(2));
+        let mapped = map_path_to_shadow(
+            Path::new(r"C:\Games\save.db"),
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy5",
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy5\Games\save.db")
+        );
     }
 }

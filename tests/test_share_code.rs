@@ -38,6 +38,7 @@ fn base32_alphabet_excludes_confusing_chars_and_roundtrips_big_endian() {
             SocketAddrV4::new(Ipv4Addr::new(26, 10, 20, 30), 54321),
         ],
         tunnel_slug: None,
+        session_secret: None,
     };
 
     let raw = serialize_share_payload(&payload).expect("serialize");
@@ -403,6 +404,7 @@ fn persistent_receiver_reports_retry_for_unreachable_endpoint() {
         session_id: 0x1234_5678,
         endpoints: vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)],
         tunnel_slug: None,
+        session_secret: None,
     };
     let code = encode_share_code(&payload).expect("encode");
 
@@ -694,5 +696,395 @@ fn busy_fixed_port_is_reported_clearly() {
         "the busy-port error must name the port, got: {err}"
     );
     drop(listener);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v3_e2ee_share_code_roundtrips_and_upgrades_encrypted_tcp_channel() {
+    use supercopy::net_transfer::share_code::{
+        encode_v3_share_code, upgrade_host_stream_v3, upgrade_peer_stream_v3, SHARE_CODE_VERSION_V3,
+    };
+    use supercopy::net_transfer::wan_crypto::EncryptedFrameKind;
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = match listener.local_addr().unwrap() {
+        std::net::SocketAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let session_id = 0xCAFE_BABE;
+    let (code, secret) = encode_v3_share_code(
+        ShareTransportMode::CloudflareTcp,
+        session_id,
+        vec![addr],
+        Some("supercopy-fast-edge".to_owned()),
+    )
+    .expect("encode v3");
+
+    let decoded = decode_share_code(&code).expect("decode v3");
+    assert_eq!(decoded.version, SHARE_CODE_VERSION_V3);
+    assert_eq!(decoded.session_id, session_id);
+    assert_eq!(decoded.session_secret, Some(secret));
+    assert_eq!(decoded.tunnel_slug.as_deref(), Some("supercopy-fast-edge"));
+    assert_eq!(decoded.endpoints, vec![addr]);
+
+    let host_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut codec = upgrade_host_stream_v3(&mut stream, session_id, &secret).expect("host v3");
+        codec
+            .write_frame(&mut stream, EncryptedFrameKind::Control, b"encrypted-wan-ok")
+            .unwrap();
+    });
+
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let mut peer_codec =
+        upgrade_peer_stream_v3(&mut client, decoded.session_id, &decoded.session_secret.unwrap())
+            .expect("peer v3");
+    let (kind, msg) = peer_codec.read_frame(&mut client).unwrap();
+    assert_eq!(kind, EncryptedFrameKind::Control);
+    assert_eq!(msg, b"encrypted-wan-ok");
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn clipboard_share_code_sniffer_extracts_valid_code_from_chat_message() {
+    use supercopy::net_transfer::share_code::{detect_share_code_in_text, encode_v3_share_code};
+    let (code, _secret) = encode_v3_share_code(
+        ShareTransportMode::Tcp,
+        0x1122_3344,
+        vec![SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 53319)],
+        None,
+    )
+    .unwrap();
+    let discord_msg = format!("Hey download the project here -> {code} (valid for 3 mins!)");
+    assert_eq!(detect_share_code_in_text(&discord_msg), Some(code.clone()));
+    assert_eq!(detect_share_code_in_text("just normal text COPY-ZZZZ-ZZZZ-ZZZZ"), None);
+}
+
+#[test]
+fn same_port_http_fallback_serves_shared_files_over_share_code_port() {
+    use std::io::{Read, Write};
+    let base = test_scratch_dir("http_fallback");
+    let src_file = base.join("notes.txt");
+    std::fs::write(&src_file, b"hello-from-browser-fallback").unwrap();
+
+    let sender = start_persistent_share_sender(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        vec![src_file],
+        LanTransferConfig::default(),
+        |_| {},
+    )
+    .expect("start persistent sender");
+
+    // Wait briefly for worker loop to pull the initial batch into `pending`
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Browser GET / on the exact same Share-Code TCP port
+    let mut s1 = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, sender.port)).unwrap();
+    s1.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut index_resp = String::new();
+    s1.read_to_string(&mut index_resp).unwrap();
+    assert!(index_resp.starts_with("HTTP/1.1 200 OK"), "got: {index_resp}");
+    assert!(index_resp.contains("notes.txt"), "index missing file: {index_resp}");
+    assert!(index_resp.contains("/download/0"));
+
+    // Browser GET /download/0 downloads the exact bytes
+    let mut s2 = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, sender.port)).unwrap();
+    s2.write_all(b"GET /download/0 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut dl_resp = String::new();
+    s2.read_to_string(&mut dl_resp).unwrap();
+    assert!(dl_resp.starts_with("HTTP/1.1 200 OK"), "got: {dl_resp}");
+    assert!(dl_resp.ends_with("\r\n\r\nhello-from-browser-fallback"));
+
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v3_e2ee_live_persistent_transfer_batches_small_files_dedupes_and_compresses_large_files() {
+    use supercopy::net_transfer::share_code::{start_persistent_share_sender_v3, SHARE_CODE_VERSION_V3};
+
+    let base = test_scratch_dir("v3_live_e2ee");
+    let src_dir = base.join("proj");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(src_dir.join("src")).unwrap();
+    std::fs::create_dir_all(src_dir.join("node_modules/heavy")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    // 1. Small files (<= 256 KiB) -> packed into SmallFileBatch with ntdll compression
+    for i in 0..25u32 {
+        std::fs::write(
+            src_dir.join("src").join(format!("mod_{i:02}.rs")),
+            format!("pub fn func_{i}() -> u32 {{ {i} }}\n").repeat(8),
+        )
+        .unwrap();
+    }
+    // 2. Identical duplicate file -> DuplicateOf + local CopyFileW clone
+    let dup_payload = b"identical-build-artifact-payload-0123456789".repeat(120);
+    std::fs::write(src_dir.join("src/dup_a.bin"), &dup_payload).unwrap();
+    std::fs::write(src_dir.join("src/dup_b.bin"), &dup_payload).unwrap();
+    // 3. Large compressible file (> 256 KiB) -> ntdll Smart-Skip chunked + SHA-256 verified
+    let large_payload = "SuperCopy-v3-E2EE-large-compressible-line!\n".repeat(12_000);
+    std::fs::write(src_dir.join("src/big.log"), large_payload.as_bytes()).unwrap();
+    // 4. Build cache directory -> skipped when skip_build_caches = true
+    std::fs::write(src_dir.join("node_modules/heavy/skipme.js"), b"should-be-skipped").unwrap();
+
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        LanTransferConfig::default(),
+        |_| {},
+    )
+    .expect("start v3 sender");
+
+    assert!(sender.is_e2ee());
+    assert!(sender.browser_download_url().is_some());
+    sender.set_skip_build_caches(true);
+
+    let code = sender.share_code();
+    let decoded = decode_share_code(&code).expect("decode v3 code");
+    assert_eq!(decoded.version, SHARE_CODE_VERSION_V3);
+    assert!(decoded.session_secret.is_some());
+
+    // Enqueue folder and receive end-to-end over v3 AES-256-GCM
+    sender.enqueue_batch(vec![src_dir.clone()]).expect("enqueue");
+    let received_bytes = receive_via_share_code(
+        &code,
+        &dst_dir,
+        None,
+        LanTransferConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("receive v3 e2ee batch");
+    assert!(received_bytes > large_payload.len() as u64);
+
+    // Verify small files, deduplicated clone, large file, AND skipped build cache
+    assert_eq!(
+        std::fs::read(dst_dir.join("proj/src/mod_00.rs")).unwrap(),
+        std::fs::read(src_dir.join("src/mod_00.rs")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("proj/src/mod_24.rs")).unwrap(),
+        std::fs::read(src_dir.join("src/mod_24.rs")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("proj/src/dup_a.bin")).unwrap(),
+        dup_payload
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("proj/src/dup_b.bin")).unwrap(),
+        dup_payload
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("proj/src/big.log")).unwrap(),
+        large_payload.as_bytes()
+    );
+    assert!(
+        !dst_dir.join("proj/node_modules/heavy/skipme.js").exists(),
+        "node_modules must be skipped when skip_build_caches is enabled"
+    );
+
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v3_multistream_dual_lane_and_streaming_waves_complete_cleanly() {
+    use supercopy::net_transfer::share_code::start_persistent_share_sender_v3;
+
+    let base = test_scratch_dir("v3_multistream_waves");
+    let src_dir = base.join("bundle");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(src_dir.join("assets")).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    // 20 small files + 2 large files (> 256 KiB) split across multiple streaming waves (wave_max=8)
+    for i in 0..20u32 {
+        std::fs::write(
+            src_dir.join("assets").join(format!("item_{i:02}.json")),
+            format!("{{\"id\":{i},\"text\":\"supercopy-wave-small-file\"}}\n").repeat(6),
+        )
+        .unwrap();
+    }
+    let big1 = "SuperCopy-LaneA-MultiStream-File1-Payload!\n".repeat(16_000); // ~688 KiB
+    let big2 = "SuperCopy-LaneA-MultiStream-File2-Payload!\n".repeat(18_000); // ~774 KiB
+    std::fs::write(src_dir.join("assets/large_01.txt"), big1.as_bytes()).unwrap();
+    std::fs::write(src_dir.join("assets/large_02.txt"), big2.as_bytes()).unwrap();
+
+    let mut cfg = LanTransferConfig::default();
+    cfg.parallel_streams = 4; // 1 control (Lane B) + 3 SCW2 parallel striped streams (Lane A)
+
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        cfg.clone(),
+        |_| {},
+    )
+    .expect("start v3 multistream sender");
+
+    // Force multi-wave streaming (22 files / 8 per wave = 3 streaming waves)
+    sender.set_streaming_wave_max_files(8);
+    let code = sender.share_code();
+    sender.enqueue_batch(vec![src_dir.clone()]).expect("enqueue");
+
+    let total_rx = receive_via_share_code(
+        &code,
+        &dst_dir,
+        None,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("receive multistream dual-lane waves");
+    assert!(total_rx > (big1.len() + big2.len()) as u64);
+
+    assert_eq!(
+        std::fs::read(dst_dir.join("bundle/assets/large_01.txt")).unwrap(),
+        big1.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("bundle/assets/large_02.txt")).unwrap(),
+        big2.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("bundle/assets/item_00.json")).unwrap(),
+        std::fs::read(src_dir.join("assets/item_00.json")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("bundle/assets/item_19.json")).unwrap(),
+        std::fs::read(src_dir.join("assets/item_19.json")).unwrap()
+    );
+    assert!(
+        !dst_dir.join(".supercopy.scresume").exists(),
+        "clean completion must remove .supercopy.scresume checkpoint"
+    );
+
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v3_bidirectional_clipboard_portal_syncs_text_and_lossless_png() {
+    use supercopy::net_transfer::clipboard_portal::{dib_to_png, png_to_dib, ClipboardPayload};
+    use supercopy::net_transfer::share_code::{
+        receive_via_share_code_persistent_with_clipboard, start_persistent_share_sender_v3,
+        PersistentSenderOptions, ShareCodeEvent,
+    };
+
+    let base = test_scratch_dir("v3_clip_portal");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let (host_rx_tx, host_rx_rx) = std::sync::mpsc::channel::<ClipboardPayload>();
+    let (peer_conn_tx, peer_conn_rx) = std::sync::mpsc::channel::<()>();
+
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        LanTransferConfig::default(),
+        move |ev| match ev {
+            ShareCodeEvent::SenderPeerConnected => {
+                let _ = peer_conn_tx.send(());
+            }
+            ShareCodeEvent::ClipboardReceived { payload } => {
+                let _ = host_rx_tx.send(payload);
+            }
+            _ => {}
+        },
+    )
+    .expect("start v3 clipboard sender");
+    let code = sender.share_code();
+
+    let (recv_out_tx, recv_out_rx) = std::sync::mpsc::channel::<ClipboardPayload>();
+    let (recv_in_tx, recv_in_rx) = std::sync::mpsc::channel::<ClipboardPayload>();
+    let recv_cancel = Arc::new(AtomicBool::new(false));
+    let recv_cancel_bg = Arc::clone(&recv_cancel);
+    let dst_bg = dst_dir.clone();
+    let code_bg = code.clone();
+
+    let recv_thread = std::thread::spawn(move || {
+        let _ = receive_via_share_code_persistent_with_clipboard(
+            &code_bg,
+            &dst_bg,
+            LanTransferConfig::default(),
+            recv_cancel_bg,
+            Some(recv_out_rx),
+            move |ev| {
+                if let ShareCodeEvent::ClipboardReceived { payload } = ev {
+                    let _ = recv_in_tx.send(payload);
+                }
+            },
+        );
+    });
+
+    peer_conn_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("v3 peer should connect");
+
+    // 1. Host -> Receiver UTF-8 text clipboard sync
+    let text_item = ClipboardPayload::Text("SuperCopy 剪貼簿任意門 E2EE 測試 12345".to_string());
+    sender
+        .send_clipboard(text_item.clone())
+        .expect("host send text clipboard");
+    let got_on_recv = recv_in_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receiver should receive encrypted text clipboard");
+    assert_eq!(got_on_recv, text_item);
+
+    // 2. Receiver -> Host lossless PNG screenshot sync (from synthetic 32bpp CF_DIB)
+    let mut dib = vec![0u8; 40 + 8 * 8 * 4];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&8i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&8i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    for i in 0..(8 * 8) {
+        dib[40 + i * 4] = (i * 3) as u8;
+        dib[40 + i * 4 + 1] = (i * 5) as u8;
+        dib[40 + i * 4 + 2] = (i * 7) as u8;
+        dib[40 + i * 4 + 3] = 255;
+    }
+    let png_bytes = dib_to_png(&dib).expect("encode lossless PNG");
+    recv_out_tx
+        .send(ClipboardPayload::PngImage(png_bytes.clone()))
+        .expect("receiver send lossless PNG");
+
+    let got_on_host = host_rx_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("host should receive encrypted PNG clipboard");
+    match got_on_host {
+        ClipboardPayload::PngImage(rx_png) => {
+            assert_eq!(rx_png, png_bytes);
+            let restored_dib = png_to_dib(&rx_png).expect("decode back to DIB");
+            assert_eq!(&restored_dib[40..], &dib[40..]);
+        }
+        other => panic!("Expected PngImage, got {other:?}"),
+    }
+
+    recv_cancel.store(true, Ordering::SeqCst);
+    sender.cancel();
+    let _ = recv_thread.join();
     let _ = std::fs::remove_dir_all(&base);
 }

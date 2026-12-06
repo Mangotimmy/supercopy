@@ -313,3 +313,26 @@ fn dangling_dest_after_paste_is_a_missing_destination() {
         "a dangling --dest must be treated as no destination (honest error), not crash"
     );
 }
+
+#[test]
+fn tier2_sfx_and_iso_flags_parse_cleanly() {
+    let options = parse(&[
+        "--pack-sfx",
+        "C:\\out\\bundle.exe",
+        "--pack-iso=C:\\out\\disc.iso",
+        "--iso-label",
+        "MyDisc",
+        "--skip-build-caches",
+        "--no-sfx",
+        "--silent",
+        "--sources",
+        "C:\\proj",
+    ]);
+    assert_eq!(options.pack_sfx_path, "C:\\out\\bundle.exe");
+    assert_eq!(options.pack_iso_path, "C:\\out\\disc.iso");
+    assert_eq!(options.iso_label, "MyDisc");
+    assert!(options.skip_build_caches);
+    assert!(options.no_sfx);
+    assert!(options.silent);
+    assert_eq!(options.sources, vec!["C:\\proj"]);
+}

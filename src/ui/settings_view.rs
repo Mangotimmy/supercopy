@@ -489,7 +489,7 @@ impl Default for SettingsViewState {
             status_text: String::new(),
             drive_entries: Vec::new(),
             selected_drives: Vec::new(),
-            is_elevated: false,
+            is_elevated: crate::platform::security::is_process_elevated(),
             shell_installed: false,
             firewall_ready: false,
             firewall_detail: String::new(),
@@ -618,6 +618,41 @@ impl SettingsViewState {
             6 => tf("settings.page.advanced.desc").to_owned(),
             7 => t("settings.page.font.subtitle").to_owned(),
             _ => t("settings.page.lan_p2p.subtitle").to_owned(),
+        }
+    }
+
+    /// Populates settings system info immediately from already-cached MainWindow state
+    /// without running blocking `GetVolumeInformationW` / `GetDiskFreeSpaceExW` / COM firewall
+    /// queries synchronously on the UI thread.
+    pub fn refresh_system_info_from_cache(
+        &mut self,
+        cached_drives: &[crate::platform::drives::DriveEntry],
+        cached_firewall: &crate::net_transfer::firewall::FirewallStatus,
+    ) {
+        self.drive_entries = cached_drives.to_vec();
+        self.selected_drives.retain(|ch| {
+            self.drive_entries
+                .iter()
+                .any(|d| d.letter.eq_ignore_ascii_case(ch))
+        });
+        self.is_elevated = crate::platform::security::is_process_elevated();
+        self.shell_installed = crate::platform::shell::ShellIntegration::is_installed();
+        self.firewall_ready = cached_firewall.allowed;
+        self.firewall_detail = cached_firewall.detail.clone();
+        self.cf_installed_path = crate::net_transfer::tunnel::find_cloudflared_binary()
+            .map(|p| p.display().to_string());
+        if self.installed_fonts.is_empty() {
+            let mut fams = crate::ui::font_dialog::get_installed_fonts();
+            if fams.is_empty() {
+                fams = vec![
+                    "Segoe UI Variable".to_owned(),
+                    "Segoe UI".to_owned(),
+                    "Microsoft JhengHei UI".to_owned(),
+                    "Microsoft YaHei UI".to_owned(),
+                    "Meiryo UI".to_owned(),
+                ];
+            }
+            self.installed_fonts = fams;
         }
     }
 
@@ -2295,17 +2330,51 @@ impl SettingsViewState {
                         })
                         .collect();
                 }
+                SettingRowKind::Toggle {
+                    id: SettingId::ShellEnable,
+                    desc,
+                    ..
+                } if self.active_page == 5 => {
+                    *desc = if self.is_elevated {
+                        t("settings.shell.elevated_status").to_owned()
+                    } else {
+                        t("settings.shell.for_current_user").to_owned()
+                    };
+                }
+                SettingRowKind::ActionButton {
+                    id: SettingId::ShellElevate,
+                    desc,
+                    button_text,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 5 => {
+                    if self.is_elevated {
+                        let status = t("settings.shell.elevated_status").to_owned();
+                        *button_text = t("settings.shell.elevated_btn").to_owned();
+                        *desc = status.clone();
+                        *disabled_reason = Some(status);
+                    } else {
+                        *button_text = t("settings.shell.elevate").to_owned();
+                        *desc = t("settings.shell.for_current_user").to_owned();
+                        *disabled_reason = None;
+                    }
+                }
                 SettingRowKind::InfoBanner { text, is_warning } if self.active_page == 5 => {
                     let shell_status = if self.shell_installed {
                         t("settings.integration.status_installed")
                     } else {
                         t("settings.integration.status_not_installed")
                     };
+                    let scope_text = if self.is_elevated {
+                        t("settings.shell.elevated_status")
+                    } else {
+                        t("settings.shell.for_current_user")
+                    };
                     *text = format!(
                         "{} {}  |  {}",
                         if self.shell_installed { "●" } else { "○" },
                         shell_status,
-                        t("settings.shell.for_current_user")
+                        scope_text
                     );
                     *is_warning = !self.shell_installed;
                 }
@@ -4185,6 +4254,13 @@ impl SettingsViewState {
                         initial_text: value,
                     };
                 }
+                SettingRowKind::ActionButton {
+                    id: rid,
+                    disabled_reason,
+                    ..
+                } if rid == id && disabled_reason.is_some() => {
+                    return SettingsAction::None;
+                }
                 _ => {}
             }
         }
@@ -4533,5 +4609,73 @@ mod tests {
         view.editing_id = Some(SettingId::Workers);
         let _ = view.commit_inline_edit("999999", &mut s);
         assert_eq!(s.workers, 32);
+    }
+
+    #[test]
+    fn shell_elevate_button_disables_and_shows_admin_when_elevated() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        let client = theme::rect(0.0, 0.0, 1100.0, 720.0);
+        view.switch_page(5, true);
+
+        // Non-admin mode: button is enabled and clicking/activating requests ShellElevate.
+        view.is_elevated = false;
+        let snap = view.build_snapshot(client, &s);
+        let elevate_row = snap
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, SettingRowKind::ActionButton { id: SettingId::ShellElevate, .. }))
+            .expect("ShellElevate row must exist on page 5");
+        if let SettingRowKind::ActionButton {
+            button_text,
+            disabled_reason,
+            ..
+        } = &elevate_row.kind
+        {
+            assert_eq!(button_text, t("settings.shell.elevate"));
+            assert!(disabled_reason.is_none());
+        } else {
+            panic!("expected ActionButton");
+        }
+        assert_eq!(
+            view.activate_id(SettingId::ShellElevate, &mut s),
+            SettingsAction::ShellElevate
+        );
+
+        // Admin mode: button is disabled (gray) with Admin label and refuses activation.
+        view.is_elevated = true;
+        let snap = view.build_snapshot(client, &s);
+        let elevate_row = snap
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, SettingRowKind::ActionButton { id: SettingId::ShellElevate, .. }))
+            .expect("ShellElevate row must exist on page 5");
+        if let SettingRowKind::ActionButton {
+            button_text,
+            disabled_reason,
+            ..
+        } = &elevate_row.kind
+        {
+            assert_eq!(button_text, t("settings.shell.elevated_btn"));
+            assert_eq!(
+                disabled_reason.as_deref(),
+                Some(t("settings.shell.elevated_status"))
+            );
+        } else {
+            panic!("expected ActionButton");
+        }
+        assert_eq!(
+            view.activate_id(SettingId::ShellElevate, &mut s),
+            SettingsAction::None
+        );
+
+        let banner = snap
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, SettingRowKind::InfoBanner { .. }))
+            .expect("Integration InfoBanner must exist");
+        if let SettingRowKind::InfoBanner { text, .. } = &banner.kind {
+            assert!(text.contains(t("settings.shell.elevated_status")));
+        }
     }
 }

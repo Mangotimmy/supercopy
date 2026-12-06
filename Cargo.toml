@@ -31,6 +31,10 @@ path = "src/bin/setup.rs"
 name = "uninstaller"
 path = "src/bin/uninstaller.rs"
 
+[[bin]]
+name = "supercopy-cli"
+path = "src/bin/supercopy_cli.rs"
+
 # The application is built around the raw Win32 binding surface. The share-code WAN path
 # additionally uses the support crates below for automatic NAT traversal (UPnP via igd-next,
 # PCP/NAT-PMP via crab_nat) and for the async multi-path connection race; they are statically

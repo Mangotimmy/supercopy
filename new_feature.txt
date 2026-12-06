@@ -1,0 +1,610 @@
+AES-NI 加密加速
+
+ 加密（AES-NI）同雜湊校驗（AVX2）：完全唔使自己寫
+
+如果你要加加密傳輸（例如 AES-GCM / ChaCha20）或者檔案校驗（BLAKE3 / SHA-256），千萬唔好自己手寫 SIMD 加密代碼（好易寫錯又唔安全）：
+• 用現成 Crate 自動食盡硬體加速：
+	• 雜湊校驗：直接用 blake3 crate，佢底層已經內建齊 AVX2、AVX-512 同 NEON 彙編優化，仲識喺執行期（Runtime）自動偵測 CPU 支援邊款指令集，開埋 rayon feature 仲可以自動多核並行，速度輕鬆破幾 GB/s。
+	• AES 加密：用 RustCrypto 嘅 aes-gcm crate，或者直接呼叫 Windows 原生 CNG（BCryptEncrypt / BCryptHash）。佢哋喺執行期一偵測到 CPU 支援 AES-NI / VAES 就會自動切換去硬體指令，完全唔使你寫任何 unsafe 代碼，同時又保證舊款冇 AES-NI 嘅 CPU 唔會 Crash。
+
+2. 區塊比對同全零檢測（simd.rs）：只需用簡單邏輯 + 讓編譯器自動向量化
+
+你原本計畫入面提到嘅 compare_blocks_simd 同 is_all_zero_simd，其實唔一定要寫好複雜嘅 _mm256_* Intrinsics：
+• 更簡單、安全又快嘅寫法：喺 Rust 入面，只要你將 [u8] 切片轉成 u64 或 u128 陣列（或者用 .chunks_exact(32) 逐塊 XOR / OR 累加），LLVM 編譯器喺 --release 模式下就會自動幫你生成 SSE2 甚至 AVX2 向量指令（Auto-Vectorization）。
+• 幾時先要手寫 std::arch::x86_64？：只有當你發現 LLVM 冇幫你生成 AVX2（例如要一遇到非零位元組就「提早中斷 Early-exit」），你先需要寫大概 15～20 行 #[target_feature(enable = "avx2")] 嘅函式，再配合 is_x86_feature_detected!("avx2") 做安全切換。
+
+3. GPU 加速（Direct2D）：唔使寫 Shader，靠「快取同減少重繪」最實際
+
+喺 UI 渲染方面，你唔使自己寫 HLSL 著色器代碼，直接用返你份計畫入面嘅策略就已經係最頂級優化：
+• 現成效果：高斯模糊同陰影直接用 Windows 內建嘅 CLSID_D2D1GaussianBlur 同 CLSID_D2D1Shadow 就可以。
+• 真正令個 App 順嘅關鍵：唔係寫高深 GPU 代碼，而係你計畫入面做緊嘅「髒矩形局部更新（Present1 Dirty-Rect）」、「資源快取（GpuResourceCache）」同「閒置停用 Timer」——呢三樣先係令 GPU 佔用跌到 ~0% 嘅真正功臣。
+
+4. 傳檔軟件真正嘅瓶頸（最值得花時間優化嘅地方）
+
+對比拼命微調 CPU 指令集，以下兩樣對實際傳檔速度影響大得多：
+1. 減少記憶體拷貝（Zero-Copy / Buffer Reuse）：確保由磁碟讀出嚟嘅 Buffer 可以直接交畀加密／校驗同 TCP/UDP Socket 發送，唔好喺過程中反覆 Vec::new() 或者多次 .clone()。
+2. 磁碟 I/O 與網路管線並行（Pipelining）：用雙緩衝（Double Buffering）或者 Ring Buffer，令「SSD 讀取第 N+1 塊」、「CPU 計第 N 塊 Hash/加密」、「網卡發送第 N-1 塊」三件事同時發生，唔好等做完一樣先做下一樣。
+
+
+
+明晒！一轉去 WAN（廣域網／跨網段互聯網傳輸），成個遊戲規則同優化重心就會完全唔同。
+喺區網（LAN）你有幾 Gbps 頻寬，瓶頸先會落喺 SSD 同 CPU；但喺 WAN 環境（例如香港傳去台灣、屋企傳去公司、或者經 Tunnel 轉發），真實瓶頸通常係 「高延遲（High RTT）」、「封包遺失（Packet Loss）」、「頻寬較窄（幾十至幾百 Mbps）」，同埋 「資料經過公網一定要加密」。
+針對你嘅 SuperCopy WAN 傳輸，以下係真正有幫助、而且值得你寫代碼／調參數去優化嘅幾個關鍵位：
+
+1. 「邊壓縮邊傳（Zstd / LZ4）」：比 AVX2 比對更有感！
+
+喺 LAN 傳檔壓縮通常係多餘（CPU 壓縮仲慢過直接傳），但喺 WAN 傳檔，如果用戶傳緊文件、Log、原始碼、資料庫甚至未壓縮嘅素材，即時壓縮可以直接令傳輸速度翻倍：
+• 點做最輕鬆：直接接入 zstd（設 Level 1～3）或者 lz4_flex crate，唔使自己寫壓縮演算法，佢哋底層已經自動食盡 AVX2 指令集。
+• 聰明跳過機制：寫幾行代碼檢查副檔名或者試壓頭 64KB——如果係 .mp4、.zip、.7z、.jpg 呢類已經壓縮過嘅檔案，自動跳過壓縮直接傳，慳返 CPU 之餘唔會做無用功。
+
+2. AES-NI / ChaCha20 加密：WAN 傳輸「必備」
+
+一旦數據行公網（WAN），如果冇加密好易被中間人竊聽或者被 ISP 限速／干擾：
+• 唔使自己寫硬體指令：直接用 aes-gcm（有 AES-NI 硬件加速）或者 chacha20poly1305（對冇 AES-NI 嘅舊機或低功耗機更友善，仲有 AVX2 優化）。
+• 因為 WAN 網速一般喺 10 Mbps ～ 1 Gbps 之間，用現成 Crate 嘅硬體加密速度去到幾 GB/s，對網速嘅影響幾乎係 0%，但安全性同抗干擾能力大增。
+
+3. 真正決定 WAN 快唔快嘅核心代碼（BDP 與擁塞控制）
+
+喺 WAN 下面，就算你 CPU 用盡 AVX2 + AES-NI，如果網路層設計唔好，1000M 光纖都可能只跑到 50M。呢度先係最值得你花心機寫代碼優化嘅地方：
+• 增大 Socket 緩衝區（SO_SNDBUF / SO_RCVBUF）與滑動視窗（Window Size）：
+	• WAN 嘅延遲（RTT）可能去到 30ms～200ms。根據 BDP（頻寬延遲積），如果每次發送未確認（In-flight）嘅數據上限太細，發送端就會成日停低等 ACK 回應，頻寬完全食唔滿。
+	• 做法：喺你嘅自訂 TCP/UDP 協議入面，允許同時有足夠多未確認封包喺路上（例如動態調整視窗大小至 4MB～16MB），並調大 Windows Socket 嘅收發緩衝區。
+• 小檔案打包合併傳輸（Batching / Multiplexing）：
+	• 喺 LAN 逐個細檔案「發請求 → 等確認」只係幾毫秒；但喺 WAN 延遲 50ms 下，傳 1000 個細檔案光係等來回交握（RTT）就要嘥成 50 秒！
+	• 做法：將同一個資料夾入面嘅細檔案合併成連續嘅串流封包（Stream Framing）一次過射過去，接收端收到再拆返出嚟，WAN 傳大量細碎檔案嘅速度會快幾十倍。
+• UDP 模式下嘅 FEC（前向糾錯）或快速重傳（Selective ACK）：
+	• WAN 好易有 1%～3% 嘅隨機掉包（Packet Loss）。如果用普通 TCP，一掉包就會觸發慢啟動（Slow Start）令速度暴跌。如果你嘅自訂 UDP 協議加入 選擇性重傳（SACK），只補發遺失嗰幾個 Chunk 而唔使成段重傳，WAN 穩定度會非常強。
+
+
+
+第一半：網路來回延遲（RTT 殺手）—— 你啱啱講嘅串流打包正正解決呢半！
+
+• Windows 傳統做法點解慢：普通傳檔協議（例如 Windows 預設嘅 SMB）係「一問一答」同步模式——開檔、等確認、寫入、關檔、再等確認。喺 WAN 延遲 50ms 下，傳 10,000 個 1KB 細檔，光係等網路來回確認就要 500 秒（超過 8 分鐘），實際傳輸時間其實連 1 秒都唔使。
+• 你嘅解決方案：只要你喺 SuperCopy 嘅 TCP/UDP 協議入面做「細檔案串流合併（Stream Batching）」，將成批細檔案嘅 Metadata（檔名、路徑、大小）同內容連續塞入同一個數據流一次過射過去，呢一半（網路延遲）幾乎可以 100% 消除。
+
+第二半：Windows 本地 NTFS 與防毒軟體開銷 —— 仲可以順手解決埋呢半！
+
+就算網路零延遲，喺 Windows 建立同寫入 10,000 個細檔案依然會卡，因為：
+1. Windows Defender 即時掃描：每次呼叫 CreateFileW 同 CloseHandle，Defender 都會攔截掃描一次。
+2. NTFS 檔案系統鎖定：每次開新檔都要更新 MFT（主檔案表），單線程排隊開檔會好慢。
+喺你嘅 Rust 接收端（Receiver）只要加多 3 個簡單技巧，就可以連呢一半都吃掉：
+1. 接收端多線程並行寫盤（Worker Pool）：網路接收線程收到打包數據流後，唔好自己逐個 CreateFile，而係將細檔案派發畀 4～8 個背景 I/O 線程同時開檔寫入，用並行抵消 Windows Defender 同 NTFS 嘅單次開檔延遲。
+2. 千萬唔好每個細檔都 sync_all()（Flush）：寫完細檔直接 drop(file) 關閉控制代碼就好，交由 Windows 系統快取（Page Cache）自動合併寫入 SSD，淨係喺成批傳完或者斷點檢查點先做一次 Flush。
+3. 預先批量建立資料夾結構：開始寫檔前先一次過建好所有子資料夾（create_dir_all 並快取已建立嘅路徑），唔好每寫一個細檔都重新檢查一次資料夾存唔存在。
+
+
+
+1. 雙擊即自動解出／運行：自解壓縮檔（SFX .exe）—— 最無腦、零門檻
+
+原理係將「一個超細嘅解壓程式（Stub）」同「壓縮數據（Zstd / LZMA）」黐埋成為單一 .exe 檔。同學收到後只要雙擊兩下，佢就會自動喺旁邊彈個資料夾出嚟（甚至可以直接幫佢自動開埋入面嘅主程式或文件），全程唔使問問題、唔使裝任何軟體。
+• 如果你想直接整合入 SuperCopy（自己寫 Rust 實現）：
+其實原理超簡單，自己寫幾十行 Rust 就做到：
+	1. 編譯一個超細嘅 sfx_stub.exe（大約幾百 KB，內置 zstd 解壓 + tar 拆檔邏輯）。
+	2. 打包時，將 [sfx_stub.exe 的位元組] + [Zstd 壓縮後嘅檔案流] + [8 bytes 數據長度] + [8 bytes Magic Header] 直接寫入同一個 Project_For_Classmate.exe。
+	3. 同學雙擊執行時，sfx_stub.exe 讀取自己個 .exe 檔尾最後 16 bytes，搵返壓縮數據起始位置，即場解壓落當前資料夾（同級目錄自動建個同名資料夾），完成後自動退出。
+• 如果想即刻用現成工具整：
+用 7-Zip 打包時剔選 「建立自解壓縮檔（Create SFX archive）」，再喺進階設定加個靜默參數（Silent Mode），同學雙擊就會靜悄悄自動釋放晒全部檔案，連視窗都唔會彈出嚟煩佢。
+
+2. 連「解壓」呢個動作都省略：Windows 原生 .vhd / .vhdx 或 .iso 虛擬光碟
+
+如果入面係資料夾、PDF、程式碼或者可攜式綠色軟體，其實根本唔需要解壓：
+• 點解好用：Windows 8 / 10 / 11 全部原生支援掛載 .iso 同 .vhdx。同學收到你傳過去嘅單一 .iso（唯讀，防同學誤刪改檔案）或者 .vhdx（可讀寫）檔案，只要雙擊兩下，Windows 就會即刻喺「本機」多咗個虛擬磁碟機（例如 D:\ 或 E:\），入面幾千個細檔案即開即用，完全零解壓等待時間！
+• 整合入 SuperCopy 嘅玩法：
+	• SuperCopy 傳送資料夾時，可以提供一個選項：「打包為單一虛擬磁碟（.iso / .vhdx）傳送」。
+	• 傳輸過程只有單一連續大檔案（WAN 速度食到最滿、Windows Defender 淨係掃一次），同學收到雙擊就睇到成個完整資料夾結構，用完右鍵「退出（Eject）」就乾淨晒。
+
+3. 如果你嘅目標係「經 SuperCopy 點對點直傳俾同學」
+
+如果同學部機本身都有開你個 SuperCopy（單一執行檔免安裝），咁最理想嘅做法係「透明串流打包（Transparent Streaming）」：
+• 發送端：你揀成個資料夾傳送，SuperCopy 喺記憶體入面即時將幾千個細檔案序列化成連續數據流（[檔名長度][檔名][檔案大小][檔案內容]...）加埋 zstd 壓縮射出去，硬碟唔會產生任何臨時壓縮檔。
+• 接收端（同學）：同學個 SuperCopy 一邊收串流、一邊喺背景多線程自動將資料夾同細檔案還原返落佢個「下載」資料夾。對同學嚟講，佢只係撳咗個「接收」，完咗就直接見到個完整資料夾，概念上完全唔存在「打包」同「解壓」呢兩個步驟。
+
+
+1. 「一雞兩味」自我自解壓（Self-Hosting SFX）—— 增加 < 2 KB 代碼
+
+既然 supercopy.exe 本身已經係一隻 1MB 獨立執行檔，仲有埋你寫好嘅 Direct2D 靚靚進度條介面，你根本唔需要另整一隻解壓器：
+• 打包原理：當你喺 SuperCopy 揀「打包成免解壓檔」時，程式直接複製自己隻 supercopy.exe（std::env::current_exe()）成為 Project.exe，然後將打包好嘅檔案數據流黐落 Project.exe 嘅最尾，最後補上 16 Bytes 標記：[數據起始位置 Offset (8 bytes)] + [Magic 字串 b"SCPYSFX!" (8 bytes)]。
+• 同學雙擊時發生咩事：main() 一啟動先讀取自己個 .exe 最後 16 bytes：
+	• 如果見到 b"SCPYSFX!"：自動切換去「自解壓模式」，用返你原本個 Direct2D 進度條視窗，即場將檔案釋放落同級資料夾，解完自動彈開資料夾並關閉！
+	• 如果冇標記：正常啟動成為完整版 SuperCopy。
+• 效果：對同學嚟講佢收到嘅只係一隻 1MB 幾嘅 .exe，雙擊兩下就自動變出成個資料夾，完全唔使裝任何軟體。
+
+2. 用 Windows 原生壓縮引擎（ntdll.dll）—— 增加 0 KB 體積
+
+如果你想做 WAN 邊壓縮邊傳，或者打包細檔案縮細體積，千萬唔好喺 Cargo.toml 加 zstd 呢類 C 語言庫（一加即刻肥 400KB～600KB）。
+• 零體積替代方案：直接呼叫 Windows 系統底層 ntdll.dll 內建嘅 RtlCompressBuffer 同 RtlDecompressBuffer（支援 COMPRESSION_FORMAT_LZNT1 同 Win8+ 嘅 XPRESS）：
+	• 由 Windows 7 SP1 到 Windows 11 全部原生內建，唔會增加任何執行檔體積。
+	• 雖然壓縮率比 Zstd 略低少少，但壓縮／解壓速度極快，用嚟對付 WAN 傳大量細碎文字、程式碼、文件已經綽綽有餘。
+
+3. 加密同 WAN 串流全部食 Windows 原生底層 —— 繼續維持 ~1MB
+
+將成套流程串埋一齊，你隻 1MB 執行檔嘅完整工作流會係咁：
+1. 同學冇開 SuperCopy：你用「一雞兩味」輸出一個內嵌檔案嘅 Package.exe 傳畀佢，雙擊即自動還原資料夾。
+2. 同學有開 SuperCopy（1MB 經 Discord/TG 一秒傳完）：
+	• 發送端直接喺記憶體將幾千個細檔案序列化成連續串流 → 過 ntdll 壓縮 → 過 Windows 原生 CNG（BCryptEncrypt 硬體 AES-NI 加速）加密 → 經你嘅自訂 TCP/UDP 協議（大視窗 BDP 優化）高速射過 WAN。
+
+
+
+1. 「剪貼簿自動嗅探」：連 Ctrl+V 貼上分享碼都慳返！
+
+同學收到你喺 Discord / TG 發嘅分享碼，通常會習慣性撳個「複製（Copy）」跟手打開 supercopy.exe：
+• 做法：supercopy.exe 一啟動（或者視窗獲得焦點 WM_ACTIVATE 時），用 Win32 API GetClipboardData(CF_UNICODETEXT) 偷瞄一眼剪貼簿。
+• 效果：一旦發現剪貼簿入面有符合你格式嘅分享碼（例如 SCPY-XXXX-XXXX），介面直接自動幫佢填入並提示「偵測到分享碼，是否立即連線？（或直接自動連線）」——同學由頭到尾只需要雙擊開 App，連一個字都唔使打！
+
+2. 「開房長連會話（Persistent Session）」：一次連線，無限次互傳
+
+為咗實現「連通一次就可以不停傳檔案」，唔好每次傳完一個檔案就斷開 Socket：
+• 雙向多工頻道（Multiplexing）：開房（Host）之後保持一條長連接（配合每 15 秒一個輕量心跳包 PING/PONG 防止家用 Router 切斷 NAT 映射）。
+• 隨時拖放即傳（Drag & Drop）：連通之後，雙方都可以隨時將新嘅檔案或者成個資料夾直接拖入視窗（或者用右鍵選單），透過同一條長連接源源不絕咁推送過去，傳完一批自動準備下一批，直至其中一方主動撳「斷開 / 關房」。
+
+3. 分享碼入面塞埋「多路候選地址」：確保 WAN / LAN 都秒連
+
+因為你要同時應付同學喺同一個 Wi-Fi（LAN）或者唔同屋企（WAN），你個分享碼解碼出嚟應該同時包含 兩個連線目標（Base64 / Base58 編碼後都係得短短廿幾個字元）：
+1. 區網內網 IP + Port（例如 192.168.1.50:54321）
+2. 公網 IP（經 UPnP / STUN 攞到）+ 映射後外網 Port（例如 203.145.x.x:54321）
+• 競速連線（Happy Eyeballs 策略）：接收端一解碼分享碼，同時向「內網地址」同「公網地址」發起 TCP/UDP 握手——邊條路先通就用邊條，另一條自動關閉！
+	• 如果你同同學喺同一個宿舍／課室 Wi-Fi，會自動走 內網滿速（唔經外網繞路）；
+	• 如果大家喺各自屋企，就會自動走 UPnP 公網直連，完全唔經過任何第三方限速伺服器。
+優化 WAN / Tunnel 傳輸速度（例如加入「細檔案串流合併」消除高延遲 RTT 瓶頸，或者調大 TCP 視窗食滿 Cloudflare 頻寬）
+
+
+
+
+ 風險一：全網掃描器撞中你個動態 Port 或 trycloudflare.com 網址
+
+• 點解會發生：
+	• 當你開咗 UPnP Port，全球掃描器（例如 Shodan、Masscan）可能喺幾分鐘內就掃到你個外網 IP 多咗個開放 Port，跟住就會狂塞垃圾封包（Fuzzing）或者試圖連線。
+	• Cloudflare Quick Tunnel（*.trycloudflare.com）雖然網址隨機，但新簽發嘅 TLS 憑證有時會出現喺公開日誌，一樣有機會被爬蟲撞入。
+• 防禦做法（必加！）：
+	1. 連線首包驗證（Pre-Auth Token / HMAC 挑戰）：接收端連入嚟嘅第一個封包（頭 32 Bytes）必須包含分享碼入面嘅一次性隨機密鑰（Session Token）。如果第一個封包唔啱、或者超過 3 秒 仲未送出正確 Token，直接靜默斷開 Socket（Drop），連錯誤訊息都唔好覆！
+	2. 防暴力破解（Rate Limiting）：連續 3 次 Token 錯誤，直接封鎖該來源 IP 直到今次開房結束。
+
+2. 風險二：惡意路徑穿越（Path Traversal / Zip Slip）—— 最危險！
+
+• 點解會發生：萬一有人偽造封包（或者你連咗去惡意發送端），對方傳一個檔名叫做 ..\..\..\..\Users\你的名字\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\virus.exe 嘅檔案過嚟。如果你接收端直接將接收資料夾同對方傳嚟嘅相對路徑 Path::join 埋一齊寫入，佢就可以將木馬直接寫入你個「開機啟動」資料夾！
+• 防禦做法（你之前都有留意到嘅重點！）：
+	• 嚴格路徑淨化（Path Sanitization）：解析收到嘅每一個相對路徑時，逐層檢查 Path::components()——只要見到 ..（ParentDir）、磁碟代號（C:）、開頭斜線 / 或 \ 、以及 Windows 保留字（CON、NUL），即刻拒絕接收並斷開連線！
+	• 確保最終寫入嘅完整路徑（Canonicalized Path）一定係以你指定嘅「接收資料夾」做開頭（.starts_with(save_dir)）。
+
+3. 風險三：中間人竊聽或竄改封包（MITM）
+
+• 點解會發生：如果行普通 UPnP / TCP 直連（冇經過 Cloudflare TLS 加密），中間嘅路由器、ISP 或者公共 Wi-Fi 有人做 ARP 欺騙，就可以睇晒你同朋友傳緊嘅檔案內容，甚至篡改執行檔。
+• 防禦做法：
+	• 端對端加密（E2EE）：喺分享碼入面包含一個隨機生成嘅 256-bit 對稱金鑰（透過 Discord/TG 私訊傳畀朋友），雙方所有傳輸數據都用 AES-256-GCM 或 ChaCha20-Poly1305 加密。就算有人喺中間截獲封包（甚至連 Cloudflare 伺服器本身），都只會見到一堆亂碼，而且任何一個 Bit 被改過都會因為 GCM 驗證標籤（Auth Tag）失敗而即時被丟棄。
+
+4. 風險四：記憶體爆破（DoS / OOM 攻擊）
+
+• 點解會發生：如果掃描器連入嚟，隨便發一個假封包話「跟住落嚟個檔名長度係 4,000,000,000 Bytes（4GB）」，你個 Rust 程式如果直接 vec![0u8; len]，成個程式就會瞬間爆記憶體（Panic / OOM）崩潰。
+• 防禦做法：
+	• 嚴格長度上限檢查：規定檔名／路徑長度上限 4,096 Bytes、單一控制封包上限 64 KB、單一數據塊（Chunk）上限 4 MB。一旦標頭數字超過上限，即刻掐斷連線。
+
+
+. 階段一：無人連線等待超時（建議設 180 秒 / 3 分鐘）
+
+• 情境：你撳咗「開始分享」生成分享碼，但朋友一直未連入嚟（可能佢行開咗，或者你唔記得關）。
+• 行為：倒數 3 分鐘（介面可以順便顯示一個低調嘅小倒數，例如 等待連線中 (02:45)...）。如果 3 分鐘內冇任何已驗證嘅朋友連入嚟，自動停止分享、撤銷 UPnP 端口映射、殺掉 cloudflared 進程，並將主介面恢復為閒置狀態。
+
+2. 階段二：已連線但閒置超時（建議設 600 秒 / 10 分鐘）
+
+• 情境：朋友已經連入嚟，你哋互傳咗幾批檔案（保持你想要嘅「不停傳檔案」體驗），跟住大家傾完偈唔記得關 App。
+• 行為：
+	• 只要仲有檔案傳緊：超時計時器完全暫停（絕對唔會傳到一半斷開）。
+	• 每次傳完一個檔案／資料夾：自動將閒置計時器重置（Reset）為 10 分鐘。
+	• 完全冇任何傳輸活動滿 10 分鐘：自動判定為「已用完」，安全斷開會話並清理 UPnP 與 Cloudflare Tunnel。
+
+3. 順手加埋「一連線即鎖房（Single-Peer Lock）」—— 防第三者偷連
+
+既然呢個分享碼只係畀你嗰位朋友（或者單一對象）：
+• 一旦第一個輸入正確 Token 嘅朋友成功連入嚟，伺服器端即刻將房間狀態標記為 Locked（已鎖定），直接拒絕任何其他新連線（同時亦可以即刻殺掉用唔著嘅 cloudflared 進程）。
+• 咁樣就算條 trycloudflare.com 網址或者 Port 喺 1 分鐘後畀掃描器撞到，道門都已經從裡面反鎖咗，0% 機會畀第二個人插隊連入嚟。
+
+
+
+ AES-NI & SHA-NI（硬件加密與雜湊指令集）：已經就緒（透過 Windows CNG bcrypt.dll），但尚未接入傳輸串流
+
+• 你份 Cargo.toml 已經啟用咗 Win32_Security_Cryptography。
+• 只要你呼叫 Windows 原生 CNG API（例如用 BCryptEncrypt 做 AES-GCM 加密，或者用 BCryptHash 計 SHA-256），Windows 系統底層就會自動調用 CPU 嘅 AES-NI、VAES 同 SHA-NI 硬件指令集，完全唔需要加任何外部 Crate。
+• 不過根據你目前嘅計畫書，呢部分雖然喺 Cargo.toml 準備好晒，但仲未正式接線落你個 WAN 分享碼傳輸串流度。
+
+
+
+# Implementation Task: Zero-Dependency WAN High-Speed Transfer Pipeline, Security & Auto-Close Session
+
+## Strict Architectural Constraints (MUST FOLLOW)
+1. **ZERO New External Crates**: Do **NOT** add any new dependencies to `Cargo.toml`. Implement everything using only Rust `std` and native Windows APIs (`windows` crate features already enabled in `Cargo.toml` or dynamic `LoadLibraryW` + `GetProcAddress`).
+2. **Windows 7 SP1 Compatibility**: Keep the single-binary (~1 MB) footprint intact. Dynamically resolve any post-Win7 APIs via `LoadLibraryW` / `GetProcAddress` with safe fallbacks so unpatched Windows 7 SP1 never fails at startup.
+3. **Preserve ~0% Idle GPU**: Do not introduce background polling loops when transfers or share sessions are idle.
+
+---
+
+## Core Features to Implement
+
+### 1. Zero-Copy Buffer Reuse & 3-Stage I/O Pipeline
+- Eliminate per-chunk `Vec::new()` and `.clone()` allocations in the transfer hot path by reusing pre-allocated ring/double buffers.
+- Run **Stage 1 (Disk Read)**, **Stage 2 (Compress + Encrypt)**, and **Stage 3 (TCP/UDP Network Send)** concurrently via bounded channels so disk I/O never stalls waiting on network RTT.
+
+### 2. Native Windows Compression (`ntdll.dll`) with Smart Skip
+- Dynamically load `RtlGetCompressionWorkSpaceSize`, `RtlCompressBuffer`, and `RtlDecompressBuffer` from `ntdll.dll` (`COMPRESSION_FORMAT_LZNT1` / `COMPRESSION_ENGINE_STANDARD`, with optional `XPRESS` on Win8+).
+- **Smart Skip**: Automatically bypass compression for already-compressed file extensions (`.zip`, `.7z`, `.rar`, `.mp4`, `.mkv`, `.jpg`, `.png`, `.zst`, `.gz`) or when the first 64 KB sample achieves < 10% size reduction.
+
+### 3. Hardware-Accelerated AES-256-GCM Encryption (`bcrypt.dll` / CNG)
+- Use `Win32::Security::Cryptography` (`BCryptOpenAlgorithmProvider`, `BCryptEncrypt`, `BCryptDecrypt` with `BCRYPT_AES_ALGORITHM` + `BCRYPT_CHAIN_MODE_GCM`) so Windows automatically utilizes CPU **AES-NI / VAES** hardware instructions.
+- Derive the 256-bit session key from the Share Code's secret token and authenticate every frame with a 128-bit GCM auth tag.
+
+### 4. WAN BDP Tuning & Small-File Stream Batching
+- **BDP Socket Tuning**: Set `SO_SNDBUF` and `SO_RCVBUF` to at least `4 MB`–`8 MB` and allow high in-flight window sizes so high-RTT WAN links saturate available bandwidth.
+- **Small-File Stream Batching**: Pack multiple small files (metadata + payload) into continuous framed streams without waiting for per-file ACK round-trips.
+- **Receiver Parallel Disk Writer**: Pre-create directory trees in batch (caching created paths), dispatch small files to a 4–8 thread worker pool for parallel `CreateFileW` writes, and avoid calling `sync_all()` per small file (flush only at batch checkpoints/completion).
+
+### 5. Share-Code Security, Single-Peer Lock & Two-Stage Auto-Close
+- **Pre-Auth Handshake & Rate Limit**: Require the valid Share Code token in the first packet within **3 seconds**; silently drop invalid/timed-out sockets and ban an IP after 3 failed attempts.
+- **Path Traversal Guard**: Reject any relative path containing `..`, drive prefixes, root slashes, or reserved Windows device names (`CON`, `NUL`, etc.), and verify canonical paths start with the destination root.
+- **Single-Peer Lock & Job Object Cleanup**: Lock the room immediately once the first authenticated peer connects, and assign child processes (`cloudflared.exe`) to a Win32 **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so they terminate immediately when SuperCopy exits.
+- **Two-Stage Auto-Close Timeout**:
+  - **Unconnected Timeout (180s)**: If no peer connects within 3 minutes of clicking Share, automatically close the listener, revoke UPnP mappings, terminate `cloudflared`, and reset UI state.
+  - **Connected Idle Timeout (600s)**: Reset an atomic activity timestamp on every transferred chunk; if connected with zero transfer activity for 10 minutes, automatically close the session and clean up all network resources.
+
+---
+
+## Verification
+1. Run `cargo check --all-targets` and `cargo test --release --lib` with zero errors and zero new `Cargo.toml` crates.
+2. Add unit tests covering: `ntdll` compress/decompress round-trip + smart-skip logic, `BCrypt` AES-GCM encrypt/decrypt + tamper rejection, path traversal sanitization, and the 180s / 600s auto-close state machine.
+# Implementation Task: Zero-Dependency WAN Transfer Security & Hardening
+
+## Strict Constraints
+1. **ZERO New External Crates**: Do **NOT** add any dependencies to `Cargo.toml`. Use only Rust `std` and Windows native APIs (`Win32::Security::Cryptography` / `bcrypt.dll`, `Win32::System::JobObjects`, `Win32::System::DataExchange`) already enabled in `Cargo.toml`.
+2. **Windows 7 SP1 Compatibility**: Keep all API calls compatible with Windows 7 SP1 (avoid Win10-only `BCrypt` flags or resolve dynamically).
+
+---
+
+## Security Requirements to Implement
+
+### 1. Cryptographic Session Token & Key Derivation (`bcrypt.dll`)
+- Generate a cryptographically secure **128-bit (16-byte) random session secret** using `BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG)` every time a user clicks **Share** (never use predictable timestamps or weak PRNGs).
+- Encode this secret into the Share Code alongside the connection endpoints.
+- Derive two distinct 256-bit keys using **HMAC-SHA256** (`BCryptOpenAlgorithmProvider` with `BCRYPT_SHA256_ALGORITHM` + `BCRYPT_ALG_HANDLE_HMAC_FLAG`):
+  - `auth_key`: Used exclusively for mutual handshake authentication.
+  - `enc_key`: Used exclusively for payload encryption.
+
+### 2. Mutual Challenge-Response Handshake (Zero-Leak Pre-Auth)
+- **Strict 3-Second Handshake Deadline**: Set `SO_RCVTIMEO` / tokio timeout to **3 seconds** immediately on `accept()`.
+- **Challenge-Response (Replay-Proof)**:
+  1. Host sends a fresh **16-byte random `nonce_host`** (`BCryptGenRandom`).
+  2. Peer responds with `nonce_peer` (16 bytes) + `HMAC-SHA256(auth_key, "SUPERCOPY-AUTH-V1" || nonce_host || nonce_peer)`.
+  3. Host verifies using **constant-time byte comparison** (preventing timing side-channel attacks) and replies with `HMAC-SHA256(auth_key, "SUPERCOPY-ACK-V1" || nonce_peer || nonce_host)` so the peer also verifies the host is authentic.
+- **Silent Drop & IP Ban**: If the handshake fails, times out, or sends unexpected bytes, **immediately close the socket silently** (send zero error bytes) and track failed attempts per IP; ban any IP after **3 failed attempts** for the lifetime of the session.
+
+### 3. End-to-End Authenticated Encryption (`AES-256-GCM` via `bcrypt.dll`)
+- Encrypt every post-handshake control and file data frame using **AES-256-GCM** (`BCRYPT_AES_ALGORITHM` + `BCRYPT_CHAIN_MODE_GCM`), which automatically uses hardware **AES-NI / VAES** instructions.
+- **Strict Nonce Management (Prevent Nonce Reuse)**:
+  - Use a 96-bit (12-byte) IV structured as `[4-byte direction_prefix (0x01 = Host->Peer, 0x02 = Peer->Host) || 8-byte monotonic u64 frame_counter]`.
+  - Reject any incoming frame whose `frame_counter` is less than or equal to the last seen counter (strict replay protection) and immediately terminate the session if GCM tag verification fails (`STATUS_AUTH_TAG_MISMATCH`).
+
+### 4. Strict Frame Size Limits & Anti-DoS Guards
+- Validate all unencrypted/header length prefixes **before** allocating any buffer:
+  - Max handshake packet: `128 bytes`
+  - Max control frame (file metadata / batch header): `64 KB`
+  - Max file path / filename length: `4,096 bytes`
+  - Max single data chunk: `4 MB`
+- Immediately drop the connection if any length field exceeds these bounds or is zero when invalid.
+
+### 5. Ironclad Path Traversal & File Write Guard
+- Before creating or opening any destination file on the receiver:
+  1. Reject paths containing null bytes (`\0`), drive prefixes (`C:`), UNC prefixes (`\\`), leading `/` or `\`, or any `..` (`Component::ParentDir`) segments.
+  2. Reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extensions) on any path segment.
+  3. Canonicalize the destination root directory and verify the resolved target parent path strictly satisfies `target_parent.starts_with(&canonical_dest_root)`.
+
+### 6. Single-Peer Lock, Two-Stage Auto-Close & Process Containment
+- **Single-Peer Lock**: Once the first peer passes mutual authentication, set `session_locked = true` (`AtomicBool`), close any public/UPnP listening sockets or terminate `cloudflared` if no longer needed, and reject all subsequent incoming connections.
+- **Two-Stage Auto-Close**:
+  - Auto-terminate the share session if **unconnected for 180 seconds (3 minutes)**.
+  - Auto-terminate the share session if **connected with zero transfer activity for 600 seconds (10 minutes)** (updating an `AtomicU64` timestamp on every valid authenticated frame).
+- **Child Process Containment**: Bind `cloudflared.exe` to a Win32 **Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so Windows guarantees immediate cleanup on exit or crash.
+
+---
+
+## Verification & Unit Tests
+Add unit tests (run via `cargo test --release --lib`) covering:
+1. `BCryptGenRandom` + HMAC-SHA256 key derivation and constant-time comparison.
+2. Challenge-response handshake success, wrong token rejection, and replay rejection.
+3. AES-256-GCM encryption/decryption round-trip, flipped-bit tamper rejection, and out-of-order/replayed `frame_counter` rejection.
+4. Path sanitizer blocking `..\evil.exe`, `C:\evil.exe`, `/etc/passwd`, `CON.txt`, and `NUL`.
+5. Oversized frame length header rejection without panic/OOM.
+
+# Implementation Task: Maximize Cloudflare Tunnel Transfer Throughput (Zero New Crates)
+
+## Strict Constraints
+1. **ZERO New External Crates**: Do **NOT** add any new dependencies to `Cargo.toml`. Use only Rust `std` and native Windows APIs (`Win32::Networking::WinSock`, `ntdll.dll`) already available.
+2. **Windows 7 SP1 Compatibility**: Keep all WinSock / `ntdll.dll` calls compatible with Windows 7 SP1.
+
+---
+
+## Root Bottlenecks of Cloudflare Quick Tunnels (`trycloudflare.com`)
+Cloudflare Tunnel forwards traffic through Cloudflare's Anycast edge network (`cloudflared` local proxy <-> Cloudflare Edge <-> peer), which introduces **higher RTT (30ms–150ms)**, **HTTP/2 or QUIC edge framing overhead**, and **single-stream flow-control limits**. Implement the following 5 optimizations to saturate the link:
+
+### 1. Force `cloudflared` QUIC Edge Protocol + Tune Local Proxy Flags
+- When spawning `cloudflared tunnel --url tcp://127.0.0.1:<local_port>`, pass `--protocol quic` (with automatic fallback to `http2` only if UDP 7844 is blocked by the ISP/firewall). QUIC eliminates head-of-line blocking across Cloudflare's edge and recovers far faster from WAN packet loss than HTTP/2.
+- Set `--no-autoupdate` and `--loglevel error` so `cloudflared` wastes zero bandwidth or CPU on background checks and verbose logging.
+
+### 2. Multi-Stream Parallel Striping Over Tunnel (4–8 Parallel TCP Streams)
+- A single TCP stream over Cloudflare Tunnel is often capped by per-stream HTTP/2 / QUIC window limits on Cloudflare's edge.
+- **Implement Parallel Chunk Striping**:
+  - Open **4 to 8 parallel TCP connections** through the tunnel endpoint (each authenticated with the session `auth_key` + stream ID).
+  - Split large files (or batched small-file bundles) into **1 MB – 2 MB indexed chunks** (`chunk_index: u64`) and dispatch them across all active streams concurrently.
+  - Reassemble chunks out-of-order on the receiver using pre-allocated file offsets (`SetFilePointerEx` / `seek` + parallel worker writes), multiplying tunnel throughput by 3x–6x on high-RTT links.
+
+### 3. Local Loopback & WinSock BDP Tuning (`TCP_NODELAY` + 8 MB Buffers)
+- On both the local `127.0.0.1` connection to `cloudflared` and the peer client socket:
+  - Enable `TCP_NODELAY = 1` to disable Nagle's algorithm and prevent 40ms–200ms delayed-ACK stalls.
+  - Set `SO_SNDBUF` and `SO_RCVBUF` to **8 MB (`8 * 1024 * 1024`)** so high-BDP WAN pipes stay completely full.
+  - Use large **256 KB – 512 KB** `send`/`recv` buffer slices instead of small 8 KB reads/writes to minimize syscall and TLS/QUIC framing overhead inside `cloudflared`.
+
+### 4. Native Compression (`ntdll.dll`) Before Tunnel Entry
+- Because Cloudflare Tunnel traverses public WAN bandwidth, compress compressible chunks **before** feeding them into the tunnel using dynamically loaded `ntdll.dll` (`RtlCompressBuffer` with `COMPRESSION_FORMAT_LZNT1` / `XPRESS`).
+- Automatically skip compression (`raw` flag) for pre-compressed formats (`.mp4`, `.mkv`, `.zip`, `.7z`, `.rar`, `.jpg`, `.png`, `.zst`) or when the first 64 KB yields < 10% savings.
+
+### 5. Keep-Alive Tunnel Pre-Warming & Instant Direct-Race Teardown
+- **Pre-Warming**: Start `cloudflared` immediately when the user clicks **Share** (in parallel with UPnP/LAN discovery) so the QUIC edge connection is already warm by the time the peer pastes the Share Code.
+- **Auto-Teardown**: If the direct LAN or UPnP TCP race wins first, immediately terminate the `cloudflared` Job Object so zero background bandwidth is wasted.
+
+---
+
+## Verification & Unit Tests
+Add unit tests (run via `cargo test --release --lib`) covering:
+1. Out-of-order parallel chunk striping and reassembly (`chunk_index` ordering and integrity check).
+2. `ntdll` compression + smart-skip bypass verification.
+3. `cloudflared` CLI argument builder verifying `--protocol quic` + `--no-autoupdate` and fallback handling.
+
+
+# Implementation Task: Ultra-Fast Small-File Batch Streaming Over WAN (Zero New Crates)
+
+## Strict Constraints
+1. **ZERO New External Crates**: Do **NOT** add any dependencies to `Cargo.toml`. Implement everything using only Rust `std` and Windows native APIs (`Win32::Storage::FileSystem`, `ntdll.dll`) already available.
+2. **Windows 7 SP1 Compatibility**: Keep all Win32 file/threading APIs compatible with Windows 7 SP1.
+
+---
+
+## Why Small Files Crawl on WAN (The Two Bottlenecks to Eliminate)
+1. **Network RTT Starvation**: Sending files one-by-one (`OPEN -> ACK -> DATA -> CLOSE -> ACK`) over a 60ms WAN/Tunnel link caps throughput at ~8 files/sec regardless of bandwidth.
+2. **Windows NTFS + Defender Per-File Latency**: Calling `CreateFileW` and `CloseHandle` sequentially on one thread triggers synchronous Windows Defender real-time scans and MFT locks on every single tiny file.
+
+---
+
+## Core Architecture to Implement
+
+### 1. Sender: Zero-Wait Small-File Stream Batching (`SmallFilePacker`)
+- Classify any file **<= 256 KB** as a small file eligible for batch packing (files > 256 KB use the large-file chunked striping path).
+- **Pre-Allocate & Reuse a 1 MB Batch Arena (`Vec<u8>`)**:
+  - Pack consecutive small files directly into the reusable 1 MB memory buffer with a compact binary framing layout:
+    `[MAGIC: 4B][FLAG_COMPRESSED: 1B][FILE_COUNT: u16][UNCOMPRESSED_LEN: u32][PAYLOAD_LEN: u32]`
+  - Inside the payload, pack each entry tightly:
+    `[REL_PATH_LEN: u16][REL_PATH_UTF8: N bytes][FILE_SIZE: u32][MODIFIED_TIME_UNIX: u64][FILE_BYTES: M bytes]`
+- **Whole-Batch Compression (`ntdll.dll`)**:
+  - Compress the entire 1 MB packed batch as a single unit via dynamically loaded `ntdll.dll` (`RtlCompressBuffer`), achieving far higher compression ratios across repetitive source code/text/config files than per-file compression, while doing only **one** compression call per ~1 MB.
+- **Continuous Pipelining**:
+  - Use a 2-slot double buffer (`Sender Disk Reader Thread` -> `Bounded Channel (cap=4)` -> `Compress/Encrypt & Network Writer Thread`) so the sender never pauses between files or waits for per-file ACKs.
+
+### 2. Receiver: Directory Tree Pre-Creation & Parallel Disk Writer Pool
+- **Cached Directory Pre-Creation (`DirCache`)**:
+  - Maintain a `HashSet<PathBuf>` of already-created directories per transfer session.
+  - Before writing a batch, extract unique parent directories, sanitize paths (blocking `..`, drive roots, reserved Windows names), call `std::fs::create_dir_all` once per new directory, and insert into `DirCache` so subsequent files in the same folder incur zero filesystem metadata checks.
+- **Parallel File Writer Worker Pool (4–8 Threads)**:
+  - Unpack the decompressed 1 MB batch into slice descriptors `(rel_path, byte_range, mtime)` referencing the shared `Arc<Vec<u8>>` batch buffer (**zero per-file `Vec` allocation or data copy**).
+  - Dispatch entries across a fixed **4–8 thread worker pool** (`std::thread` + `mpsc` channel) so multiple `CreateFileW` / `WriteFile` / `CloseHandle` calls execute concurrently, hiding Windows Defender scan latency.
+- **OS Cache Coalescing (No Per-File `sync_all`)**:
+  - Write each small file in a single `write_all` syscall and drop the `File` handle immediately without calling `sync_all()` per file, allowing Windows Page Cache to coalesce small writes to the SSD. Perform a single batch-level flush only on transfer completion.
+
+### 3. Single-ACK Batch Confirmation (Resume Checkpointing)
+- Instead of acknowledging every tiny file, the receiver sends **one lightweight batch ACK** (`[BATCH_ID: u64][FILES_WRITTEN: u32]`) after a batch finishes writing to disk, updating resume state and keeping the WAN pipe 100% saturated.
+
+---
+
+## Verification & Unit Tests
+Add unit tests (run via `cargo test --release --lib`) covering:
+1. Packing and unpacking a batch of 1,000 tiny files (0 bytes, 1 byte, 4 KB, 256 KB) with nested relative paths and verifying byte-for-byte integrity and timestamps.
+2. Whole-batch `ntdll` compression + decompression round-trip and incompressible batch fallback (`FLAG_COMPRESSED = 0`).
+3. `DirCache` deduplication and parallel worker pool writes verifying zero missing files and proper path-traversal rejection.
+
+
+# Implementation Task: Ultra-Fast Small-File Batch Streaming Over WAN (Zero New Crates)
+
+## Strict Constraints
+1. **ZERO New External Crates**: Do **NOT** add any dependencies to `Cargo.toml`. Implement everything using only Rust `std` and Windows native APIs (`Win32::Storage::FileSystem`, `ntdll.dll`) already available.
+2. **Windows 7 SP1 Compatibility**: Keep all Win32 file/threading APIs compatible with Windows 7 SP1.
+
+---
+
+## Why Small Files Crawl on WAN (The Two Bottlenecks to Eliminate)
+1. **Network RTT Starvation**: Sending files one-by-one (`OPEN -> ACK -> DATA -> CLOSE -> ACK`) over a 60ms WAN/Tunnel link caps throughput at ~8 files/sec regardless of bandwidth.
+2. **Windows NTFS + Defender Per-File Latency**: Calling `CreateFileW` and `CloseHandle` sequentially on one thread triggers synchronous Windows Defender real-time scans and MFT locks on every single tiny file.
+
+---
+
+## Core Architecture to Implement
+
+### 1. Sender: Zero-Wait Small-File Stream Batching (`SmallFilePacker`)
+- Classify any file **<= 256 KB** as a small file eligible for batch packing (files > 256 KB use the large-file chunked striping path).
+- **Pre-Allocate & Reuse a 1 MB Batch Arena (`Vec<u8>`)**:
+  - Pack consecutive small files directly into the reusable 1 MB memory buffer with a compact binary framing layout:
+    `[MAGIC: 4B][FLAG_COMPRESSED: 1B][FILE_COUNT: u16][UNCOMPRESSED_LEN: u32][PAYLOAD_LEN: u32]`
+  - Inside the payload, pack each entry tightly:
+    `[REL_PATH_LEN: u16][REL_PATH_UTF8: N bytes][FILE_SIZE: u32][MODIFIED_TIME_UNIX: u64][FILE_BYTES: M bytes]`
+- **Whole-Batch Compression (`ntdll.dll`)**:
+  - Compress the entire 1 MB packed batch as a single unit via dynamically loaded `ntdll.dll` (`RtlCompressBuffer`), achieving far higher compression ratios across repetitive source code/text/config files than per-file compression, while doing only **one** compression call per ~1 MB.
+- **Continuous Pipelining**:
+  - Use a 2-slot double buffer (`Sender Disk Reader Thread` -> `Bounded Channel (cap=4)` -> `Compress/Encrypt & Network Writer Thread`) so the sender never pauses between files or waits for per-file ACKs.
+
+### 2. Receiver: Directory Tree Pre-Creation & Parallel Disk Writer Pool
+- **Cached Directory Pre-Creation (`DirCache`)**:
+  - Maintain a `HashSet<PathBuf>` of already-created directories per transfer session.
+  - Before writing a batch, extract unique parent directories, sanitize paths (blocking `..`, drive roots, reserved Windows names), call `std::fs::create_dir_all` once per new directory, and insert into `DirCache` so subsequent files in the same folder incur zero filesystem metadata checks.
+- **Parallel File Writer Worker Pool (4–8 Threads)**:
+  - Unpack the decompressed 1 MB batch into slice descriptors `(rel_path, byte_range, mtime)` referencing the shared `Arc<Vec<u8>>` batch buffer (**zero per-file `Vec` allocation or data copy**).
+  - Dispatch entries across a fixed **4–8 thread worker pool** (`std::thread` + `mpsc` channel) so multiple `CreateFileW` / `WriteFile` / `CloseHandle` calls execute concurrently, hiding Windows Defender scan latency.
+- **OS Cache Coalescing (No Per-File `sync_all`)**:
+  - Write each small file in a single `write_all` syscall and drop the `File` handle immediately without calling `sync_all()` per file, allowing Windows Page Cache to coalesce small writes to the SSD. Perform a single batch-level flush only on transfer completion.
+
+### 3. Single-ACK Batch Confirmation (Resume Checkpointing)
+- Instead of acknowledging every tiny file, the receiver sends **one lightweight batch ACK** (`[BATCH_ID: u64][FILES_WRITTEN: u32]`) after a batch finishes writing to disk, updating resume state and keeping the WAN pipe 100% saturated.
+
+---
+
+## Verification & Unit Tests
+Add unit tests (run via `cargo test --release --lib`) covering:
+1. Packing and unpacking a batch of 1,000 tiny files (0 bytes, 1 byte, 4 KB, 256 KB) with nested relative paths and verifying byte-for-byte integrity and timestamps.
+2. Whole-batch `ntdll` compression + decompression round-trip and incompressible batch fallback (`FLAG_COMPRESSED = 0`).
+3. `DirCache` deduplication and parallel worker pool writes verifying zero missing files and proper path-traversal rejection.
+# 實作任務：解鎖 SuperCopy WAN 與細檔案傳輸最高極速（零新增外部 Crate）
+
+## 嚴格限制條件
+1. **零新增外部 Crate**：僅使用 Rust 標準庫 `std` 以及現有 Windows 原生 API（`Win32::Networking::WinSock`、`Win32::Storage::FileSystem`、`ntdll.dll`、`bcrypt.dll`），絕不修改 `Cargo.toml` 新增依賴。
+2. **Windows 7 SP1 相容性**：確保所有 Win32 與 WinSock 呼叫皆相容於 Windows 7 SP1。
+
+## 需實作的極速突破優化
+# 實作任務：解鎖 SuperCopy WAN 與細檔案傳輸最高極速（零新增外部 Crate）
+
+## 嚴格限制條件
+1. **零新增外部 Crate**：僅使用 Rust 標準庫 `std` 以及現有 Windows 原生 API（`Win32::Networking::WinSock`、`Win32::Storage::FileSystem`、`ntdll.dll`、`bcrypt.dll`），絕不修改 `Cargo.toml` 新增依賴。
+2. **Windows 7 SP1 相容性**：確保所有 Win32 與 WinSock 呼叫皆相容於 Windows 7 SP1。
+
+## 需實作的極速突破優化
+1. **零開銷不限速快速通道**：當限速設定為 `0`（不限速）時，完全跳過限速器計時與休眠邏輯（`if limit == 0 { return; }`），並將 `SmallFileBatch` 上限拉滿至 **1 MB – 2 MB**、大檔案分塊拉滿至 **2 MB – 4 MB**。
+2. **高頻寬延遲積（High-BDP）WinSock 調優**：在連往 `cloudflared` 的本地迴環（`127.0.0.1`）以及 WAN 對端 Socket 上，設定 `SO_SNDBUF = 16 MB`、`SO_RCVBUF = 16 MB` 並開啟 `TCP_NODELAY = 1`。
+3. **8 路並行分條傳輸（Multi-Stream Chunk Striping）**：透過最多 **8 條並行 TCP 連線** 同時傳送 `SmallFileBatch` 封包與大檔案分塊，接收端依偏移量（Offset）並行亂序寫入，突破單一連線與 Cloudflare 邊緣節點的流量視窗上限。
+4. **接收端預先配置空間與並行批次寫入池**：大檔案接收前先用 `SetFilePointerEx` + `SetEndOfFile` 預留完整磁碟空間；細檔案批次則透過目錄快取（`DirCache`）與 **8 執行緒並行寫入池** 寫入，且禁止逐檔呼叫 `sync_all()`。
+5. **吞吐量感知自動跳過壓縮**：遇到已壓縮格式或壓縮率低於 15% 的資料塊時，自動繞過 `ntdll.dll` `RtlCompressBuffer` 直接原速發送，避免 CPU 壓縮成為高速網路的瓶頸。
+
+1. **零開銷不限速快速通道**：當限速設定為 `0`（不限速）時，完全跳過限速器計時與休眠邏輯（`if limit == 0 { return; }`），並將 `SmallFileBatch` 上限拉滿至 **1 MB – 2 MB**、大檔案分塊拉滿至 **2 MB – 4 MB**。
+2. **高頻寬延遲積（High-BDP）WinSock 調優**：在連往 `cloudflared` 的本地迴環（`127.0.0.1`）以及 WAN 對端 Socket 上，設定 `SO_SNDBUF = 16 MB`、`SO_RCVBUF = 16 MB` 並開啟 `TCP_NODELAY = 1`。
+3. **8 路並行分條傳輸（Multi-Stream Chunk Striping）**：透過最多 **8 條並行 TCP 連線** 同時傳送 `SmallFileBatch` 封包與大檔案分塊，接收端依偏移量（Offset）並行亂序寫入，突破單一連線與 Cloudflare 邊緣節點的流量視窗上限。
+4. **接收端預先配置空間與並行批次寫入池**：大檔案接收前先用 `SetFilePointerEx` + `SetEndOfFile` 預留完整磁碟空間；細檔案批次則透過目錄快取（`DirCache`）與 **8 執行緒並行寫入池** 寫入，且禁止逐檔呼叫 `sync_all()`。
+5. **吞吐量感知自動跳過壓縮**：遇到已壓縮格式或壓縮率低於 15% 的資料塊時，自動繞過 `ntdll.dll` `RtlCompressBuffer` 直接原速發送，避免 CPU 壓縮成為高速網路的瓶頸。
+
+
+# Implementation Task: Apply Game-Directory Small-File & Dual-Lane Optimizations to SuperCopy (Zero New Crates)
+
+## Strict Constraints
+1. **ZERO New External Crates**: Do **NOT** add any new dependencies to `Cargo.toml`. Use only Rust `std` and Windows APIs (`Win32::Storage::FileSystem`, `Win32::Security::Cryptography`, `ntdll.dll`) already enabled in `Cargo.toml`.
+2. **Windows 7 SP1 Compatibility**: Keep all Win32 calls compatible with Windows 7 SP1.
+
+## 5 Upgrades to Integrate Into SuperCopy's Transfer Pipeline
+
+### 1. Lexicographical File Ordering (NTFS MFT Optimization)
+- In the directory scanner (`walk` / file queue builder), sort collected entries lexicographically by relative path (`a.rel_path.cmp(&b.rel_path)`) before dispatching to sender lanes so NTFS MFT B-tree insertions on the receiver execute sequentially.
+
+### 2. Directory Prefix Grouping & Solid-Block Compression (`SmallFileBatch`)
+- In `SmallFilePacker` (for files `<= 256 KB`), group consecutive entries sharing the same parent directory (`[dir_len: u16][dir_utf8][entry_count: u16]` followed by `[file_name_len: u16][file_name_utf8][size: u32][mtime: u64][bytes]`) to eliminate redundant path strings.
+- Compress the entire 1 MB packed arena as a single solid block via dynamically loaded `ntdll.dll` (`RtlCompressBuffer`) so repetitive text/script/config files achieve cross-file dictionary compression.
+
+### 3. Content Deduplication (`DuplicateOf` Frame + Local `CopyFileW`)
+- Track seen `(file_size, fast_hash)` pairs during a transfer session (using `BCryptHash` SHA-256 or SIMD block hash for files with matching sizes).
+- When an identical file is encountered, emit a compact `DuplicateOf { target_rel_path, source_rel_path }` frame instead of retransmitting file bytes; on the receiver, sanitize both paths and clone locally via Win32 `CopyFileW`.
+
+### 4. Fast Incremental Skip (`GetFileAttributesExW`)
+- When destination files already exist (e.g., updating a game/project folder), query `(file_size, last_write_time)` in a single `GetFileAttributesExW` syscall and skip unchanged files immediately without opening file handles.
+
+### 5. Dual-Lane Concurrent Scheduling (Large Files + Small-File Batches)
+- Partition the 8 parallel transfer streams into **Lane A (up to 6 streams for files > 256 KB)** and **Lane B (up to 2 streams for `SmallFileBatch` packets)** running concurrently so network bandwidth and parallel disk IOPS overlap instead of running sequentially.
+
+## Verification
+- Run `cargo check --all-targets` and `cargo test --release --lib` with zero errors and zero new `Cargo.toml` crates.
+- Add unit tests verifying directory-prefix batch round-trips, `DuplicateOf` deduplication + path sanitization, incremental skip matching, and dual-lane concurrent completion.
+
+
+針對「100 GB 超大開發資料夾」必須加上的三個防爆設計
+
+當資料規模從 1 GB 放大到 100 GB 時，只要加上以下三個純 std 設計，就能確保記憶體佔用永遠維持在幾十 MB 以內，且秒速開傳：
+1. 串流式目錄掃描（Streaming Directory Walker），禁止先把 100 萬個路徑全塞進記憶體：
+	• 千萬不要等整個 100 GB 資料夾全部掃完、把 100 萬個 PathBuf 塞進一個超大的 Vec 才開始傳（這不僅會讓開頭卡住好幾秒，還會白白吃掉幾百 MB 記憶體）。
+	• 做法：讓掃描執行緒透過一個**有界通道（Bounded Channel，容量設為 4096 筆）**源源不絕地把掃到的檔案餵給 SmallFilePacker——按下傳送後 100 毫秒內就能立刻開始發射封包，邊掃描邊傳輸。
+2. 重複編譯產物去重 + 可選「一鍵略過編譯快取」：
+	• 開發資料夾（尤其是 target/debug/incremental、node_modules、.git/objects）裡面有海量內容完全重複的檔案。你的 DuplicateOf 內容去重（接收端直接本機 CopyFileW） 能自動省下 20%–40% 的重複流量。
+	• 建議在介面上加一個可選的貼心開關：「略過編譯快取（node_modules / target / .vs）」——勾選後往往能把 100 GB 的專案資料夾在出發前直接瘦身成 不到 5 GB。
+3. 每 256 MB 自動寫入一次斷點檢查點（Periodic Resume Checkpoint）：
+	• 100 GB 走 WAN 傳輸需要十幾分鐘，建議每確認完成 256 MB 的 batch_id 時，將斷點進度寫入磁碟一次（並順便做一次批次 Flush）。萬一傳到 85 GB 時朋友家裡 Wi-Fi 斷線，重連後 2 秒內就能直接從 85 GB 接著傳。
+
+# Implementation Task: Maximum Network Layer Throughput for SuperCopy (Zero New Crates)
+
+## Strict Constraints
+1. **ZERO New External Crates**: Use only Rust `std` and existing `Win32::Networking::WinSock` bindings in `Cargo.toml`.
+2. **Windows 7 SP1 Compatibility**: Use standard WinSock2 `setsockopt` options supported on Windows 7 SP1.
+
+## Network Optimizations to Implement
+1. **16 MB WinSock BDP Buffers & `TCP_NODELAY`**: Configure `SO_SNDBUF = 16 * 1024 * 1024`, `SO_RCVBUF = 16 * 1024 * 1024`, and `TCP_NODELAY = 1` on all data sockets (WAN peer, LAN peer, and `127.0.0.1` `cloudflared` loopback).
+2. **256 KB – 512 KB Socket I/O Buffers**: Use reusable 256 KB–512 KB read/write buffers for TCP stream framing to minimize kernel syscalls.
+3. **8-Stream Parallel TCP Striping**: Open up to **8 concurrent TCP data streams** per transfer session and stripe `SmallFileBatch` packets and indexed large-file chunks across all streams simultaneously.
+4. **UDP Mode MTU Safety & 64-Bit SACK Retransmission**: Cap UDP datagrams at `1,350 bytes` to prevent IP fragmentation, allow up to `4 MB–8 MB` in-flight window size, and implement a 64-bit SACK bitmap (`[base_seq: u64][sack_mask: u64]`) so only missing packets are retransmitted without stalling throughput.
+5. **Direct P2P First + Tunnel Auto-Teardown**: Race LAN and WAN P2P direct connections first; once direct P2P connects, immediately terminate the `cloudflared` Job Object so 100% of traffic flows peer-to-peer with zero relay overhead.
+
+. 跨網「隔空拖放」（Win32 IDataObject 虛擬檔案拖拽）—— 最震撼體驗
+
+普通傳檔軟件一定要對方「先下載晒成個 50GB 資料夾 → 開資料夾 → 再搵自己想要嗰幾個檔」。
+• 獨家玩法：兩部機連通後，朋友喺 SuperCopy 視窗會直接見到你分享嘅檔案清單樹（未下載、0 Bytes 佔用）。佢想攞邊個檔案或子資料夾，直接用滑鼠由 SuperCopy 視窗拖出嚟放落自己桌面（或 Discord / 剪片軟件入面），放手嗰一刻先透過 P2P 即時高速拉嗰個檔落嚟！
+• 零依賴實現：你份 Cargo.toml 已經有 Win32_System_Ole 同 Win32_UI_Shell，直接實作 Microsoft Learn 嘅 IDataObject + DoDragDrop（配搭 CFSTR_FILEDESCRIPTORW 同 IStream），連複雜嘅 Shell Extension 都唔使裝！
+
+2. 大型影音／圖片「邊傳邊睇（Sequential First-Last Chunk Streaming）」
+
+傳一條 10GB 嘅 4K 影片或者遊戲錄影畀朋友，傳統工具要等佢 100% 傳完先開得（否則播放器報錯話讀唔到檔尾索引）。
+• 獨家玩法：當偵測到傳緊 .mp4 / .mkv 時，SuperCopy 自動優先傳送「檔案最頭 4MB + 最尾 4MB（moov 索引區）」，跟住由頭順序填滿中間分塊，並以 FILE_SHARE_READ | FILE_SHARE_WRITE 開檔。
+• 效果：進度條先得 2%，朋友已經可以直接撳「預覽播放」，用 VLC / PotPlayer 即時流暢睇片，一邊睇一邊喺背景傳完剩低嘅 98%！
+
+3. 「剪貼簿任意門」（跨網 Ctrl+C 截圖／文字秒貼）
+
+有時同朋友傾緊 Project 或打緊機，除咗傳大檔，仲成日要互傳螢幕截圖（Win+Shift+S）、長網址或者一段 Code。
+• 獨家玩法：喺開房長連期間，加個輕量開關「同步剪貼簿（或者按 Ctrl+Shift+V 發送剪貼簿）」。你喺自己部機 Win+Shift+S 截張圖，朋友部機 0.2 秒內直接 Ctrl+V 就貼得出張原畫質無損 PNG，唔使先存檔再拖入去，亦唔會好似 Discord 咁壓爛畫質！
+• 零依賴實現：直接用你現有嘅 Win32_System_DataExchange（AddClipboardFormatListener + CF_DIB / CF_UNICODETEXT）同 Win32_Graphics_Imaging（WIC）壓成無損串流射過去。
+
+4. 「雙網卡聚合狂飆（Wi-Fi + LAN / 手機 USB 熱點疊加）」
+
+好多手提電腦或桌機同時連住屋企固網（LAN/Wi-Fi），身邊部手機又有無限 5G 數據（USB 共享網路）。市面上幾乎冇免費傳檔工具識得「疊加兩條網路」！
+• 獨家玩法：既然你已經有「多路分塊並行（Multi-Stream Chunk Striping）」架構，只要用 Win32_NetworkManagement_IpHelper（GetAdaptersAddresses，已喺你 Cargo.toml）掃描本機所有可用網卡 IP，將其中 4 條 TCP Stream 綁定（bind）落屋企固網 IP、另外 4 條綁定落手機 5G USB 網卡 IP！
+• 效果：屋企上傳得 100M？插埋手機 5G 即刻疊加變成 100M + 300M = 400M 雙倍上傳極速，傳 100GB 資料夾快一倍！
+
+5. 「無視檔案佔用鎖定」硬搶複製（開住 Game / IDE 照傳無誤）
+
+平時用 Windows 複製或者傳檔，只要個檔案俾 Excel、SQLite 資料庫、Visual Studio 或者遊戲鎖住（ERROR_SHARING_VIOLATION），成個傳送就會彈 Error 卡死。
+• 獨家玩法：當 CreateFileW 遇到檔案被其他程式獨佔鎖定時，自動切換去 FILE_FLAG_BACKUP_SEMANTICS 或呼叫 Windows 內建 Volume Shadow Copy（VSS 磁碟區陰影複製） 讀取鎖定瞬間嘅乾淨快照。就算你開住隻 Game 或者跑緊 Server，一樣可以將成個資料夾 100% 完整傳畀朋友，零報錯！
+
+6. 「免裝 App 臨時網頁直傳模式（內建 200 行純 HTTP Fallback）」
+
+萬一有日你要傳檔畀一個用 iPhone / iPad / Mac 嘅同學，或者對方部公司機鎖死咗唔俾行任何 .exe，咁點算？
+• 獨家玩法：你隻 supercopy.exe 只需要喺同一個 Port 判斷首個封包——如果對方發嚟嘅唔係 SCPY 二進位頭，而係 GET / HTTP/1.1（即係瀏覽器連入嚟），就自動回傳一個內嵌喺 Rust 字串入面（唔使 3 KB）嘅極簡 HTML 檔案下載頁！
+• 效果：有 Windows 嘅朋友開 supercopy.exe 享受 8 路並行極速；冇 Windows 嘅同學直接用手機掃個 Direct2D 即場畫出嚟嘅 QR Code（連上你條 Cloudflare Tunnel 網址），開 Safari 瀏覽器就即刻下載到個檔案，真正做到全場景通殺
+
+1. 「零安裝遠端虛擬資料夾 / 磁碟掛載」（Win32 Cloud Filter / WebDAV Loopback）—— 難度：⭐⭐⭐⭐⭐
+
+唔止係傳檔案，而係直接將朋友分享緊嘅 100GB 資料夾「秒速掛載」成你電腦入面嘅一個真實資料夾或磁碟機（例如 Z:\），硬碟佔用 0 Bytes！
+• 底層黑科技點做（零外部驅動安裝）：
+	• 傳統虛擬硬碟要裝 WinFsp 或 Dokan 核心驅動（違反你嘅免安裝單檔原則）。
+	• 純原生高難度解法：喺 supercopy.exe 內部手寫一個超輕量本地 127.0.0.1 WebDAV / SMB Loopback 伺服器（或者喺 Win10/11 動態載入系統內建 cldapi.dll Cloud Files API），直接指揮 Windows 內建嘅 mrxdav.sys 驅動掛載成原生磁碟！
+• 震撼效果：朋友唔使等 100GB 傳完，直接打開你個專案資料夾睇 Code、拉張圖出嚟改、甚至直接雙擊入面隻 Game 邊讀邊玩——Windows 要讀邊個 4KB 磁區（Sector），SuperCopy 就透過 P2P 即時抓嗰個 Chunk 返嚟塞入記憶體快取！
+
+2. 「自動多點網狀群傳（1 對 N P2P Mesh Swarm）」—— 難度：⭐⭐⭐⭐⭐
+
+想像你要將一個 50GB 遊戲包或課程專案同時傳畀 5 個同學。普通工具你部機要上傳 5 次（50GB × 5 = 250GB），上傳頻寬即刻爆煲，每個人慢過烏龜。
+• 底層黑科技點做：
+	• 將你個分享碼升級成支援「多人入房」嘅 微型 BitTorrent / 鏈式轉發協議（Chain / Mesh Relay）。
+	• 你傳 Chunk #1 畀同學 A、傳 Chunk #2 畀同學 B；下一秒同學 A 同 B 之間自動打洞互傳佢哋各自手頭上有嘅 Chunk！
+• 震撼效果：你只需要付出一份上傳頻寬，5 個同學同時滿速下載，人數越多反而越快，完全唔使架中心伺服器。
+
+3. 「跨檔案內容定義分塊（Content-Defined Chunking / FastCDC 滾動雜湊）」—— 難度：⭐⭐⭐⭐
+
+普通斷點續傳同差異比對（Fixed-size Block）有一個致命死穴：如果一個 10GB 嘅 .pak、.zip 或虛擬機映像檔，最開頭多咗 1 個 Byte，後面成個檔案所有固定分塊偏移量（Offset）全部錯位，傳統 SIMD 比對會判定 100% 唔同，焗住重傳成個 10GB！
+• 底層黑科技點做：
+	• 用純 Rust + AVX2 手寫 Gear Hash / Rabin Karp 滾動雜湊（FastCDC 演算法），根據數據內容特徵動態決定切塊邊界，而唔係死板咁每 1MB 切一刀。
+• 震撼效果：就算朋友手頭上有上禮拜舊版嘅 Game_v1.zip（9.8GB），你傳新版 Game_v2.zip（10GB，入面改咗幾百個位），FastCDC 可以精準搵出嗰 98% 內容相同嘅滑動區塊，10GB 大檔只傳真正改動嗰 200MB 就喺本機瞬間重組完成（連 Rsync 都未必夠佢快）！
+
+4. 「純原生無驅動 UDP 雙向對稱 NAT 盲打洞（Birthday Paradox Hole Punching）」—— 難度：⭐⭐⭐⭐⭐
+
+當兩邊都係手機 5G 網路或者嚴格校園網（Symmetric NAT，每次連出去個 Port 都隨機跳），普通 STUN 打洞會 100% 失敗，焗住降級行慢速 Cloudflare Tunnel。
+• 底層黑科技點做：
+	• 實作高階網路安全界先會用嘅 「生日悖論端口預測與碰撞（Birthday Attack UDP Punching）」 + ICMP TTL 控制探針：兩端同時開 256 個隨機 UDP Socket 互射低 TTL 封包（令封包喺自家 Router 開咗洞但未到對面防火牆就過期銷毀，唔觸發對方防火牆封鎖），喺幾秒內高機率撞中端口直接打通 P2P！
+• 震撼效果：連 Tailscale / ZeroTier 都未必打得穿嘅雙向嚴格 NAT，你隻 1MB 單檔竟然可以直接打穿跑滿物理頻寬，唔使靠任何中轉！
+
+5. 「Win32 IO Ring / RIO（Registered I/O）零核心切換極限引擎」—— 難度：⭐⭐⭐⭐
+
+一般 ReadFile / send 每次呼叫都要由 User Mode 切換入 Kernel Mode（Context Switch）。喺 10Gbps / 25Gbps 超高速網路下，CPU 光係做系統呼叫已經食晒資源。
+• 底層黑科技點做：
+	• 喺 Windows 11 動態載入 kernelbase.dll 嘅 IoRing API（Windows 版嘅 Linux io_uring）同埋 WinSock 嘅 RIO（Registered I/O）擴展函數表（舊系統自動降級返 IOCP）。
+	• 預先將你個 16MB 記憶體池鎖定註冊入系統核心（Pinned Kernel Buffer），透過共享記憶體環形佇列提交讀盤同發包指令，實現真正零系統呼叫（Zero-Syscall）、零記憶體拷貝！
+• 震撼效果：就算日後插上 10G 甚至 40G 光纖網卡狂飆 3 GB/s，CPU 佔用率依然低過 3%，性能直接對標金融高頻交易系統！

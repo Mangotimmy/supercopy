@@ -106,6 +106,7 @@ struct PendingTransferBatch {
     destination: String,
     kind: JobKind,
     mode: TransferMode,
+    first_is_dir: bool,
 }
 
 struct BrowserResultPayload {
@@ -511,6 +512,8 @@ pub struct CommandLineOptions {
     pub open_settings: bool,
     /// `--tab <transfers|lan|sites|history|settings>`: taskbar Jump List target tab.
     pub initial_tab: Option<u8>,
+    /// `--settings-page <index>`: optional Settings sub-page index (e.g., `5` for Integration).
+    pub initial_settings_page: Option<usize>,
     /// `--enqueue`: append this transfer batch to a running instance's waiting queue if busy.
     pub enqueue_if_busy: bool,
     /// `--move`: the `--sources` preload is a Move instead of a Copy.
@@ -577,6 +580,18 @@ pub struct CommandLineOptions {
     pub report_html_path: String,
     /// `--report-csv <path>`: export CSV run report after headless transfer (Feature #14).
     pub report_csv_path: String,
+    /// `--pack-sfx <output.exe>`: package `--sources` into a Self-Hosting SFX executable (T2-1).
+    pub pack_sfx_path: String,
+    /// `--pack-iso <output.iso>`: package `--sources` into an ISO 9660 + Joliet `.iso` image (T2-3).
+    pub pack_iso_path: String,
+    /// `--iso-label <label>`: optional volume label for `--pack-iso`.
+    pub iso_label: String,
+    /// `--skip-build-caches`: exclude `node_modules`/`target`/`.vs`/`.git` when packing SFX/ISO.
+    pub skip_build_caches: bool,
+    /// `--no-sfx`: bypass automatic Self-Hosting SFX extraction if running an SFX binary.
+    pub no_sfx: bool,
+    /// `--silent`: run SFX self-extraction headlessly without UI or Explorer popup.
+    pub silent: bool,
 }
 
 impl CommandLineOptions {
@@ -604,6 +619,16 @@ impl CommandLineOptions {
                 "--selftest" | "--self-test" => options.self_test = true,
                 "--fail-render" => options.inject_render_failure = true,
                 "--settings-dialog" => options.open_settings = true,
+                "--settings" => options.initial_tab = Some(TAB_SETTINGS),
+                "--settings-page" => {
+                    if index + 1 < arguments.len() {
+                        index += 1;
+                        if let Ok(page) = arguments[index].parse::<usize>() {
+                            options.initial_settings_page = Some(page);
+                            options.initial_tab = Some(TAB_SETTINGS);
+                        }
+                    }
+                }
                 "--enqueue" => options.enqueue_if_busy = true,
                 "--tab" => {
                     if index + 1 < arguments.len() {
@@ -756,6 +781,36 @@ impl CommandLineOptions {
                         options.job_name = arguments[index].trim_matches('"').to_string();
                     }
                 }
+                "--pack-sfx" => {
+                    if index + 1 < arguments.len() && !arguments[index + 1].starts_with("--") {
+                        index += 1;
+                        options.pack_sfx_path = arguments[index].trim_matches('"').to_string();
+                    }
+                }
+                arg if arg.starts_with("--pack-sfx=") => {
+                    options.pack_sfx_path = arg[11..].trim_matches('"').to_string();
+                }
+                "--pack-iso" => {
+                    if index + 1 < arguments.len() && !arguments[index + 1].starts_with("--") {
+                        index += 1;
+                        options.pack_iso_path = arguments[index].trim_matches('"').to_string();
+                    }
+                }
+                arg if arg.starts_with("--pack-iso=") => {
+                    options.pack_iso_path = arg[11..].trim_matches('"').to_string();
+                }
+                "--iso-label" => {
+                    if index + 1 < arguments.len() && !arguments[index + 1].starts_with("--") {
+                        index += 1;
+                        options.iso_label = arguments[index].trim_matches('"').to_string();
+                    }
+                }
+                arg if arg.starts_with("--iso-label=") => {
+                    options.iso_label = arg[12..].trim_matches('"').to_string();
+                }
+                "--skip-build-caches" => options.skip_build_caches = true,
+                "--no-sfx" => options.no_sfx = true,
+                "--silent" => options.silent = true,
                 _ => {}
             }
             index += 1;
@@ -1080,6 +1135,30 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
             }
         }
         Ev::SenderCgnat => t("share.status.sender_cgnat").to_string(),
+        Ev::AutoCloseCountdown { remaining_secs } => {
+            let m = remaining_secs / 60;
+            let s = remaining_secs % 60;
+            format!("{} ({m:02}:{s:02})", t("share.status.sender_waiting"))
+        }
+        Ev::ClipboardReceived { payload } => {
+            if payload.is_image() {
+                let kb = (payload.byte_len() + 1023) / 1024;
+                fill_template(t("share.clipboard_received_image"), &[kb.to_string()])
+            } else {
+                fill_template(
+                    t("share.clipboard_received_text"),
+                    &[payload.text_preview(48)],
+                )
+            }
+        }
+        Ev::ClipboardSent { is_image, bytes } => {
+            let desc = if *is_image {
+                format!("PNG {} KB", (bytes + 1023) / 1024)
+            } else {
+                format!("{bytes} B")
+            };
+            fill_template(t("share.clipboard_sent"), &[desc])
+        }
         Ev::SenderTunnelReady { endpoint, .. } => fill_template(
             t("share.status.sender_tunnel_active"),
             &[endpoint.ip().to_string(), endpoint.port().to_string()],
@@ -1265,9 +1344,16 @@ pub struct MainWindow {
     modal_share_meta: String,
     modal_share_status: String,
     modal_share_copied: bool,
+    modal_share_qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    modal_share_skip_cache: bool,
+    modal_share_clipboard_sync: bool,
+    clipboard_listener_active: bool,
+    clipboard_echo_guard: crate::net_transfer::clipboard_portal::ClipboardEchoGuard,
     modal_input_text: String,
     /// Inline validation error shown inside the "enter share code" dialog.
     modal_input_error: String,
+    /// Last clipboard share code offered on focus so we never re-prompt for the same code.
+    last_sniffed_share_code: String,
     modal_speed_mb: u32,
     modal_focused_btn: usize,
     settings_async_status: std::sync::Arc<
@@ -1285,6 +1371,7 @@ pub struct MainWindow {
     /// A background thread is running the WAN NAT/tunnel discovery; ignore duplicate clicks.
     wan_session_pending: bool,
     wan_share_recv_cancel: Option<Arc<AtomicBool>>,
+    wan_share_recv_clip_tx: Option<std::sync::mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>,
     web_remote: Option<crate::net_transfer::web_remote::WebRemoteServer>,
     /// Latched render mode active for this process lifetime (switching in Settings prompts Restart).
     active_render_mode: Option<crate::platform::gpu_compute::ComputeMode>,
@@ -1301,6 +1388,10 @@ pub struct MainWindow {
     composer_open: bool,
     /// Dedicated connected-peer Drop File Area sub-page under LAN Transfer.
     lan_peer_drop_page_open: bool,
+    /// Cached Windows system dark-mode flag (refreshed on `WM_SETTINGCHANGE`/`WM_DISPLAYCHANGE`).
+    cached_system_dark: bool,
+    /// Prevents overlapping background drive enumerations during `WM_DEVICECHANGE` bursts.
+    drive_refresh_in_flight: Arc<AtomicBool>,
     /// Pure Direct2D SwapChain1 Settings view state (replaces 40+ Win32 child HWNDs).
     d2d_settings: crate::ui::settings_view::SettingsViewState,
     /// Single on-demand floating native EDIT shown only while actively typing in a D2D Settings text field.
@@ -1526,8 +1617,14 @@ impl MainWindow {
             modal_share_meta: String::new(),
             modal_share_status: String::new(),
             modal_share_copied: false,
+            modal_share_qr: None,
+            modal_share_skip_cache: false,
+            modal_share_clipboard_sync: false,
+            clipboard_listener_active: false,
+            clipboard_echo_guard: crate::net_transfer::clipboard_portal::ClipboardEchoGuard::new(),
             modal_input_text: String::new(),
             modal_input_error: String::new(),
+            last_sniffed_share_code: String::new(),
             modal_speed_mb: 0,
             modal_focused_btn: 0,
             settings_async_status: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1542,6 +1639,7 @@ impl MainWindow {
             wan_share_sender: None,
             wan_session_pending: false,
             wan_share_recv_cancel: None,
+            wan_share_recv_clip_tx: None,
             web_remote: None,
             active_render_mode: None,
             hud_pos: None,
@@ -1554,6 +1652,8 @@ impl MainWindow {
             queue_scroll: 0,
             composer_open: false,
             lan_peer_drop_page_open: false,
+            cached_system_dark: is_system_dark_mode(),
+            drive_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             d2d_settings: crate::ui::settings_view::SettingsViewState::default(),
             settings_inline_edit: HWND(std::ptr::null_mut()),
             composer_draft_entries: Vec::new(),
@@ -2823,7 +2923,17 @@ impl MainWindow {
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
             WM_DESTROY => {
+                if self.clipboard_listener_active {
+                    crate::net_transfer::clipboard_portal::unregister_clipboard_listener(hwnd);
+                    self.clipboard_listener_active = false;
+                }
                 self.on_destroy();
+                LRESULT(0)
+            }
+            0x031D /* WM_CLIPBOARDUPDATE */ => {
+                if self.modal_share_clipboard_sync {
+                    self.push_local_clipboard_to_wan_peer(false);
+                }
                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
@@ -3072,6 +3182,8 @@ impl MainWindow {
             WM_ACTIVATEAPP => {
                 if wparam.0 == 0 {
                     self.hide_tooltip();
+                } else {
+                    self.try_sniff_clipboard_share_code(true);
                 }
                 // SAFETY: forwards to the default window procedure.
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -3188,14 +3300,9 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_DEVICECHANGE_MSG => {
-                // Instant USB / external SSD plug & unplug detection
-                self.drives_cache = crate::platform::drives::enumerate_drives();
-                self.d2d_settings.drive_entries = self.drives_cache.clone();
-                if self.fluent_sidebar_tab == TAB_SETTINGS {
-                    self.d2d_settings
-                        .build_snapshot(self.layout.client, &self.settings);
-                }
-                self.invalidate();
+                // Instant USB / external SSD plug & unplug detection (async off UI thread so a
+                // stalled cloud/network filter driver can never freeze WndProc).
+                self.refresh_drive_cache();
                 LRESULT(1)
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
@@ -3464,6 +3571,11 @@ impl MainWindow {
                     let payload = unsafe { Box::from_raw(lparam.0 as *mut DriveRefreshPayload) };
                     self.drives_cache = payload.drives;
                     self.drive_free = payload.free;
+                    self.d2d_settings.drive_entries = self.drives_cache.clone();
+                    if self.fluent_sidebar_tab == TAB_SETTINGS {
+                        self.d2d_settings
+                            .build_snapshot(self.layout.client, &self.settings);
+                    }
                     self.invalidate();
                 }
                 LRESULT(0)
@@ -4348,7 +4460,9 @@ impl MainWindow {
                 let _ = self.settings.save();
             }
         }
+        self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
         self.invalidate();
     }
 
@@ -5946,52 +6060,37 @@ impl MainWindow {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut screen);
         }
-        apply_dark_menu_mode(self.is_dark());
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
+        let mut menu = crate::ui::fluent_menu::FluentMenu::new();
+        for (idx, d) in ready_drives.iter().enumerate() {
+            let letter = d.letter.to_ascii_uppercase();
+            let lbl = if d.label.is_empty() {
+                format!("{}:\\", letter)
+            } else {
+                format!("{}: ({})", letter, d.label)
             };
-            for (idx, d) in ready_drives.iter().enumerate() {
-                let letter = d.letter.to_ascii_uppercase();
-                let lbl = if d.label.is_empty() {
-                    format!("{}:\\", letter)
-                } else {
-                    format!("{}: ({})", letter, d.label)
-                };
-                let w = to_wide(&lbl);
-                let _ = AppendMenuW(menu, MF_STRING, idx + 1, PCWSTR::from_raw(w.as_ptr()));
-            }
-            if !ready_drives.is_empty() && !mounts.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            for (idx, (site, _)) in mounts.iter().enumerate() {
-                let name = if site.name.trim().is_empty() {
-                    site.host.as_str()
-                } else {
-                    site.name.as_str()
-                };
-                let lbl = format!("{} ({})", name, crate::ui::mounts::site_badge(&site.protocol));
-                let disabled =
-                    crate::core::remote::browse::pro_required_reason(site, self.is_pro()).is_some();
-                let flags = if disabled {
-                    MF_STRING | MF_GRAYED
-                } else {
-                    MF_STRING
-                };
-                let w = to_wide(&lbl);
-                let _ = AppendMenuW(menu, flags, 1000 + idx, PCWSTR::from_raw(w.as_ptr()));
-            }
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY,
-                screen.x,
-                screen.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            let id = cmd.0 as usize;
+            menu = menu
+                .item((idx + 1) as u32, lbl)
+                .icon(crate::ui::fluent_menu::MenuIcon::Drive);
+        }
+        if !ready_drives.is_empty() && !mounts.is_empty() {
+            menu = menu.separator();
+        }
+        for (idx, (site, _)) in mounts.iter().enumerate() {
+            let name = if site.name.trim().is_empty() {
+                site.host.as_str()
+            } else {
+                site.name.as_str()
+            };
+            let lbl = format!("{} ({})", name, crate::ui::mounts::site_badge(&site.protocol));
+            let disabled =
+                crate::core::remote::browse::pro_required_reason(site, self.is_pro()).is_some();
+            menu = menu
+                .item((1000 + idx) as u32, lbl)
+                .icon(crate::ui::fluent_menu::MenuIcon::Globe)
+                .enabled(!disabled);
+        }
+        if let Some(cmd) = menu.show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion) {
+            let id = cmd as usize;
             if id >= 1 && id <= ready_drives.len() {
                 let d = &ready_drives[id - 1];
                 let letter = d.letter.to_ascii_uppercase();
@@ -6300,7 +6399,7 @@ impl MainWindow {
                 size_text: format!("{} items", batch.sources.len()),
                 status: waiting_badge.to_owned(),
                 verified: false,
-                is_dir: path_utils::directory_exists(&first_path),
+                is_dir: batch.first_is_dir,
                 source_path: first_path,
             });
         }
@@ -6464,25 +6563,18 @@ impl MainWindow {
     /// disconnected network drive, so they must never run per frame from `build_ui_model`.
     fn refresh_drive_cache(&mut self) {
         if self.hwnd.is_invalid() {
-            self.drives_cache = crate::platform::drives::enumerate_drives();
-            self.drive_free.clear();
-            for drive in &self.drives_cache {
-                if !drive.ready {
-                    continue;
-                }
-                let root = format!("{}:\\", drive.letter);
-                if let Some(free) = crate::platform::disk_space::get_available_free_space(&root) {
-                    self.drive_free.insert(drive.letter, free);
-                }
-            }
+            return;
+        }
+        if self.drive_refresh_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         let hwnd_raw = self.hwnd.0 as isize;
+        let in_flight = Arc::clone(&self.drive_refresh_in_flight);
         std::thread::spawn(move || {
             let drives = crate::platform::drives::enumerate_drives();
             let mut free = HashMap::new();
             for drive in &drives {
-                if !drive.ready {
+                if !drive.ready || matches!(drive.kind, "Cloud" | "Network") {
                     continue;
                 }
                 let root = format!("{}:\\", drive.letter);
@@ -6490,6 +6582,7 @@ impl MainWindow {
                     free.insert(drive.letter, avail);
                 }
             }
+            in_flight.store(false, Ordering::Release);
             let payload = Box::new(DriveRefreshPayload { drives, free });
             let raw_ptr = Box::into_raw(payload);
             // SAFETY: hwnd_raw is the live main window; if PostMessageW fails, reclaim raw_ptr.
@@ -6563,6 +6656,7 @@ impl MainWindow {
 
     fn on_setting_change(&mut self) {
         self.hide_tooltip();
+        self.cached_system_dark = is_system_dark_mode();
         self.refresh_accessibility_settings();
         self.refresh_drive_cache();
         let dpi = query_window_dpi(self.hwnd);
@@ -7098,20 +7192,15 @@ impl MainWindow {
                 }
             }
             SettingsAction::ShellElevate => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let exe_w = to_wide(&exe.to_string_lossy());
-                    let verb_w = to_wide("runas");
-                    let args_w = to_wide("--settings");
-                    unsafe {
-                        let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                            self.hwnd,
-                            PCWSTR::from_raw(verb_w.as_ptr()),
-                            PCWSTR::from_raw(exe_w.as_ptr()),
-                            PCWSTR::from_raw(args_w.as_ptr()),
-                            PCWSTR::null(),
-                            SW_SHOWNORMAL,
-                        );
-                    }
+                if !crate::platform::security::is_process_elevated()
+                    && crate::platform::security::relaunch_elevated(&[
+                        "--tab",
+                        "settings",
+                        "--settings-page",
+                        "5",
+                    ])
+                {
+                    self.exit_application();
                 }
             }
             SettingsAction::ReopenWelcomeWizard => {
@@ -7247,9 +7336,11 @@ impl MainWindow {
                 self.invalidate();
             }
             SettingsAction::RefreshDrives => {
-                self.d2d_settings
-                    .refresh_system_info(self.settings.lan_tcp_port);
-                self.drives_cache = self.d2d_settings.drive_entries.clone();
+                self.refresh_drive_cache();
+                self.d2d_settings.refresh_system_info_from_cache(
+                    &self.drives_cache,
+                    &self.lan_ws.firewall,
+                );
                 self.d2d_settings
                     .build_snapshot(self.layout.client, &self.settings);
                 self.invalidate();
@@ -7360,8 +7451,11 @@ impl MainWindow {
             }
         }
         if show {
-            self.d2d_settings
-                .refresh_system_info(self.settings.lan_tcp_port);
+            self.d2d_settings.refresh_system_info_from_cache(
+                &self.drives_cache,
+                &self.lan_ws.firewall,
+            );
+            self.refresh_drive_cache();
             self.d2d_settings.page_enter_t = if self.reduced_motion { 1.0 } else { 0.0 };
             self.d2d_settings
                 .build_snapshot(self.layout.client, &self.settings);
@@ -9012,8 +9106,8 @@ impl MainWindow {
         }
         // SAFETY: GetTickCount64 has no preconditions.
         let now = unsafe { GetTickCount64() };
-        if self.running && now - self.last_tray_update_tick < 250 {
-            return; // coalesce the <=20 Hz progress stream
+        if self.running && now - self.last_tray_update_tick < 1000 {
+            return; // coalesce the progress stream to <= 1 Hz for Explorer tray IPC safety
         }
         self.last_tray_update_tick = now;
 
@@ -9058,10 +9152,48 @@ impl MainWindow {
         }
         if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
             self.hide_tooltip();
-            if let Some(command) = self
-                .tray
-                .show_context_menu(self.hwnd, self.running, self.paused)
-            {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+            let pause_lbl = if self.paused {
+                crate::ui::i18n::t("ui.resume")
+            } else {
+                crate::ui::i18n::t("ui.pause")
+            };
+            let chosen = FluentMenu::new()
+                .item(TrayMenuCommand::Open.as_u32(), "SuperCopy")
+                .icon(MenuIcon::Open)
+                .separator()
+                .item(TrayMenuCommand::PauseResume.as_u32(), pause_lbl)
+                .icon(if self.paused { MenuIcon::Play } else { MenuIcon::Pause })
+                .enabled(self.running)
+                .item(TrayMenuCommand::Cancel.as_u32(), crate::ui::i18n::t("ui.cancel"))
+                .icon(MenuIcon::Cancel)
+                .danger(true)
+                .enabled(self.running)
+                .separator()
+                .item(TrayMenuCommand::Settings.as_u32(), crate::ui::i18n::t("settings.title"))
+                .icon(MenuIcon::Settings)
+                .item(TrayMenuCommand::CheckUpdates.as_u32(), crate::ui::i18n::t("menu.help.check_updates"))
+                .icon(MenuIcon::Update)
+                .separator()
+                .item(TrayMenuCommand::Exit.as_u32(), crate::ui::i18n::t("menu.file.exit"))
+                .icon(MenuIcon::Exit)
+                .danger(true)
+                .show(self.hwnd, pt, self.is_dark(), self.dpi, self.reduced_motion);
+            let cmd = match chosen {
+                Some(1) => Some(TrayMenuCommand::Open),
+                Some(2) => Some(TrayMenuCommand::PauseResume),
+                Some(3) => Some(TrayMenuCommand::Cancel),
+                Some(4) => Some(TrayMenuCommand::Settings),
+                Some(5) => Some(TrayMenuCommand::Exit),
+                Some(6) => Some(TrayMenuCommand::CheckUpdates),
+                _ => None,
+            };
+            if let Some(command) = cmd {
                 self.on_tray_menu_command(command);
             }
         }
@@ -9730,9 +9862,11 @@ impl MainWindow {
         let hit = hit_test_layout(self, &self.layout.clone(), dip.x, dip.y);
 
         // Mouse input hides the keyboard focus ring; the clicked control becomes the focus target
-        // (contract 5.3). Disabled/hidden controls are not hit targets.
+        // (contract 5.3). Clicking empty background clears any previous focus target (e.g. SearchBox).
         self.focus_visible = false;
-        if hit.hit != UiHit::None && hit.hit != UiHit::List {
+        if hit.hit == UiHit::None {
+            self.focused = UiHit::None;
+        } else if hit.hit != UiHit::List {
             self.focused = hit.hit;
         }
         if hit.hit == UiHit::DestinationField {
@@ -9921,31 +10055,19 @@ impl MainWindow {
             if self.running {
                 return;
             }
-            unsafe {
-                let Ok(menu) = CreatePopupMenu() else {
-                    return;
-                };
-                let w_local = to_wide(crate::ui::i18n::tf("menu.ctx.browse_local_dest"));
-                let w_ftp = to_wide(crate::ui::i18n::tf("menu.ctx.browse_ftp_dest"));
-                let _ = AppendMenuW(menu, MF_STRING, MENU_CTX_BROWSE_LOCAL_DEST as usize, PCWSTR::from_raw(w_local.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, MENU_CTX_BROWSE_FTP_DEST as usize, PCWSTR::from_raw(w_ftp.as_ptr()));
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                    screen.x,
-                    screen.y,
-                    0,
-                    self.hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(menu);
-                match cmd.0 as u32 {
+            use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+            if let Some(cmd) = FluentMenu::new()
+                .item(MENU_CTX_BROWSE_LOCAL_DEST, crate::ui::i18n::tf("menu.ctx.browse_local_dest"))
+                .icon(MenuIcon::AddFolder)
+                .item(MENU_CTX_BROWSE_FTP_DEST, crate::ui::i18n::tf("menu.ctx.browse_ftp_dest"))
+                .icon(MenuIcon::Globe)
+                .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+            {
+                match cmd {
                     MENU_CTX_BROWSE_LOCAL_DEST => {
-                        self.browse_destination();
+                        let _ = self.browse_destination();
                     }
-                    MENU_CTX_BROWSE_FTP_DEST => {
-                        self.open_ftp_dialog(true);
-                    }
+                    MENU_CTX_BROWSE_FTP_DEST => self.open_ftp_dialog(true),
                     _ => {}
                 }
             }
@@ -10009,61 +10131,52 @@ impl MainWindow {
                     None
                 };
                 if let Some(col_id) = clicked_col {
-                    apply_dark_menu_mode(self.is_dark());
                     let pos = self
                         .settings
                         .browser_column_order
                         .iter()
                         .position(|&c| c == col_id)
                         .unwrap_or(0);
-                    unsafe {
-                        if let Ok(menu) = CreatePopupMenu() {
-                            let append = |id: u32, key: &'static str, enabled: bool| {
-                                let w = to_wide(crate::ui::i18n::tf(key));
-                                let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(w.as_ptr()));
-                            };
-                            append(9101, "browser.col.move_left", pos > 0);
-                            append(9102, "browser.col.move_right", pos < 2);
-                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                            append(9103, "browser.col.reset", self.settings.browser_column_order != [0, 1, 2]);
-                            let cmd = TrackPopupMenu(
-                                menu,
-                                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                screen.x,
-                                screen.y,
-                                0,
-                                self.hwnd,
-                                None,
-                            );
-                            let _ = DestroyMenu(menu);
-                            match cmd.0 as u32 {
-                                9101 if pos > 0 => {
-                                    self.settings.browser_column_order.swap(pos, pos - 1);
-                                    if !self.self_test_mode {
-                                        let _ = self.settings.save();
-                                    }
-                                    self.compute_layout_internal();
-                                    self.invalidate();
+                    use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+                    if let Some(cmd) = FluentMenu::new()
+                        .item(9101, crate::ui::i18n::tf("browser.col.move_left"))
+                        .icon(MenuIcon::MoveLeft)
+                        .enabled(pos > 0)
+                        .item(9102, crate::ui::i18n::tf("browser.col.move_right"))
+                        .icon(MenuIcon::MoveRight)
+                        .enabled(pos < 2)
+                        .separator()
+                        .item(9103, crate::ui::i18n::tf("browser.col.reset"))
+                        .icon(MenuIcon::Reset)
+                        .enabled(self.settings.browser_column_order != [0, 1, 2])
+                        .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                    {
+                        match cmd {
+                            9101 if pos > 0 => {
+                                self.settings.browser_column_order.swap(pos, pos - 1);
+                                if !self.self_test_mode {
+                                    let _ = self.settings.save();
                                 }
-                                9102 if pos < 2 => {
-                                    self.settings.browser_column_order.swap(pos, pos + 1);
-                                    if !self.self_test_mode {
-                                        let _ = self.settings.save();
-                                    }
-                                    self.compute_layout_internal();
-                                    self.invalidate();
-                                }
-                                9103 => {
-                                    self.settings.browser_column_order = [0, 1, 2];
-                                    if !self.self_test_mode {
-                                        let _ = self.settings.save();
-                                    }
-                                    self.compute_layout_internal();
-                                    self.invalidate();
-                                }
-                                _ => {}
+                                self.compute_layout_internal();
+                                self.invalidate();
                             }
+                            9102 if pos < 2 => {
+                                self.settings.browser_column_order.swap(pos, pos + 1);
+                                if !self.self_test_mode {
+                                    let _ = self.settings.save();
+                                }
+                                self.compute_layout_internal();
+                                self.invalidate();
+                            }
+                            9103 => {
+                                self.settings.browser_column_order = [0, 1, 2];
+                                if !self.self_test_mode {
+                                    let _ = self.settings.save();
+                                }
+                                self.compute_layout_internal();
+                                self.invalidate();
+                            }
+                            _ => {}
                         }
                     }
                     return;
@@ -10076,51 +10189,89 @@ impl MainWindow {
                         Some(crate::ui::mounts::BrowserSource::Mount { site, .. })
                         if crate::core::remote::browse::pro_required_reason(site, self.is_pro()).is_some()
                     );
-                apply_dark_menu_mode(self.is_dark());
-                unsafe {
-                    let Ok(menu) = CreatePopupMenu() else {
-                        return;
-                    };
-                    let append = |id: u32, key: &'static str, enabled: bool| {
-                        let w = to_wide(crate::ui::i18n::tf(key));
-                        let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                        let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(w.as_ptr()));
-                    };
+                {
+                    use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
                     let is_local_pane = matches!(
                         &self.browser_panes[p].source,
                         Some(crate::ui::mounts::BrowserSource::Local { .. })
                     );
+                    let mut menu = FluentMenu::new();
                     if is_local_pane && has_sel {
-                        append(MENU_BROWSER_OPEN, "browser.ctx.open", true);
-                        append(MENU_BROWSER_OPEN_EXPLORER, "browser.ctx.open_explorer", true);
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                        menu = menu
+                            .item(MENU_BROWSER_OPEN, crate::ui::i18n::tf("browser.ctx.open"))
+                            .icon(MenuIcon::Open)
+                            .item(
+                                MENU_BROWSER_OPEN_EXPLORER,
+                                crate::ui::i18n::tf("browser.ctx.open_explorer"),
+                            )
+                            .icon(MenuIcon::Explorer)
+                            .separator();
                     }
-                    append(MENU_BROWSER_ADD_TRANSFER, "browser.ctx.add_transfer", has_sel || has_path);
-                    append(MENU_BROWSER_SET_DEST, "browser.ctx.set_dest", has_path);
+                    menu = menu
+                        .item(
+                            MENU_BROWSER_ADD_TRANSFER,
+                            crate::ui::i18n::tf("browser.ctx.add_transfer"),
+                        )
+                        .icon(MenuIcon::AddFile)
+                        .enabled(has_sel || has_path)
+                        .item(
+                            MENU_BROWSER_SET_DEST,
+                            crate::ui::i18n::tf("browser.ctx.set_dest"),
+                        )
+                        .icon(MenuIcon::AddFolder)
+                        .enabled(has_path);
                     if self.browser_dual_pane {
-                        append(MENU_BROWSER_COPY_OTHER, "browser.ctx.copy_other", has_sel && can_other);
-                        append(MENU_BROWSER_MOVE_OTHER, "browser.ctx.move_other", has_sel && can_other);
+                        menu = menu
+                            .item(
+                                MENU_BROWSER_COPY_OTHER,
+                                crate::ui::i18n::tf("browser.ctx.copy_other"),
+                            )
+                            .icon(MenuIcon::Copy)
+                            .enabled(has_sel && can_other)
+                            .item(
+                                MENU_BROWSER_MOVE_OTHER,
+                                crate::ui::i18n::tf("browser.ctx.move_other"),
+                            )
+                            .icon(MenuIcon::MoveRight)
+                            .enabled(has_sel && can_other);
                     }
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    append(MENU_BROWSER_NEW_FOLDER, "browser.ctx.new_folder", has_path);
-                    append(MENU_BROWSER_RENAME, "browser.ctx.rename", has_sel);
-                    append(MENU_BROWSER_DELETE, "browser.ctx.delete", has_sel);
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    append(MENU_BROWSER_COPY_PATH, "browser.ctx.copy_path", has_sel || has_path);
-                    append(MENU_BROWSER_REFRESH, "browser.ctx.refresh", !loading);
-                    append(MENU_BROWSER_SELECT_ALL, "browser.ctx.select_all", has_entries);
+                    menu = menu
+                        .separator()
+                        .item(
+                            MENU_BROWSER_NEW_FOLDER,
+                            crate::ui::i18n::tf("browser.ctx.new_folder"),
+                        )
+                        .icon(MenuIcon::AddFolder)
+                        .enabled(has_path)
+                        .item(MENU_BROWSER_RENAME, crate::ui::i18n::tf("browser.ctx.rename"))
+                        .icon(MenuIcon::Rename)
+                        .enabled(has_sel)
+                        .item(MENU_BROWSER_DELETE, crate::ui::i18n::tf("browser.ctx.delete"))
+                        .icon(MenuIcon::Trash)
+                        .danger(true)
+                        .enabled(has_sel)
+                        .separator()
+                        .item(
+                            MENU_BROWSER_COPY_PATH,
+                            crate::ui::i18n::tf("browser.ctx.copy_path"),
+                        )
+                        .icon(MenuIcon::Copy)
+                        .enabled(has_sel || has_path)
+                        .item(MENU_BROWSER_REFRESH, crate::ui::i18n::tf("browser.ctx.refresh"))
+                        .icon(MenuIcon::Refresh)
+                        .enabled(!loading)
+                        .item(
+                            MENU_BROWSER_SELECT_ALL,
+                            crate::ui::i18n::tf("browser.ctx.select_all"),
+                        )
+                        .icon(MenuIcon::CheckAll)
+                        .enabled(has_entries);
 
-                    let cmd = TrackPopupMenu(
-                        menu,
-                        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                        screen.x,
-                        screen.y,
-                        0,
-                        self.hwnd,
-                        None,
-                    );
-                    let _ = DestroyMenu(menu);
-                    match cmd.0 as u32 {
+                    let cmd = menu
+                        .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                        .unwrap_or(0);
+                    unsafe {
+                    match cmd {
                         MENU_BROWSER_OPEN => {
                             let sel_entry = self.selected_entries_in_pane(p).into_iter().next();
                             if let Some(entry) = sel_entry {
@@ -10175,6 +10326,7 @@ impl MainWindow {
                         }
                         _ => {}
                     }
+                    }
                 }
                 return;
             }
@@ -10183,65 +10335,66 @@ impl MainWindow {
         // Dedicated History page context menu; never show Transfers queue menu on History/Sites/LAN/Settings
         if !self.composer_open && self.fluent_sidebar_tab == TAB_HISTORY {
             if !self.history_rows.is_empty() {
-                apply_dark_menu_mode(self.is_dark());
-                unsafe {
-                    if let Ok(menu) = CreatePopupMenu() {
-                        let append = |id: u32, key: &'static str, enabled: bool| {
-                            let w = to_wide(crate::ui::i18n::tf(key));
-                            let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                            let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(w.as_ptr()));
-                        };
-                        let card = self.layout.fluent_empty_zone;
-                        let row_h = theme::K_FLUENT_QUEUE_ROW_HEIGHT;
-                        if theme::contains(card, dip.x, dip.y) {
-                            let rel_y = dip.y - (card.top + 8.0);
-                            if rel_y >= 0.0 {
-                                let idx = (rel_y / row_h).floor() as usize;
-                                if idx < self.history_rows.len() {
-                                    self.selected_history_row = idx as i32;
-                                    self.invalidate();
-                                }
-                            }
+                let card = self.layout.fluent_empty_zone;
+                let row_h = theme::K_FLUENT_QUEUE_ROW_HEIGHT;
+                if theme::contains(card, dip.x, dip.y) {
+                    let rel_y = dip.y - (card.top + 8.0);
+                    if rel_y >= 0.0 {
+                        let idx = (rel_y / row_h).floor() as usize;
+                        if idx < self.history_rows.len() {
+                            self.selected_history_row = idx as i32;
+                            self.invalidate();
                         }
-                        let row_idx = if self.selected_history_row >= 0
-                            && (self.selected_history_row as usize) < self.history_rows.len()
-                        {
-                            self.selected_history_row as usize
-                        } else {
-                            0
-                        };
-                        let first = self.history_rows.get(row_idx).cloned();
-                        let has_local = first
-                            .as_ref()
-                            .map(|r| !r.target_path.is_empty() || !path_utils::is_remote_url(&r.detail))
-                            .unwrap_or(false);
-                        const MENU_HISTORY_COPY_DEST: u32 = 49104;
-                        const MENU_HISTORY_REMOVE_SEL: u32 = 49105;
-                        const MENU_HISTORY_CLEAR_DONE: u32 = 49106;
-                        const MENU_HISTORY_CLEAR_FAIL: u32 = 49107;
-                        let has_dest = first
-                            .as_ref()
-                            .map(|r| !r.target_path.trim().is_empty())
-                            .unwrap_or(false);
-                        append(MENU_HISTORY_REVEAL, "history.ctx.reveal", has_local);
-                        append(MENU_HISTORY_COPY_SRC, "history.ctx.copy_src", first.is_some());
-                        append(MENU_HISTORY_COPY_DEST, "history.ctx.copy_dest", has_dest);
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                        append(MENU_HISTORY_REMOVE_SEL, "history.ctx.remove_selected", first.is_some());
-                        append(MENU_HISTORY_CLEAR_DONE, "history.ctx.clear_completed", true);
-                        append(MENU_HISTORY_CLEAR_FAIL, "history.ctx.clear_failed", true);
-                        append(MENU_HISTORY_CLEAR, "history.ctx.clear", true);
-                        let cmd = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                            screen.x,
-                            screen.y,
-                            0,
-                            self.hwnd,
-                            None,
-                        );
-                        let _ = DestroyMenu(menu);
-                        match cmd.0 as u32 {
+                    }
+                }
+                let row_idx = if self.selected_history_row >= 0
+                    && (self.selected_history_row as usize) < self.history_rows.len()
+                {
+                    self.selected_history_row as usize
+                } else {
+                    0
+                };
+                let first = self.history_rows.get(row_idx).cloned();
+                let has_local = first
+                    .as_ref()
+                    .map(|r| !r.target_path.is_empty() || !path_utils::is_remote_url(&r.detail))
+                    .unwrap_or(false);
+                const MENU_HISTORY_COPY_DEST: u32 = 49104;
+                const MENU_HISTORY_REMOVE_SEL: u32 = 49105;
+                const MENU_HISTORY_CLEAR_DONE: u32 = 49106;
+                const MENU_HISTORY_CLEAR_FAIL: u32 = 49107;
+                let has_dest = first
+                    .as_ref()
+                    .map(|r| !r.target_path.trim().is_empty())
+                    .unwrap_or(false);
+                use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+                let cmd = FluentMenu::new()
+                    .item(MENU_HISTORY_REVEAL, crate::ui::i18n::tf("history.ctx.reveal"))
+                    .icon(MenuIcon::Explorer)
+                    .enabled(has_local)
+                    .item(MENU_HISTORY_COPY_SRC, crate::ui::i18n::tf("history.ctx.copy_src"))
+                    .icon(MenuIcon::Copy)
+                    .enabled(first.is_some())
+                    .item(MENU_HISTORY_COPY_DEST, crate::ui::i18n::tf("history.ctx.copy_dest"))
+                    .icon(MenuIcon::Copy)
+                    .enabled(has_dest)
+                    .separator()
+                    .item(MENU_HISTORY_REMOVE_SEL, crate::ui::i18n::tf("history.ctx.remove_selected"))
+                    .icon(MenuIcon::Remove)
+                    .danger(true)
+                    .enabled(first.is_some())
+                    .item(MENU_HISTORY_CLEAR_DONE, crate::ui::i18n::tf("history.ctx.clear_completed"))
+                    .icon(MenuIcon::Clear)
+                    .item(MENU_HISTORY_CLEAR_FAIL, crate::ui::i18n::tf("history.ctx.clear_failed"))
+                    .icon(MenuIcon::Clear)
+                    .item(MENU_HISTORY_CLEAR, crate::ui::i18n::tf("history.ctx.clear"))
+                    .icon(MenuIcon::Trash)
+                    .danger(true)
+                    .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                    .unwrap_or(0);
+                {
+                    {
+                        match cmd {
                             MENU_HISTORY_REVEAL => {
                                 self.open_history_row_in_explorer(row_idx);
                             }
@@ -10309,26 +10462,15 @@ impl MainWindow {
                     .ok()
                     .and_then(|i| self.lan_ws.peers.get(i))
                     .cloned();
-                unsafe {
-                    if let Ok(menu) = CreatePopupMenu() {
-                        let copy_ip = to_wide(crate::ui::i18n::tf("menu.ctx.copy_peer_ip"));
-                        let flags = if sel_peer.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
-                        let _ = AppendMenuW(menu, flags, 40755, PCWSTR::from_raw(copy_ip.as_ptr()));
-                        let cmd = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                            screen.x,
-                            screen.y,
-                            0,
-                            self.hwnd,
-                            None,
-                        );
-                        let _ = DestroyMenu(menu);
-                        if cmd.0 as u32 == 40755 {
-                            if let Some(p) = sel_peer {
-                                copy_text_to_clipboard(self.hwnd, &format!("{}:{}", p.ip, p.tcp_port));
-                            }
-                        }
+                use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+                if let Some(40755) = FluentMenu::new()
+                    .item(40755, crate::ui::i18n::tf("menu.ctx.copy_peer_ip"))
+                    .icon(MenuIcon::Copy)
+                    .enabled(sel_peer.is_some())
+                    .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                {
+                    if let Some(p) = sel_peer {
+                        copy_text_to_clipboard(self.hwnd, &format!("{}:{}", p.ip, p.tcp_port));
                     }
                 }
                 return;
@@ -10337,57 +10479,45 @@ impl MainWindow {
                 && !theme::is_empty(self.layout.lan_send_card)
                 && theme::contains(self.layout.lan_send_card, dip.x, dip.y)
             {
-                unsafe {
-                    if let Ok(menu) = CreatePopupMenu() {
-                        let add_f = to_wide(crate::ui::i18n::t("menu.file.add_files"));
-                        let add_d = to_wide(crate::ui::i18n::t("menu.file.add_folder"));
-                        let clr_l = to_wide(crate::ui::i18n::t("menu.file.clear_list"));
-                        let _ = AppendMenuW(menu, MF_STRING, 40750, PCWSTR::from_raw(add_f.as_ptr()));
-                        let _ = AppendMenuW(menu, MF_STRING, 40751, PCWSTR::from_raw(add_d.as_ptr()));
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                        let clr_flags = if self.lan_ws.queued_paths.is_empty() {
-                            MF_STRING | MF_GRAYED
-                        } else {
-                            MF_STRING
-                        };
-                        let _ = AppendMenuW(menu, clr_flags, 40752, PCWSTR::from_raw(clr_l.as_ptr()));
-                        let cmd = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                            screen.x,
-                            screen.y,
-                            0,
-                            self.hwnd,
-                            None,
-                        );
-                        let _ = DestroyMenu(menu);
-                        match cmd.0 as u32 {
-                            40750 => {
-                                let picked = dialogs::browse_for_files(self.hwnd);
-                                for p in picked {
-                                    let pb = std::path::PathBuf::from(p);
-                                    if !self.lan_ws.queued_paths.contains(&pb) {
-                                        self.lan_ws.queued_paths.push(pb);
-                                    }
+                use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+                if let Some(cmd) = FluentMenu::new()
+                    .item(40750, crate::ui::i18n::t("menu.file.add_files"))
+                    .icon(MenuIcon::AddFile)
+                    .item(40751, crate::ui::i18n::t("menu.file.add_folder"))
+                    .icon(MenuIcon::AddFolder)
+                    .separator()
+                    .item(40752, crate::ui::i18n::t("menu.file.clear_list"))
+                    .icon(MenuIcon::Clear)
+                    .danger(true)
+                    .enabled(!self.lan_ws.queued_paths.is_empty())
+                    .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                {
+                    match cmd {
+                        40750 => {
+                            let picked = dialogs::browse_for_files(self.hwnd);
+                            for p in picked {
+                                let pb = std::path::PathBuf::from(p);
+                                if !self.lan_ws.queued_paths.contains(&pb) {
+                                    self.lan_ws.queued_paths.push(pb);
                                 }
-                                self.invalidate();
                             }
-                            40751 => {
-                                let picked = dialogs::browse_for_folders(self.hwnd);
-                                for p in picked {
-                                    let pb = std::path::PathBuf::from(p);
-                                    if !self.lan_ws.queued_paths.contains(&pb) {
-                                        self.lan_ws.queued_paths.push(pb);
-                                    }
-                                }
-                                self.invalidate();
-                            }
-                            40752 => {
-                                self.lan_ws.queued_paths.clear();
-                                self.invalidate();
-                            }
-                            _ => {}
+                            self.invalidate();
                         }
+                        40751 => {
+                            let picked = dialogs::browse_for_folders(self.hwnd);
+                            for p in picked {
+                                let pb = std::path::PathBuf::from(p);
+                                if !self.lan_ws.queued_paths.contains(&pb) {
+                                    self.lan_ws.queued_paths.push(pb);
+                                }
+                            }
+                            self.invalidate();
+                        }
+                        40752 => {
+                            self.lan_ws.queued_paths.clear();
+                            self.invalidate();
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -10422,60 +10552,35 @@ impl MainWindow {
                 .map(|e| !path_utils::is_remote_url(&e.path))
                 .unwrap_or(false);
 
-            unsafe {
-                let Ok(menu) = CreatePopupMenu() else {
-                    return;
-                };
-                let add_f = to_wide(crate::ui::i18n::t("menu.file.add_files"));
-                let add_d = to_wide(crate::ui::i18n::t("menu.file.add_folder"));
-                let add_ftp = to_wide(crate::ui::i18n::tf("menu.ctx.add_ftp_src"));
-                let open_exp = to_wide(crate::ui::i18n::tf("menu.ctx.reveal_explorer"));
-                let copy_p = to_wide(crate::ui::i18n::tf("menu.ctx.copy_path"));
-                let rem_s = to_wide(crate::ui::i18n::tf("menu.ctx.remove_selected"));
-                let clr_a = to_wide(crate::ui::i18n::t("menu.file.clear_list"));
-
-                let f_edit = if can_edit { MF_STRING } else { MF_STRING | MF_GRAYED };
-                let _ = AppendMenuW(menu, f_edit, MENU_FILE_ADD_FILES as usize, PCWSTR::from_raw(add_f.as_ptr()));
-                let _ = AppendMenuW(menu, f_edit, MENU_FILE_ADD_FOLDER as usize, PCWSTR::from_raw(add_d.as_ptr()));
-                let _ = AppendMenuW(menu, f_edit, MENU_FILE_ADD_FTP as usize, PCWSTR::from_raw(add_ftp.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    menu,
-                    if any_selected && selected_local { MF_STRING } else { MF_STRING | MF_GRAYED },
-                    MENU_CTX_OPEN_EXPLORER as usize,
-                    PCWSTR::from_raw(open_exp.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    if has_entries { MF_STRING } else { MF_STRING | MF_GRAYED },
-                    MENU_CTX_COPY_PATH as usize,
-                    PCWSTR::from_raw(copy_p.as_ptr()),
-                );
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    menu,
-                    if can_edit && any_selected { MF_STRING } else { MF_STRING | MF_GRAYED },
-                    MENU_FILE_REMOVE as usize,
-                    PCWSTR::from_raw(rem_s.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    if can_edit && has_entries { MF_STRING } else { MF_STRING | MF_GRAYED },
-                    MENU_FILE_CLEAR as usize,
-                    PCWSTR::from_raw(clr_a.as_ptr()),
-                );
-
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                    screen.x,
-                    screen.y,
-                    0,
-                    self.hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(menu);
-                let cmd_id = cmd.0 as u32;
+            use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+            if let Some(cmd_id) = FluentMenu::new()
+                .item(MENU_FILE_ADD_FILES, crate::ui::i18n::t("menu.file.add_files"))
+                .icon(MenuIcon::AddFile)
+                .enabled(can_edit)
+                .item(MENU_FILE_ADD_FOLDER, crate::ui::i18n::t("menu.file.add_folder"))
+                .icon(MenuIcon::AddFolder)
+                .enabled(can_edit)
+                .item(MENU_FILE_ADD_FTP, crate::ui::i18n::tf("menu.ctx.add_ftp_src"))
+                .icon(MenuIcon::Globe)
+                .enabled(can_edit)
+                .separator()
+                .item(MENU_CTX_OPEN_EXPLORER, crate::ui::i18n::tf("menu.ctx.reveal_explorer"))
+                .icon(MenuIcon::Explorer)
+                .enabled(any_selected && selected_local)
+                .item(MENU_CTX_COPY_PATH, crate::ui::i18n::tf("menu.ctx.copy_path"))
+                .icon(MenuIcon::Copy)
+                .enabled(has_entries)
+                .separator()
+                .item(MENU_FILE_REMOVE, crate::ui::i18n::tf("menu.ctx.remove_selected"))
+                .icon(MenuIcon::Remove)
+                .danger(true)
+                .enabled(can_edit && any_selected)
+                .item(MENU_FILE_CLEAR, crate::ui::i18n::t("menu.file.clear_list"))
+                .icon(MenuIcon::Clear)
+                .danger(true)
+                .enabled(can_edit && has_entries)
+                .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+            {
                 match cmd_id {
                     MENU_CTX_OPEN_EXPLORER => {
                         if let Some(entry) = self.entries.iter().find(|e| e.selected) {
@@ -11351,6 +11456,11 @@ impl MainWindow {
                 unsafe {
                     let _ = SetFocus(self.hwnd);
                 }
+                return;
+            }
+            // Global Ctrl+Shift+V pushes local clipboard (text / lossless PNG screenshot) over active v3 share session
+            if shift && raw_key == 'V' as u32 {
+                self.push_local_clipboard_to_wan_peer(true);
                 return;
             }
             // Global Ctrl+K quick-focus top Search / Command box
@@ -12947,8 +13057,11 @@ impl MainWindow {
     }
 
     fn update_workspace_edits_position(&mut self) {
+        let modal_open = self.modal_kind != crate::ui::renderer::FluentModalKind::None;
         let in_sites = !self.startup_preparing
             && !self.composer_open
+            && !modal_open
+            && !self.onboarding_open
             && self.fluent_sidebar_tab == TAB_REMOTE_SITES;
         let vis = crate::ui::remote_protocol_ui::ProtocolFieldVisibility::for_protocol(
             &self.site_ws.draft.protocol,
@@ -12998,9 +13111,15 @@ impl MainWindow {
             tab1,
             self.layout.site_field_keepalive_secs,
         );
-        let in_lan = !self.startup_preparing
-            && !self.composer_open
-            && self.fluent_sidebar_tab == TAB_LAN_TRANSFER;
+        let in_lan = lan_manual_ip_edit_visible(
+            self.startup_preparing,
+            self.composer_open,
+            modal_open,
+            self.onboarding_open,
+            self.fluent_sidebar_tab,
+            self.lan_peer_drop_page_open,
+            self.lan_ws.p2p_live,
+        );
         self.position_or_hide_edit(
             self.lan_ws.manual_ip_edit,
             in_lan,
@@ -13471,14 +13590,9 @@ impl MainWindow {
         if self.hwnd.is_invalid() || options.is_empty() {
             return None;
         }
-        apply_dark_menu_mode(self.is_dark());
-        let menu = unsafe { CreatePopupMenu() }.ok()?;
+        let mut menu = crate::ui::fluent_menu::FluentMenu::new();
         for (idx, label) in options.iter().enumerate() {
-            let wide = to_wide(label);
-            let flags = MF_STRING | if idx == current { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
-            unsafe {
-                let _ = AppendMenuW(menu, flags, idx + 1, PCWSTR::from_raw(wide.as_ptr()));
-            }
+            menu = menu.item((idx + 1) as u32, *label).checked(idx == current);
         }
         let mut pt = POINT {
             x: theme::px(anchor.left, self.dpi),
@@ -13487,25 +13601,8 @@ impl MainWindow {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
-        let cmd = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            )
-        };
-        unsafe {
-            let _ = DestroyMenu(menu);
-        }
-        if cmd.0 > 0 {
-            Some((cmd.0 as usize) - 1)
-        } else {
-            None
-        }
+        menu.show(self.hwnd, pt, self.is_dark(), self.dpi, self.reduced_motion)
+            .and_then(|cmd| cmd.checked_sub(1).map(|i| i as usize))
     }
 
 
@@ -13996,6 +14093,13 @@ impl MainWindow {
                         continue;
                     }
                     let is_error = event.is_error();
+                    if let Ev::ClipboardReceived { payload } = &event {
+                        self.clipboard_echo_guard.mark_remote_applied(payload);
+                        let _ = crate::net_transfer::clipboard_portal::apply_clipboard_payload(
+                            self.hwnd,
+                            payload,
+                        );
+                    }
                     let text = share_event_text(&event);
                     crate::platform::console::log_event("P2P-SHARE", &text);
                     if let Ev::SenderTunnelReady { endpoint, share_code } = &event {
@@ -14004,10 +14108,18 @@ impl MainWindow {
                         self.modal_share_code = share_code.clone();
                         self.modal_share_copied = false;
                         self.modal_share_meta = format!(
-                            "TCP · WAN {}:{} · TUNNEL ✓",
+                            "TCP · E2EE · WAN {}:{} · TUNNEL ✓",
                             endpoint.ip(),
                             endpoint.port()
                         );
+                        if let Some(url) = self
+                            .wan_share_sender
+                            .as_ref()
+                            .and_then(|h| h.browser_download_url())
+                        {
+                            self.modal_share_qr =
+                                crate::net_transfer::http_fallback::encode_qr_code(&url).ok();
+                        }
                     }
                     if matches!(event, Ev::Stopped | Ev::Failed { .. })
                         && self.wan_share_sender.is_none()
@@ -14070,6 +14182,7 @@ impl MainWindow {
                                 self.lan_ws.transfer_speed_text.clear();
                                 self.lan_ws.transfer_eta_text.clear();
                             }
+                            self.update_workspace_edits_position();
                         }
                         Ev::ReceivingFile { name, .. } => {
                             self.lan_ws.transfer_active = true;
@@ -14535,7 +14648,9 @@ impl MainWindow {
             }
             let _ = SetFocus(self.hwnd);
         }
+        self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
         self.invalidate();
     }
 
@@ -14697,6 +14812,10 @@ impl MainWindow {
         }
         self.modal_share_status = status;
         self.modal_share_copied = false;
+        self.modal_share_qr = handle
+            .browser_download_url()
+            .and_then(|url| crate::net_transfer::http_fallback::encode_qr_code(&url).ok());
+        handle.set_skip_build_caches(self.modal_share_skip_cache);
         self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
             crate::ui::i18n::tf("lan.wan.opened"),
             &[&code],
@@ -14711,8 +14830,89 @@ impl MainWindow {
     }
 
 
+    /// Checks the Windows clipboard for a valid `COPY-XXXX-...` share code (ignoring our own
+    /// active share code and previously offered codes). When `open_modal_if_found` is `true`,
+    /// opens the Fluent Share Code Enter modal pre-filled so the user can connect in one click.
+    fn try_sniff_clipboard_share_code(&mut self, open_modal_if_found: bool) {
+        use crate::net_transfer::share_code::detect_share_code_in_text;
+        use crate::ui::renderer::FluentModalKind;
+        if open_modal_if_found
+            && (self.modal_kind != FluentModalKind::None
+                || self.onboarding_open
+                || self.lan_ws.share_recv_active
+                || self.lan_ws.transfer_active)
+        {
+            return;
+        }
+        let Some(clip) = read_text_from_clipboard(self.hwnd) else {
+            return;
+        };
+        let Some(code) = detect_share_code_in_text(&clip) else {
+            return;
+        };
+        // Never self-prompt for the share code we are currently hosting ourselves.
+        if !self.modal_share_code.is_empty() && self.modal_share_code.eq_ignore_ascii_case(&code) {
+            return;
+        }
+        if open_modal_if_found {
+            if self.last_sniffed_share_code.eq_ignore_ascii_case(&code) {
+                return;
+            }
+            self.last_sniffed_share_code = code.clone();
+            self.modal_input_text = code;
+            self.modal_input_error.clear();
+            self.open_fluent_modal(FluentModalKind::ShareCodeEnter);
+        } else {
+            self.last_sniffed_share_code = code.clone();
+            self.modal_input_text = code;
+        }
+    }
+
+    fn toggle_clipboard_portal_sync(&mut self, enabled: bool) {
+        self.modal_share_clipboard_sync = enabled;
+        if enabled && !self.clipboard_listener_active {
+            self.clipboard_listener_active =
+                crate::net_transfer::clipboard_portal::register_clipboard_listener(self.hwnd);
+        } else if !enabled && self.clipboard_listener_active {
+            crate::net_transfer::clipboard_portal::unregister_clipboard_listener(self.hwnd);
+            self.clipboard_listener_active = false;
+        }
+    }
+
+    fn push_local_clipboard_to_wan_peer(&mut self, manual_trigger: bool) {
+        let has_sender = self
+            .wan_share_sender
+            .as_ref()
+            .map(|h| h.is_e2ee())
+            .unwrap_or(false);
+        let has_recv = self.wan_share_recv_clip_tx.is_some();
+        if !has_sender && !has_recv {
+            return;
+        }
+        let Ok(Some(payload)) =
+            crate::net_transfer::clipboard_portal::capture_clipboard_payload(self.hwnd)
+        else {
+            return;
+        };
+        if !manual_trigger && !self.clipboard_echo_guard.should_send_local(&payload) {
+            return;
+        }
+        if has_sender {
+            if let Some(h) = &self.wan_share_sender {
+                let _ = h.send_clipboard(payload.clone());
+            }
+        }
+        if let Some(tx) = &self.wan_share_recv_clip_tx {
+            if tx.send(payload).is_err() {
+                self.wan_share_recv_clip_tx = None;
+            }
+        }
+    }
+
     fn start_persistent_receive_share_code(&mut self, code: String) {
-        use crate::net_transfer::share_code::{decode_share_code, receive_via_share_code_persistent};
+        use crate::net_transfer::share_code::{
+            decode_share_code, receive_via_share_code_persistent_with_clipboard,
+        };
         use crate::net_transfer::udp_transport::LanTransferConfig;
         use crate::ui::i18n::t;
 
@@ -14754,7 +14954,9 @@ impl MainWindow {
             .any(|ep| crate::net_transfer::discovery::is_public_ipv4(*ep.ip()));
         let cfg = LanTransferConfig::from_settings(&self.settings);
         let cancel = Arc::new(AtomicBool::new(false));
+        let (clip_tx, clip_rx) = std::sync::mpsc::channel();
         self.wan_share_recv_cancel = Some(Arc::clone(&cancel));
+        self.wan_share_recv_clip_tx = Some(clip_tx);
         self.lan_ws.share_recv_active = true;
         self.lan_ws.transfer_status_text = if has_public {
             fill_template(t("share.status.connecting"), &["1".to_string()])
@@ -14769,14 +14971,21 @@ impl MainWindow {
 
         let sink = self.lan_ws.service.as_ref().map(|s| s.event_sink());
         std::thread::spawn(move || {
-            let result = receive_via_share_code_persistent(&trimmed, &dest_dir, cfg, cancel, move |event| {
-                match &sink {
-                    Some(sink) => sink.share_code_event(event),
-                    None => {
-                        crate::platform::console::log_event("P2P-SHARE", &format!("{event:?}"))
+            let result = receive_via_share_code_persistent_with_clipboard(
+                &trimmed,
+                &dest_dir,
+                cfg,
+                cancel,
+                Some(clip_rx),
+                move |event| {
+                    match &sink {
+                        Some(sink) => sink.share_code_event(event),
+                        None => {
+                            crate::platform::console::log_event("P2P-SHARE", &format!("{event:?}"))
+                        }
                     }
-                }
-            });
+                },
+            );
             if let Err(e) = result {
                 crate::platform::console::log_event("P2P-SHARE-ERROR", &e);
             }
@@ -14994,6 +15203,16 @@ impl MainWindow {
                     self.modal_share_status =
                         crate::ui::i18n::t("share.disconnect_peer").to_string();
                     self.invalidate();
+                } else if theme::contains(presets[2], x, y) {
+                    self.modal_share_skip_cache = !self.modal_share_skip_cache;
+                    if let Some(h) = &self.wan_share_sender {
+                        h.set_skip_build_caches(self.modal_share_skip_cache);
+                    }
+                    self.invalidate();
+                } else if theme::contains(presets[3], x, y) {
+                    let next = !self.modal_share_clipboard_sync;
+                    self.toggle_clipboard_portal_sync(next);
+                    self.invalidate();
                 }
             }
             FluentModalKind::ShareCodeEnter => {
@@ -15131,14 +15350,19 @@ impl MainWindow {
 
     pub fn update_title(&self) {
         if !self.hwnd.is_invalid() {
-            let title_str = if cfg!(feature = "no-activation") {
+            let base = if cfg!(feature = "no-activation") {
                 "SuperCopy"
             } else if self.is_pro() {
                 "SuperCopy Pro [Activated]"
             } else {
                 "SuperCopy"
             };
-            let wide = to_wide(title_str);
+            let title_str = if crate::platform::security::is_process_elevated() {
+                format!("{base} {}", crate::ui::i18n::t("app.title.admin_suffix"))
+            } else {
+                base.to_owned()
+            };
+            let wide = to_wide(&title_str);
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, PCWSTR::from_raw(wide.as_ptr()));
             }
@@ -17156,6 +17380,10 @@ impl MainWindow {
         if sources.is_empty() {
             return;
         }
+        let first_is_dir = sources
+            .first()
+            .map(|p| !path_utils::is_remote_url(p) && path_utils::directory_exists(p))
+            .unwrap_or(false);
         if !self.running {
             let batch = PendingTransferBatch {
                 id: self.next_batch_id,
@@ -17163,6 +17391,7 @@ impl MainWindow {
                 destination,
                 kind,
                 mode,
+                first_is_dir,
             };
             self.next_batch_id = self.next_batch_id.saturating_add(1);
             self.start_pending_batch(batch);
@@ -17176,6 +17405,7 @@ impl MainWindow {
             destination,
             kind,
             mode,
+            first_is_dir,
         });
         self.navigate_to(TAB_TRANSFERS);
         self.invalidate();
@@ -18752,6 +18982,7 @@ impl MainWindow {
                         let _ = h.enqueue_batch(added);
                     }
                     self.lan_peer_drop_page_open = false;
+                    self.update_workspace_edits_position();
                 }
                 self.invalidate();
                 return;
@@ -18771,6 +19002,7 @@ impl MainWindow {
                         let _ = h.enqueue_batch(added);
                     }
                     self.lan_peer_drop_page_open = false;
+                    self.update_workspace_edits_position();
                 }
                 self.invalidate();
                 return;
@@ -18784,6 +19016,7 @@ impl MainWindow {
                 self.lan_ws.reset_stopped(
                     crate::ui::i18n::t("share.status.stopped").to_string(),
                 );
+                self.update_workspace_edits_position();
                 self.invalidate();
                 return;
             }
@@ -18929,6 +19162,7 @@ impl MainWindow {
                 }
                 self.modal_input_text.clear();
                 self.modal_input_error.clear();
+                self.try_sniff_clipboard_share_code(false);
                 self.open_fluent_modal(crate::ui::renderer::FluentModalKind::ShareCodeEnter);
                 return;
             }
@@ -20449,8 +20683,10 @@ impl MainWindow {
         {
             self.stop_motion();
         }
-        self.renderer.set_dirty_rect(None);
-        self.invalidate();
+        if !self.is_minimized() {
+            self.renderer.set_dirty_rect(None);
+            self.invalidate();
+        }
     }
 
     // ---- Strings (contracts 3.2/3.10) --------------------------------------------------------
@@ -22566,18 +22802,18 @@ unsafe extern "system" fn search_subclass_proc(
             }
             WM_SETFOCUS => {
                 window.focused = UiHit::SearchBox;
-                window.focus_visible = true;
                 window.invalidate();
             }
             WM_KILLFOCUS => {
                 if window.focused == UiHit::SearchBox {
+                    window.focused = UiHit::None;
                     window.focus_visible = false;
                     window.invalidate();
                 }
             }
             WM_LBUTTONDOWN => {
                 window.focused = UiHit::SearchBox;
-                window.focus_visible = true;
+                window.focus_visible = false;
                 window.invalidate();
             }
             _ => {}
@@ -22809,20 +23045,38 @@ fn load_history_rows() -> Vec<FluentHistoryRow> {
     rows
 }
 
+fn lan_manual_ip_edit_visible(
+    startup_preparing: bool,
+    composer_open: bool,
+    modal_open: bool,
+    onboarding_open: bool,
+    sidebar_tab: u8,
+    lan_peer_drop_page_open: bool,
+    p2p_live: bool,
+) -> bool {
+    !startup_preparing
+        && !composer_open
+        && !modal_open
+        && !onboarding_open
+        && sidebar_tab == TAB_LAN_TRANSFER
+        && !(lan_peer_drop_page_open && p2p_live)
+}
+
 fn register_supercopy_jump_list() {
     use crate::ui::i18n::tf;
-    let tasks = [
-        (tf("jumplist.new_transfer"), "--tab transfers"),
-        (tf("jumplist.lan_transfer"), "--tab lan"),
-        (tf("jumplist.remote_sites"), "--tab sites"),
-        (tf("jumplist.history"), "--tab history"),
-        (tf("jumplist.settings"), "--tab settings"),
+    let tasks = vec![
+        (tf("jumplist.new_transfer").to_owned(), "--tab transfers".to_owned()),
+        (tf("jumplist.lan_transfer").to_owned(), "--tab lan".to_owned()),
+        (tf("jumplist.remote_sites").to_owned(), "--tab sites".to_owned()),
+        (tf("jumplist.history").to_owned(), "--tab history".to_owned()),
+        (tf("jumplist.settings").to_owned(), "--tab settings".to_owned()),
     ];
-    crate::platform::jumplist::register_jump_list(&tasks);
+    crate::platform::jumplist::register_jump_list_async(tasks);
 }
 
 pub fn run(options: CommandLineOptions) -> i32 {
-    // CLI `--enqueue`: if SuperCopy is already running, forward the batch via WM_COPYDATA and exit.
+    // CLI `--enqueue`: if SuperCopy is already running, forward the batch via bounded
+    // `SendMessageTimeoutW` (1.5 s + SMTO_ABORTIFHUNG) so a hung instance never freezes the new one.
     if options.enqueue_if_busy
         && !options.self_test
         && options.job_name.trim().is_empty()
@@ -22844,23 +23098,37 @@ pub fn run(options: CommandLineOptions) -> i32 {
                     cbData: payload.len() as u32,
                     lpData: payload.as_ptr() as *mut core::ffi::c_void,
                 };
-                let _ = unsafe {
-                    SendMessageW(
+                let mut result_val: usize = 0;
+                let delivered = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
                         existing,
                         WM_COPYDATA,
                         WPARAM(0),
                         LPARAM(&mut cds as *mut COPYDATASTRUCT as isize),
+                        windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG
+                            | windows::Win32::UI::WindowsAndMessaging::SMTO_NORMAL,
+                        1500,
+                        Some(&mut result_val),
                     )
                 };
-                return 0;
+                if delivered.0 != 0 {
+                    return 0;
+                }
             }
         }
     }
 
     // Taskbar Jump List single-instance routing: if SuperCopy is already running and the user
     // clicked a Jump List task (`--tab <name>`), focus the running window on that tab and exit.
+    // Skip handoff when launching an elevated instance or targeting a specific Settings page
+    // (e.g., UAC relaunch onto Settings -> Integration) so it never routes back to a closing non-admin window.
     if let Some(tab) = options.initial_tab {
-        if !options.self_test && options.job_name.trim().is_empty() && options.sources.is_empty() {
+        if !options.self_test
+            && options.job_name.trim().is_empty()
+            && options.sources.is_empty()
+            && options.initial_settings_page.is_none()
+            && !crate::platform::security::is_process_elevated()
+        {
             let class_w = to_wide(CLASS_NAME);
             if let Ok(existing) = unsafe { FindWindowW(PCWSTR::from_raw(class_w.as_ptr()), None) } {
                 if !existing.is_invalid() {
@@ -22969,6 +23237,11 @@ pub fn run(options: CommandLineOptions) -> i32 {
         let _ = unsafe { PostMessageW(window.hwnd(), MSG_OPEN_SETTINGS, WPARAM(0), LPARAM(0)) };
     } else if let Some(tab) = options.initial_tab {
         if !options.self_test && !unattended {
+            if tab == TAB_SETTINGS {
+                if let Some(page) = options.initial_settings_page {
+                    window.d2d_settings.switch_page(page, true);
+                }
+            }
             let _ = unsafe {
                 PostMessageW(window.hwnd(), MSG_ACTIVATE_TAB, WPARAM(tab as usize), LPARAM(0))
             };

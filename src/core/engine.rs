@@ -4432,6 +4432,24 @@ impl Shared {
                     if is_direct_io_alignment_error(last_error) {
                         return Err(last_error);
                     }
+                    // Progressive lock-bypass retry for files open in Excel/IDE/databases:
+                    // retry with full share mode + FILE_FLAG_BACKUP_SEMANTICS before sleeping.
+                    if crate::platform::vss::is_locked_file_error(last_error) {
+                        let shared_res = unsafe {
+                            CreateFileW(
+                                wide_ptr(&source_wide),
+                                GENERIC_READ.0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                None,
+                                OPEN_EXISTING,
+                                source_flags | windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+                                HANDLE(std::ptr::null_mut()),
+                            )
+                        };
+                        if let Ok(handle) = shared_res {
+                            return Ok(ScopedHandle::new(handle));
+                        }
+                    }
                     if retry < max_retries {
                         let mut remaining_ms = options.retry_delay_ms;
                         while remaining_ms > 0 {
@@ -4591,6 +4609,7 @@ impl Shared {
         buffer: &mut [u8],
         options: &CopyOptions,
     ) -> bool {
+        let mut _vss_guard: Option<crate::platform::vss::VssSnapshotGuard> = None;
         let mut source_handle = match self.open_streaming_source(
             source_extended,
             FILE_FLAG_SEQUENTIAL_SCAN,
@@ -4598,6 +4617,40 @@ impl Shared {
             None,
         ) {
             Ok(handle) => handle,
+            Err(error) if crate::platform::vss::is_locked_file_error(error) => {
+                // Tier 3 locked-file bypass: Volume Shadow Copy snapshot (when elevated).
+                let vss_opened = crate::platform::vss::VssSnapshotGuard::create_for_path(
+                    std::path::Path::new(&item.source),
+                )
+                .and_then(|guard| {
+                    let shadow = guard.shadow_path(std::path::Path::new(&item.source))?;
+                    let shadow_w = to_wide(&shadow.to_string_lossy());
+                    let handle = unsafe {
+                        CreateFileW(
+                            wide_ptr(&shadow_w),
+                            GENERIC_READ.0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            None,
+                            OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN,
+                            HANDLE(std::ptr::null_mut()),
+                        )
+                    }
+                    .map_err(|e| format!("open shadow failed: {e}"))?;
+                    Ok((guard, ScopedHandle::new(handle)))
+                });
+                match vss_opened {
+                    Ok((guard, handle)) => {
+                        _vss_guard = Some(guard);
+                        handle
+                    }
+                    Err(_) => {
+                        self.classify_failure(item, error, &format_error_message(error));
+                        self.notify_item_status(item);
+                        return false;
+                    }
+                }
+            }
             Err(error) => {
                 self.classify_failure(item, error, &format_error_message(error));
                 self.notify_item_status(item);

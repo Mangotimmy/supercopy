@@ -79,8 +79,8 @@ if ($buildX64) {
     Write-Host 'OK: dist\SuperCopy-NoKey.exe' -ForegroundColor Green
     exit 0
   }
-  Write-Host '== Building Release (x64: supercopy + keygen + uninstaller) ==' -ForegroundColor Cyan
-  cargo build --release --bin supercopy --bin keygen --bin uninstaller
+  Write-Host '== Building Release (x64: supercopy + supercopy-cli + keygen + uninstaller) ==' -ForegroundColor Cyan
+  cargo build --release --bin supercopy --bin supercopy-cli --bin keygen --bin uninstaller
   if ($LASTEXITCODE -ne 0) { throw 'Cargo x64 build failed.' }
 }
 
@@ -114,6 +114,10 @@ Write-Host '== Packaging dist\ ==' -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 if ($buildX64) {
   Copy-Item $exe 'dist\SuperCopy.exe' -Force
+  $cliExe = Join-Path $releaseDir 'supercopy-cli.exe'
+  if (Test-Path $cliExe) {
+    Copy-Item $cliExe 'dist\SuperCopyCLI.exe' -Force
+  }
   $keygen = Join-Path $releaseDir 'keygen.exe'
   if (Test-Path $keygen) {
     Copy-Item $keygen 'dist\SuperCopyKeyGen.exe' -Force
@@ -141,7 +145,7 @@ if ($arm64Exe) {
 # that label — a low-integrity process cannot write %LOCALAPPDATA% or read firewall rules at run
 # time. Re-label the deliverables as medium integrity (the default) so `dist\` binaries behave like
 # a normal build. This needs ownership of the files, not elevation.
-foreach ($name in @('SuperCopy.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
+foreach ($name in @('SuperCopy.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
   $distPath = Join-Path 'dist' $name
   if (Test-Path $distPath) {
     & icacls $distPath /setintegritylevel M *> $null
@@ -150,7 +154,7 @@ foreach ($name in @('SuperCopy.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.e
 
 function Write-Checksums {
   $lines = @()
-  foreach ($name in @('SuperCopy.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
+  foreach ($name in @('SuperCopy.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
     $path = Join-Path 'dist' $name
     if (Test-Path $path) {
       $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
@@ -166,6 +170,11 @@ if (Test-Path 'dist\SuperCopy.exe') {
   $mb = [math]::Round($len / 1MB, 2)
   $kb = [math]::Round($len / 1KB, 1)
   Write-Host "OK: dist\SuperCopy.exe ($len bytes / $kb KB / $mb MB)" -ForegroundColor Green
+}
+if (Test-Path 'dist\SuperCopyCLI.exe') {
+  $clen = (Get-Item 'dist\SuperCopyCLI.exe').Length
+  $cmb = [math]::Round($clen / 1MB, 2)
+  Write-Host "OK: dist\SuperCopyCLI.exe ($clen bytes / $cmb MB)" -ForegroundColor Green
 }
 if (Test-Path 'dist\SuperCopySetup.exe') {
   $slen = (Get-Item 'dist\SuperCopySetup.exe').Length

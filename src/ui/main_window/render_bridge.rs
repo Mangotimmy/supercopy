@@ -175,7 +175,7 @@ impl MainWindow {
         model.empty_body = crate::ui::i18n::t("ui.empty_body").to_owned();
         let effective_theme = match self.theme_mode {
             ThemeMode::System => {
-                if is_system_dark_mode() {
+                if self.cached_system_dark {
                     ThemeMode::Dark
                 } else {
                     ThemeMode::Light
@@ -326,6 +326,9 @@ impl MainWindow {
         model.modal_share_meta = self.modal_share_meta.clone();
         model.modal_share_status = self.modal_share_status.clone();
         model.modal_share_copied = self.modal_share_copied;
+        model.modal_share_qr = self.modal_share_qr.clone();
+        model.modal_share_skip_cache = self.modal_share_skip_cache;
+        model.modal_share_clipboard_sync = self.modal_share_clipboard_sync;
         model.modal_input_text = self.modal_input_text.clone();
         model.modal_input_error = self.modal_input_error.clone();
         model.modal_speed_mb = self.modal_speed_mb;
@@ -368,10 +371,15 @@ impl MainWindow {
         model.use_windows_file_icons = self.settings.use_windows_file_icons;
         model.show_transfer_arrival_effect = self.settings.show_transfer_arrival_effect;
         model.window_maximized = self.is_maximized();
-        model.app_title = if self.is_pro() {
-            "SuperCopy Pro".to_string()
+        let base_title = if self.is_pro() {
+            "SuperCopy Pro"
         } else {
-            "SuperCopy".to_string()
+            "SuperCopy"
+        };
+        model.app_title = if crate::platform::security::is_process_elevated() {
+            format!("{base_title} {}", crate::ui::i18n::t("app.title.admin_suffix"))
+        } else {
+            base_title.to_string()
         };
         model.speed_limit_text = if self.settings.speed_limit_bytes_per_sec > 0 {
             crate::platform::speed::format_speed_value(

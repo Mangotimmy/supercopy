@@ -11,7 +11,8 @@
 
 use crate::net_transfer::discovery::{
     create_discovery_udp_socket, decode_discovery_beacon, encode_discovery_beacon,
-    enumerate_physical_ipv4_addresses, DiscoveredPeer, DEFAULT_LAN_PORT, MULTICAST_GROUP,
+    enumerate_all_local_ipv4_addresses, enumerate_physical_ipv4_addresses, DiscoveredPeer,
+    PeerTable, DEFAULT_LAN_PORT, MULTICAST_GROUP,
 };
 use crate::net_transfer::firewall::{check_inbound_firewall_status_for_port, FirewallStatus};
 use crate::net_transfer::protocol::{
@@ -38,7 +39,7 @@ use windows::Win32::Networking::WinSock::{
     setsockopt, SOCKET, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF,
 };
 use windows::Win32::Storage::FileSystem::{
-    SetFileTime, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    SetFileTime, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
@@ -208,8 +209,8 @@ pub fn configure_tcp_stream(stream: &TcpStream, timeout_secs: u64) {
             std::mem::size_of::<i32>(),
         );
         let _ = setsockopt(raw, SOL_SOCKET, SO_KEEPALIVE, Some(bytes));
-        // 2 MB send/recv socket buffers for high-BDP WAN tunnels & multi-gigabit LAN links.
-        let buf_size: i32 = 2 * 1024 * 1024;
+        // 8 MB send/recv socket buffers for high-BDP WAN tunnels & multi-gigabit LAN links.
+        let buf_size: i32 = 8 * 1024 * 1024;
         let buf_bytes = std::slice::from_raw_parts(
             &buf_size as *const i32 as *const u8,
             std::mem::size_of::<i32>(),
@@ -220,13 +221,34 @@ pub fn configure_tcp_stream(stream: &TcpStream, timeout_secs: u64) {
 }
 
 /// Opens a source file for reading with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`
-/// so files open in other Windows applications never fail with `ERROR_SHARING_VIOLATION`.
+/// and automatic `FILE_FLAG_BACKUP_SEMANTICS` retry on `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`.
 pub fn open_shared_read(path: &Path) -> Result<File, String> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .open(path)
-        .map_err(|e| format!("無法開啟檔案 {:?}: {e}", path))
+    let share_all = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0;
+    match OpenOptions::new().read(true).share_mode(share_all).open(path) {
+        Ok(f) => Ok(f),
+        Err(err) => {
+            let code = err.raw_os_error().unwrap_or(0) as u32;
+            if crate::platform::vss::is_locked_file_error(code) {
+                if let Ok(f) = OpenOptions::new()
+                    .read(true)
+                    .share_mode(share_all)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .open(path)
+                {
+                    return Ok(f);
+                }
+            }
+            Err(format!("無法開啟檔案 {:?}: {err}", path))
+        }
+    }
+}
+
+/// Opens a source file with full progressive lock bypass (`FILE_SHARE_*` -> `FILE_FLAG_BACKUP_SEMANTICS`
+/// -> Volume Shadow Copy snapshot fallback via [`crate::platform::vss::open_file_with_lock_fallback`]).
+pub fn open_shared_read_resilient(
+    path: &Path,
+) -> Result<crate::platform::vss::LockedFileReader, String> {
+    crate::platform::vss::open_file_with_lock_fallback(path)
 }
 
 /// Renames `scpart_path` to `final_path` and restores `last_write_time_100ns` with exponential
@@ -469,6 +491,11 @@ pub fn collect_manifest_files(paths: &[PathBuf]) -> Result<(Vec<(ManifestFileEnt
             }
         }
     }
+    // Sort lexicographically by relative path for NTFS MFT B-tree insertion locality on receiver.
+    out.sort_by(|a, b| a.0.relative_path.cmp(&b.0.relative_path));
+    for (idx, (entry, _)) in out.iter_mut().enumerate() {
+        entry.file_id = idx as u32;
+    }
     Ok((out, total_bytes))
 }
 
@@ -513,7 +540,7 @@ impl LanTransferService {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let local_ips = Arc::new(Mutex::new(enumerate_physical_ipv4_addresses()));
+        let local_ips = Arc::new(Mutex::new(Vec::new()));
         let receive_dir = Arc::new(Mutex::new(default_lan_receive_dir()));
         let config = Arc::new(Mutex::new(initial_cfg.clone()));
         let pending_decision = Arc::new(Mutex::new(None));
@@ -573,6 +600,10 @@ impl LanTransferService {
             let ips_clone = Arc::clone(&local_ips);
             let auto_fw = initial_cfg.auto_firewall;
             threads.push(thread::spawn(move || {
+                let ips = enumerate_physical_ipv4_addresses();
+                if let Ok(mut g) = ips_clone.lock() {
+                    *g = ips.clone();
+                }
                 let fw = if auto_fw {
                     check_inbound_firewall_status_for_port(active_port)
                 } else {
@@ -581,7 +612,6 @@ impl LanTransferService {
                         detail: "已略過啟動時自動防火牆檢測".to_string(),
                     }
                 };
-                let ips = ips_clone.lock().map(|g| g.clone()).unwrap_or_default();
                 send_ui_event(
                     &tx_fw,
                     notify_hwnd_raw,
@@ -604,8 +634,9 @@ impl LanTransferService {
             let instance_id = format!("sc-{}-{}", std::process::id(), active_port);
             threads.push(thread::spawn(move || {
                 let udp_opt = create_discovery_udp_socket().ok();
-                // Deduplicate peers by (ip, port) so restarting SuperCopy on a peer never creates duplicate rows
-                let mut peers: HashMap<(Ipv4Addr, u16), DiscoveredPeer> = HashMap::new();
+                // Filter self-machine IPs and collapse multi-instance remote PCs to 1 row per host.
+                let mut peer_table = PeerTable::new();
+                let mut all_local_ips = enumerate_all_local_ipv4_addresses();
                 let mut last_beacon = Instant::now() - Duration::from_secs(10);
                 let mut buf = [0u8; 1024];
 
@@ -618,6 +649,7 @@ impl LanTransferService {
                         last_beacon = Instant::now();
                         let hostname = local_hostname();
                         let fresh_ips = enumerate_physical_ipv4_addresses();
+                        all_local_ips = enumerate_all_local_ipv4_addresses();
                         let mut ips_changed = false;
                         if let Ok(mut g) = ips_udp.lock() {
                             if *g != fresh_ips {
@@ -638,18 +670,12 @@ impl LanTransferService {
                                 },
                             );
                         }
-                        // Prune offline peers not seen for > 15s
+                        // Prune offline peers not seen for > 15s (and purge any newly acquired local IPs).
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis() as u64;
-                        let before_len = peers.len();
-                        peers.retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= 15_000);
-                        if peers.len() != before_len {
-                            let mut list: Vec<DiscoveredPeer> = peers.values().cloned().collect();
-                            list.sort_by(|a, b| {
-                                a.hostname.cmp(&b.hostname).then_with(|| a.ip.cmp(&b.ip))
-                            });
+                        if let Some(list) = peer_table.prune(now_ms, 15_000, &all_local_ips) {
                             send_ui_event(
                                 &tx_udp,
                                 notify_hwnd_raw,
@@ -682,28 +708,22 @@ impl LanTransferService {
                                         .unwrap_or_default()
                                         .as_millis() as u64;
                                     if let Some(peer) = decode_discovery_beacon(text, src, now_ms) {
-                                        if peer.instance_id != instance_id {
-                                            let key = (peer.ip, peer.tcp_port);
-                                            let changed = peers
-                                                .get(&key)
-                                                .map(|old| old.hostname != peer.hostname)
-                                                .unwrap_or(true);
-                                            peers.insert(key, peer);
-                                            if changed {
-                                                let mut list: Vec<DiscoveredPeer> =
-                                                    peers.values().cloned().collect();
-                                                list.sort_by(|a, b| {
-                                                    a.hostname
-                                                        .cmp(&b.hostname)
-                                                        .then_with(|| a.ip.cmp(&b.ip))
-                                                });
-                                                send_ui_event(
-                                                    &tx_udp,
-                                                    notify_hwnd_raw,
-                                                    notify_msg,
-                                                    LanEvent::PeersUpdated(list),
-                                                );
-                                            }
+                                        let src_ip = match src {
+                                            SocketAddr::V4(v4) => Some(*v4.ip()),
+                                            _ => None,
+                                        };
+                                        if let Some(list) = peer_table.record_beacon(
+                                            peer,
+                                            src_ip,
+                                            &instance_id,
+                                            &all_local_ips,
+                                        ) {
+                                            send_ui_event(
+                                                &tx_udp,
+                                                notify_hwnd_raw,
+                                                notify_msg,
+                                                LanEvent::PeersUpdated(list),
+                                            );
                                         }
                                     }
                                 }
@@ -796,6 +816,9 @@ impl LanTransferService {
 
     /// Drains all pending [`LanEvent`] items queued for the UI thread.
     pub fn drain_events(&self) -> Vec<LanEvent> {
+        if self.notify_hwnd_raw != 0 {
+            notify_flag_for(self.notify_hwnd_raw).store(false, Ordering::Release);
+        }
         let mut out = Vec::new();
         if let Ok(rx) = self.rx.lock() {
             while let Ok(ev) = rx.try_recv() {
@@ -834,24 +857,31 @@ impl LanTransferService {
             .unwrap_or_else(|_| default_lan_receive_dir())
     }
 
-    /// Re-enumerates local IPv4 addresses immediately and notifies the UI. Called by the
-    /// "Refresh IP" action; the beacon thread also does this automatically when the list changes.
+    /// Re-enumerates local IPv4 addresses and firewall status on a background thread and notifies
+    /// the UI so clicking "Refresh IP" never blocks `WndProc`.
     pub fn refresh_network(&self) {
-        let ips = enumerate_physical_ipv4_addresses();
-        if let Ok(mut g) = self.local_ips.lock() {
-            *g = ips.clone();
-        }
-        let firewall = check_inbound_firewall_status_for_port(self.active_port);
-        send_ui_event(
-            &self.tx,
-            self.notify_hwnd_raw,
-            self.notify_msg,
-            LanEvent::NetworkStatus {
-                local_ips: ips,
-                active_port: self.active_port,
-                firewall,
-            },
-        );
+        let tx = self.tx.clone();
+        let ips_arc = Arc::clone(&self.local_ips);
+        let hwnd_raw = self.notify_hwnd_raw;
+        let msg = self.notify_msg;
+        let port = self.active_port;
+        thread::spawn(move || {
+            let ips = enumerate_physical_ipv4_addresses();
+            if let Ok(mut g) = ips_arc.lock() {
+                *g = ips.clone();
+            }
+            let firewall = check_inbound_firewall_status_for_port(port);
+            send_ui_event(
+                &tx,
+                hwnd_raw,
+                msg,
+                LanEvent::NetworkStatus {
+                    local_ips: ips,
+                    active_port: port,
+                    firewall,
+                },
+            );
+        });
     }
 
     /// Re-checks Windows Defender Firewall inbound rule status on a background thread.
@@ -950,10 +980,31 @@ impl LanTransferService {
 impl Drop for LanTransferService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if self.notify_hwnd_raw != 0 {
+            notify_flag_for(self.notify_hwnd_raw).store(false, Ordering::Release);
+        }
+        let deadline = Instant::now() + Duration::from_millis(400);
         for handle in self.threads.drain(..) {
-            let _ = handle.join();
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
+}
+
+fn notify_flag_for(hwnd_raw: isize) -> Arc<AtomicBool> {
+    static FLAGS: std::sync::OnceLock<Mutex<HashMap<isize, Arc<AtomicBool>>>> =
+        std::sync::OnceLock::new();
+    let map = FLAGS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(hwnd_raw)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+    )
 }
 
 fn send_ui_event(
@@ -993,13 +1044,19 @@ fn send_ui_event(
     }
     let _ = tx.send(event);
     if notify_hwnd_raw != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(&HWND(notify_hwnd_raw as *mut core::ffi::c_void)),
-                notify_msg,
-                WPARAM(0),
-                LPARAM(0),
-            );
+        let flag = notify_flag_for(notify_hwnd_raw);
+        if !flag.swap(true, Ordering::AcqRel) {
+            let posted = unsafe {
+                PostMessageW(
+                    Some(&HWND(notify_hwnd_raw as *mut core::ffi::c_void)),
+                    notify_msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            if posted.is_err() {
+                flag.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -1327,6 +1384,7 @@ fn receive_worker_loop(
     let mut current_entry: Option<ManifestFileEntry> = None;
     let mut current_start_offset: u64 = 0;
     let mut current_file_bytes: u64 = 0;
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
 
     while !stop.load(Ordering::Relaxed) {
         let Ok(hdr) = PacketHeader::read_from(stream) else {
@@ -1509,34 +1567,38 @@ fn receive_worker_loop(
                     .unwrap_or_default();
                 let file_id = current_entry.as_ref().map(|e| e.file_id).unwrap_or(0);
                 let file_size = current_entry.as_ref().map(|e| e.size).unwrap_or(0);
-                send_ui_event(
-                    tx,
-                    notify_hwnd_raw,
-                    notify_msg,
-                    LanEvent::FileProgress {
-                        transfer_id: session.transfer_id,
-                        direction: TransferDirection::Receive,
-                        file_id,
-                        file_name: fname.clone(),
-                        file_bytes: current_file_bytes,
-                        file_size,
-                        files_completed: session.files_verified.load(Ordering::Relaxed) as u32,
-                        files_failed: 0,
-                        bytes_per_sec: bps,
-                    },
-                );
-                send_ui_event(
-                    tx,
-                    notify_hwnd_raw,
-                    notify_msg,
-                    LanEvent::TransferProgress {
-                        bytes_transferred: done,
-                        total_bytes: session.offer.total_bytes,
-                        bytes_per_sec: bps,
-                        eta_seconds: eta,
-                        current_file: fname,
-                    },
-                );
+                let is_file_done = file_size > 0 && current_file_bytes >= file_size;
+                if is_file_done || last_progress_emit.elapsed() >= Duration::from_millis(60) {
+                    last_progress_emit = Instant::now();
+                    send_ui_event(
+                        tx,
+                        notify_hwnd_raw,
+                        notify_msg,
+                        LanEvent::FileProgress {
+                            transfer_id: session.transfer_id,
+                            direction: TransferDirection::Receive,
+                            file_id,
+                            file_name: fname.clone(),
+                            file_bytes: current_file_bytes,
+                            file_size,
+                            files_completed: session.files_verified.load(Ordering::Relaxed) as u32,
+                            files_failed: 0,
+                            bytes_per_sec: bps,
+                        },
+                    );
+                    send_ui_event(
+                        tx,
+                        notify_hwnd_raw,
+                        notify_msg,
+                        LanEvent::TransferProgress {
+                            bytes_transferred: done,
+                            total_bytes: session.offer.total_bytes,
+                            bytes_per_sec: bps,
+                            eta_seconds: eta,
+                            current_file: fname,
+                        },
+                    );
+                }
             }
             MsgType::FileVerifyEnd => {
                 if hdr.payload_len != 32 {
@@ -2032,6 +2094,7 @@ fn send_single_file_over_stream(
         }
     }
 
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
     while remaining > 0 {
         let to_read = (remaining.min(STREAM_CHUNK_SIZE as u64)) as usize;
         file.read_exact(&mut buf[..to_read])
@@ -2047,43 +2110,46 @@ fn send_single_file_over_stream(
 
         remaining -= to_read as u64;
         let done = bytes_sent.fetch_add(to_read as u64, Ordering::Relaxed) + to_read as u64;
-        let file_done = entry.size.saturating_sub(remaining);
-        let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
-        let bps = (done as f64) / elapsed;
-        let rem_total = total_bytes.saturating_sub(done);
-        let eta = if bps > 1.0 {
-            (rem_total as f64 / bps) as u64
-        } else {
-            0
-        };
-        send_ui_event(
-            tx,
-            notify_hwnd_raw,
-            notify_msg,
-            LanEvent::FileProgress {
-                transfer_id,
-                direction: TransferDirection::Send,
-                file_id: entry.file_id,
-                file_name: entry.relative_path.clone(),
-                file_bytes: file_done,
-                file_size: entry.size,
-                files_completed: 0,
-                files_failed: 0,
-                bytes_per_sec: bps,
-            },
-        );
-        send_ui_event(
-            tx,
-            notify_hwnd_raw,
-            notify_msg,
-            LanEvent::TransferProgress {
-                bytes_transferred: done,
-                total_bytes,
-                bytes_per_sec: bps,
-                eta_seconds: eta,
-                current_file: entry.relative_path.clone(),
-            },
-        );
+        if remaining == 0 || last_progress_emit.elapsed() >= Duration::from_millis(60) {
+            last_progress_emit = Instant::now();
+            let file_done = entry.size.saturating_sub(remaining);
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            let bps = (done as f64) / elapsed;
+            let rem_total = total_bytes.saturating_sub(done);
+            let eta = if bps > 1.0 {
+                (rem_total as f64 / bps) as u64
+            } else {
+                0
+            };
+            send_ui_event(
+                tx,
+                notify_hwnd_raw,
+                notify_msg,
+                LanEvent::FileProgress {
+                    transfer_id,
+                    direction: TransferDirection::Send,
+                    file_id: entry.file_id,
+                    file_name: entry.relative_path.clone(),
+                    file_bytes: file_done,
+                    file_size: entry.size,
+                    files_completed: 0,
+                    files_failed: 0,
+                    bytes_per_sec: bps,
+                },
+            );
+            send_ui_event(
+                tx,
+                notify_hwnd_raw,
+                notify_msg,
+                LanEvent::TransferProgress {
+                    bytes_transferred: done,
+                    total_bytes,
+                    bytes_per_sec: bps,
+                    eta_seconds: eta,
+                    current_file: entry.relative_path.clone(),
+                },
+            );
+        }
     }
 
     let digest = hasher.finalize()?;

@@ -401,6 +401,9 @@ pub struct UiModel {
     pub modal_share_meta: String,
     pub modal_share_status: String,
     pub modal_share_copied: bool,
+    pub modal_share_qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    pub modal_share_skip_cache: bool,
+    pub modal_share_clipboard_sync: bool,
     pub modal_input_text: String,
     pub modal_input_error: String,
     pub modal_speed_mb: u32,
@@ -929,6 +932,9 @@ impl Default for UiModel {
             modal_share_meta: String::new(),
             modal_share_status: String::new(),
             modal_share_copied: false,
+            modal_share_qr: None,
+            modal_share_skip_cache: false,
+            modal_share_clipboard_sync: false,
             modal_input_text: String::new(),
             modal_input_error: String::new(),
             modal_speed_mb: 0,
@@ -1153,7 +1159,7 @@ fn visual_for(kind: ButtonKind, state: UiState) -> ButtonVisual {
                 text: ColorToken::TextPrimary,
             },
             UiState::Disabled => ButtonVisual {
-                fill: ColorToken::Surface,
+                fill: ColorToken::SurfaceSunken,
                 border: ColorToken::BorderSubtle,
                 text: ColorToken::TextDisabled,
             },
@@ -7155,11 +7161,7 @@ impl Renderer {
             self.stroke_round_rect(
                 layout.search_box,
                 theme::RADIUS_MD,
-                if focused {
-                    ColorToken::Accent
-                } else {
-                    ColorToken::BorderControl
-                },
+                ColorToken::BorderControl,
                 1.0,
             );
             if focused {
@@ -7220,7 +7222,9 @@ impl Renderer {
                 }
             }
             if self.is_focused(UiHit::SearchBox, model) {
-                self.draw_focus_ring(layout.search_box, theme::RADIUS_MD);
+                // Keep keyboard focus ring cleanly inset so it never clips at the top window edge.
+                let inset_rc = theme::inset(layout.search_box, 1.0);
+                self.stroke_round_rect(inset_rc, theme::RADIUS_MD, ColorToken::Accent, 1.5);
             }
         }
 
@@ -11760,7 +11764,7 @@ impl Renderer {
         let cw = (client.right - client.left).max(360.0);
         let _ch = (client.bottom - client.top).max(280.0);
         let (card_w, card_h) = match kind {
-            FluentModalKind::ShareCodeShow => (480.0f32.min(cw - 40.0), 270.0f32),
+            FluentModalKind::ShareCodeShow => (540.0f32.min(cw - 40.0), 328.0f32),
             FluentModalKind::ShareCodeEnter => (460.0f32.min(cw - 40.0), 232.0f32),
             FluentModalKind::SpeedLimit => (456.0f32.min(cw - 40.0), 268.0f32),
             FluentModalKind::About => (500.0f32.min(cw - 40.0), 348.0f32),
@@ -11812,6 +11816,23 @@ impl Renderer {
                 py,
                 card.right - pad,
                 py + 30.0,
+            );
+            // Skip build-cache & Clipboard Portal toggle chips above Regenerate / Disconnect row
+            let toggle_y = py - 34.0;
+            let row_right = (card.right - pad - 134.0).max(card.left + pad + 260.0);
+            let avail_w = (row_right - (card.left + pad) - 6.0).max(160.0);
+            let w_skip = (avail_w * 0.54).max(90.0);
+            presets[2] = theme::rect(
+                card.left + pad,
+                toggle_y,
+                card.left + pad + w_skip,
+                toggle_y + 26.0,
+            );
+            presets[3] = theme::rect(
+                card.left + pad + w_skip + 6.0,
+                toggle_y,
+                row_right,
+                toggle_y + 26.0,
             );
         }
         (card, primary, secondary, extra, presets)
@@ -11906,8 +11927,12 @@ impl Renderer {
                     false,
                     false,
                 );
+                let has_qr = model.modal_share_qr.is_some();
+                let qr_col_w = if has_qr { 126.0f32 } else { 0.0f32 };
+                let content_right = card.right - pad - qr_col_w;
+
                 // Large full Share Code box (never truncated)
-                let code_box = theme::rect(card.left + pad, card.top + 62.0, card.right - pad, card.top + 114.0);
+                let code_box = theme::rect(card.left + pad, card.top + 60.0, content_right, card.top + 110.0);
                 self.fill_round_rect(code_box, 8.0, ColorToken::SurfaceSunken);
                 self.stroke_round_rect(code_box, 8.0, ColorToken::Accent, 1.4);
                 self.draw_string(
@@ -11919,12 +11944,12 @@ impl Renderer {
                     false,
                     false,
                 );
-                // WAN IP / Port / UPnP metadata & live status
+                // WAN IP / Port / UPnP metadata & live status (including 180s auto-close countdown)
                 self.draw_string(
                     &model.modal_share_meta,
                     FontRole::Caption,
                     TextAlign::Leading,
-                    theme::rect(card.left + pad, card.top + 124.0, card.right - pad, card.top + 150.0),
+                    theme::rect(card.left + pad, card.top + 118.0, content_right, card.top + 142.0),
                     ColorToken::TextSecondary,
                     true,
                     false,
@@ -11933,11 +11958,94 @@ impl Renderer {
                     &model.modal_share_status,
                     FontRole::Caption,
                     TextAlign::Leading,
-                    theme::rect(card.left + pad, card.top + 152.0, card.right - pad, footer_top - 40.0),
+                    theme::rect(card.left + pad, card.top + 144.0, content_right, presets[2].top - 6.0),
                     ColorToken::Success,
                     true,
                     false,
                 );
+
+                // Direct2D QR Code card for zero-install phone/Mac browser downloads
+                if let Some(qr) = model.modal_share_qr.as_ref() {
+                    let qr_card = theme::rect(
+                        card.right - pad - 114.0,
+                        card.top + 60.0,
+                        card.right - pad,
+                        card.top + 174.0,
+                    );
+                    unsafe {
+                        let white = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+                        let black = D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.08, a: 1.0 };
+                        if let (Ok(w_br), Ok(b_br)) = (
+                            target.CreateSolidColorBrush(&white, None),
+                            target.CreateSolidColorBrush(&black, None),
+                        ) {
+                            let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                                rect: qr_card,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            target.FillRoundedRectangle(&rr, &w_br);
+                            let qz = 6.0f32;
+                            let avail = (qr_card.right - qr_card.left - qz * 2.0).max(16.0);
+                            let cell = avail / (qr.size as f32);
+                            let ox = qr_card.left + qz;
+                            let oy = qr_card.top + qz;
+                            for y in 0..qr.size {
+                                for x in 0..qr.size {
+                                    if qr.get(x, y) {
+                                        let r = theme::rect(
+                                            ox + x as f32 * cell,
+                                            oy + y as f32 * cell,
+                                            ox + (x + 1) as f32 * cell + 0.15,
+                                            oy + (y + 1) as f32 * cell + 0.15,
+                                        );
+                                        target.FillRectangle(&r, &b_br);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.draw_string(
+                        tf("share.qr_scan_hint"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::rect(qr_card.left - 4.0, qr_card.bottom + 4.0, qr_card.right + 4.0, qr_card.bottom + 22.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        false,
+                    );
+                }
+
+                // Skip Build Cache (presets[2]) & Clipboard Portal Sync (presets[3]) toggle pills
+                for (rect, enabled, key) in [
+                    (presets[2], model.modal_share_skip_cache, "share.skip_build_cache"),
+                    (presets[3], model.modal_share_clipboard_sync, "share.clipboard_sync"),
+                ] {
+                    if !theme::is_empty(rect) {
+                        let bg = if enabled {
+                            ColorToken::AccentSubtle
+                        } else {
+                            ColorToken::Surface
+                        };
+                        let border = if enabled {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::BorderControl
+                        };
+                        self.fill_round_rect(rect, theme::RADIUS_SM, bg);
+                        self.stroke_round_rect(rect, theme::RADIUS_SM, border, 1.0);
+                        let label = format!("{} {}", if enabled { "☑" } else { "☐" }, tf(key));
+                        self.draw_string(
+                            &label,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(rect.left + 8.0, rect.top, rect.right - 6.0, rect.bottom),
+                            ColorToken::TextPrimary,
+                            true,
+                            false,
+                        );
+                    }
+                }
                 for (i, key) in ["share.regenerate_code", "share.disconnect_peer"]
                     .iter()
                     .enumerate()

@@ -10,16 +10,52 @@ on:
         description: 'Optional artifact label (defaults to Cargo.toml version or ref name)'
         required: false
         default: ''
+  schedule:
+    - cron: '0 */2 * * *'
 
 permissions:
+  actions: read
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-new-commit:
+    name: Check for an unbuilt commit
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.commit-check.outputs.should_build }}
+    steps:
+      - name: Check latest successful build
+        id: commit-check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.eventName !== 'schedule') {
+              core.setOutput('should_build', 'true');
+              return;
+            }
+
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'release.yml',
+              branch: 'main',
+              status: 'success',
+              per_page: 100
+            });
+            const latestSuccessfulRun = data.workflow_runs[0];
+            const shouldBuild = !latestSuccessfulRun || latestSuccessfulRun.head_sha !== context.sha;
+            core.setOutput('should_build', String(shouldBuild));
+            core.info(shouldBuild
+              ? `No successful build found for ${context.sha}; starting artifact build.`
+              : `Commit ${context.sha} already has a successful build; skipping.`);
+
   build-matrix:
     name: Build ${{ matrix.arch_label }} (${{ matrix.target }})
+    needs: check-new-commit
+    if: needs.check-new-commit.outputs.should_build == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false

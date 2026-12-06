@@ -10,13 +10,24 @@
 //!   `.scpart` breakpoint resume, sleep prevention (`SetThreadExecutionState`), and AV lock retry.
 
 pub mod async_rt;
+pub mod birthday_nat;
+pub mod clipboard_portal;
 pub mod discovery;
 pub mod engine;
 pub mod firewall;
+pub mod http_fallback;
+pub mod mesh_swarm;
 pub mod mmap_cache;
+pub mod multipath_nic;
 pub mod nat;
+pub mod ntdll_compress;
 pub mod protocol;
 pub mod share_code;
+pub mod small_file_batch;
+pub mod striped_transport;
 pub mod tunnel;
 pub mod udp_transport;
+pub mod v3_session;
+pub mod wan_crypto;
 pub mod web_remote;
+pub mod webdav_mount;

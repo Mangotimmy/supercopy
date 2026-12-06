@@ -1050,17 +1050,43 @@ pub fn apply_dark_scrollbar_theme(hwnd: HWND, is_dark: bool) {
     }
 }
 
-/// Applies Windows 11 rounded corners + dark/light titlebar attribute to any Fluent modal window.
+/// Applies Windows 11 rounded corners + dark/light Fluent caption & border attributes to any
+/// Fluent modal window (Win7 SP1 safe via `query_windows_build() >= 22000` guard).
 pub fn apply_fluent_window_chrome(hwnd: HWND, is_dark: bool) {
     crate::ui::main_window::update_window_dark_mode(hwnd, is_dark);
-    unsafe {
-        let pref: u32 = 2; // DWMWCP_ROUND
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
-            &pref as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
+    if crate::ui::d2d_backend::query_windows_build() >= 22000 {
+        unsafe {
+            let pref: u32 = 2; // DWMWCP_ROUND
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                &pref as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // Match titlebar caption & border to Fluent Canvas/BorderSubtle so dialogs never
+            // display a mismatched classic Windows accent-colored caption bar.
+            let caption_col: u32 = if is_dark { 0x001F_1F1F } else { 0x00F3_F3F3 };
+            let border_col: u32 = if is_dark { 0x003D_3D3D } else { 0x00E1_E1E1 };
+            let text_col: u32 = if is_dark { 0x00FF_FFFF } else { 0x001B_1B1B };
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+                &caption_col as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
+                &border_col as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
+                &text_col as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
