@@ -13,6 +13,7 @@
 //! `history_count > 0` keeps at most that many lines in the file: after every append the oldest
 //! lines are dropped, so a long-running transfer cannot grow the log without bound.
 
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -20,6 +21,10 @@ use std::path::Path;
 use crate::core::hash::{FileHasher, HashAlgo};
 use crate::core::remote::mask_url_password;
 use crate::core::types::CopyOptions;
+
+/// Upper bound on `history_count` kept in an in-memory ring buffer so trimming never re-reads the
+/// file from disk during normal capped logging while avoiding unbounded RAM for huge limits.
+const IN_MEMORY_HISTORY_CAP: usize = 65_536;
 
 /// Effective logging configuration derived from [`CopyOptions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +80,7 @@ impl TransferLogConfig {
 pub struct TransferLog {
     config: TransferLogConfig,
     line_count: usize,
+    recent_lines: VecDeque<String>,
 }
 
 impl TransferLog {
@@ -92,12 +98,38 @@ impl TransferLog {
             .append(true)
             .open(&config.path)
             .ok()?;
-        let line_count = if config.history_count > 0 {
-            log_line_count(&config.path)
+        let limit = config.history_count as usize;
+        let (line_count, recent_lines) = if limit > 0 && limit <= IN_MEMORY_HISTORY_CAP {
+            let mut ring = VecDeque::with_capacity(limit);
+            let mut total = 0usize;
+            if let Ok(file) = std::fs::File::open(&config.path) {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    total = total.saturating_add(1);
+                    if ring.len() == limit {
+                        ring.pop_front();
+                    }
+                    ring.push_back(line);
+                }
+            }
+            if total > limit {
+                write_lines(&config.path, &ring);
+            }
+            (ring.len(), ring)
+        } else if limit > 0 {
+            let mut count = log_line_count(&config.path);
+            if count > limit {
+                trim_history(&config.path, limit);
+                count = limit;
+            }
+            (count, VecDeque::new())
         } else {
-            0
+            (0, VecDeque::new())
         };
-        Some(Self { config, line_count })
+        Some(Self {
+            config,
+            line_count,
+            recent_lines,
+        })
     }
 
     /// Configuration this writer was created with.
@@ -199,8 +231,36 @@ impl TransferLog {
         ));
     }
 
-    /// Appends one line and amortizes `history_count` trimming to avoid O(N * limit) rewrites.
+    /// Appends one line while strictly enforcing `history_count` on disk.
+    ///
+    /// When `history_count` fits in the in-memory ring buffer, trimming rewrites directly from
+    /// `recent_lines` via `BufWriter` without re-reading the file from disk.
     fn append(&mut self, line: &str) {
+        let limit = self.config.history_count as usize;
+        if limit > 0 && limit <= IN_MEMORY_HISTORY_CAP {
+            if self.line_count < limit {
+                let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.config.path)
+                else {
+                    return;
+                };
+                if writeln!(file, "{line}").is_ok() {
+                    self.recent_lines.push_back(line.to_owned());
+                    self.line_count = self.recent_lines.len();
+                }
+            } else {
+                while self.recent_lines.len() >= limit {
+                    self.recent_lines.pop_front();
+                }
+                self.recent_lines.push_back(line.to_owned());
+                write_lines(&self.config.path, &self.recent_lines);
+                self.line_count = self.recent_lines.len();
+            }
+            return;
+        }
+
         let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -208,12 +268,12 @@ impl TransferLog {
         else {
             return;
         };
-        let _ = writeln!(file, "{line}");
+        if writeln!(file, "{line}").is_err() {
+            return;
+        }
         drop(file);
         self.line_count = self.line_count.saturating_add(1);
-        let limit = self.config.history_count as usize;
-        let hysteresis = (limit / 2).max(256);
-        if limit > 0 && self.line_count > limit.saturating_add(hysteresis) {
+        if limit > 0 && self.line_count > limit {
             trim_history(&self.config.path, limit);
             self.line_count = limit;
         }
@@ -227,6 +287,16 @@ impl Drop for TransferLog {
             trim_history(&self.config.path, limit);
             self.line_count = limit;
         }
+    }
+}
+
+fn write_lines(path: &str, lines: &VecDeque<String>) {
+    if let Ok(out) = std::fs::File::create(path) {
+        let mut writer = std::io::BufWriter::new(out);
+        for line in lines {
+            let _ = writeln!(writer, "{line}");
+        }
+        let _ = writer.flush();
     }
 }
 

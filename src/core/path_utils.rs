@@ -143,9 +143,49 @@ pub fn strip_extended_prefix(path: &str) -> String {
     path.to_owned()
 }
 
+/// Zero-allocation slice normalizer for clean, absolute ASCII drive paths (`X:\...`) without
+/// forward slashes, repeated backslashes, or `.`/`..` segments.
+fn fast_absolute_local_slice(path: &str) -> Option<&str> {
+    if !path.is_ascii() {
+        return None;
+    }
+    let stripped = if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        if rest.starts_with("UNC\\") || rest.starts_with("unc\\") {
+            return None;
+        }
+        rest
+    } else {
+        path
+    };
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    if stripped.contains('/') || stripped[3..].contains("\\\\") {
+        return None;
+    }
+    if stripped[3..]
+        .split('\\')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let mut trimmed = stripped;
+    while trimmed.len() > 3 && trimmed.ends_with('\\') {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    Some(trimmed)
+}
+
 /// True when both paths normalize to the exact same syntactic path string (case-insensitive),
 /// without opening file handles on disk or over SMB.
 pub fn is_same_path_syntactic(path1: &str, path2: &str) -> bool {
+    if let (Some(a), Some(b)) = (
+        fast_absolute_local_slice(path1),
+        fast_absolute_local_slice(path2),
+    ) {
+        return a.eq_ignore_ascii_case(b);
+    }
     let p1 = to_lower(&trim_trailing_slashes(&strip_extended_prefix(
         &normalize_path(path1, false),
     )));

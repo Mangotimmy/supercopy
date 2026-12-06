@@ -285,18 +285,41 @@ impl Read for OutgoingFileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("integration-tmp")
+            .join(format!(
+                "supercopy_mmap_{tag}_{}_{}_{}",
+                std::process::id(),
+                stamp,
+                seq
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn shared_mapping_reuses_section_and_reads_exact_bytes() {
-        let dir = std::env::temp_dir().join(format!("supercopy_mmap_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = test_temp_dir("shared");
         let path = dir.join("sample.bin");
         let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &payload).unwrap();
 
         let m1 = SharedFileMapping::open_cached(&path).unwrap();
         let m2 = SharedFileMapping::open_cached(&path).unwrap();
-        assert!(Arc::ptr_eq(&m1, &m2), "concurrent openers should share one mapping");
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "concurrent openers should share one mapping"
+        );
 
         let mut out = Vec::new();
         m1.reader().read_to_end(&mut out).unwrap();
@@ -309,8 +332,7 @@ mod tests {
 
     #[test]
     fn empty_file_falls_back_to_regular_file_reader() {
-        let dir = std::env::temp_dir().join(format!("supercopy_mmap_empty_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = test_temp_dir("empty");
         let path = dir.join("empty.bin");
         std::fs::write(&path, b"").unwrap();
 
@@ -320,6 +342,7 @@ mod tests {
         reader.read_to_end(&mut out).unwrap();
         assert!(out.is_empty());
 
+        drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

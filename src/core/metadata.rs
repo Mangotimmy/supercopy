@@ -99,9 +99,17 @@ pub fn copy_attributes(source_path: &str, destination_path: &str) -> bool {
     )
 }
 
+fn filetime_to_i64(ft: FILETIME) -> i64 {
+    (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+}
+
 /// Copies timestamps and/or attributes directly from an open source handle to an open destination
 /// handle before closing them, avoiding redundant `CreateFileW`/`CloseHandle` and
-/// `SetFileAttributesW` round-trips per file over SMB.
+/// `SetFileAttributesW` round-trips per file.
+///
+/// Combines timestamps and attributes into a single `SetFileInformationByHandle(FileBasicInfo)`
+/// syscall on NTFS/modern volumes, falling back to separate `SetFileTime` and `FileBasicInfo`
+/// calls if a filesystem rejects the combined update.
 ///
 /// Returns `(timestamps_applied, attributes_applied)`.
 pub fn copy_metadata_by_handles(
@@ -117,6 +125,45 @@ pub fn copy_metadata_by_handles(
     // SAFETY: `source_handle` is a valid open handle and `info` is a valid out-parameter.
     if unsafe { GetFileInformationByHandle(source_handle, &mut info) }.is_err() {
         return (false, false);
+    }
+
+    let settable = if preserve_attributes {
+        normalize_settable_attributes(info.dwFileAttributes)
+    } else {
+        0
+    };
+    let combined = FILE_BASIC_INFO {
+        CreationTime: if preserve_timestamps {
+            filetime_to_i64(info.ftCreationTime)
+        } else {
+            0
+        },
+        LastAccessTime: if preserve_timestamps {
+            filetime_to_i64(info.ftLastAccessTime)
+        } else {
+            0
+        },
+        LastWriteTime: if preserve_timestamps {
+            filetime_to_i64(info.ftLastWriteTime)
+        } else {
+            0
+        },
+        ChangeTime: 0,
+        FileAttributes: settable,
+    };
+    // SAFETY: `destination_handle` is open with `GENERIC_WRITE` (includes `FILE_WRITE_ATTRIBUTES`)
+    // and `combined` matches `FileBasicInfo`.
+    if unsafe {
+        SetFileInformationByHandle(
+            destination_handle,
+            FileBasicInfo,
+            &combined as *const FILE_BASIC_INFO as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        return (true, true);
     }
 
     let timestamps_ok = if preserve_timestamps {
@@ -136,7 +183,6 @@ pub fn copy_metadata_by_handles(
     };
 
     let attributes_ok = if preserve_attributes {
-        let settable = normalize_settable_attributes(info.dwFileAttributes);
         let basic_info = FILE_BASIC_INFO {
             CreationTime: 0,
             LastAccessTime: 0,

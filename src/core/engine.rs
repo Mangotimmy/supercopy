@@ -21,22 +21,23 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     DuplicateHandle, GetLastError, BOOL, BOOLEAN, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
-    ERROR_CRC, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
-    ERROR_WRITE_FAULT, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, ERROR_CRC, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_SUPPORTED,
+    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, ERROR_WRITE_FAULT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CopyFileExW, CreateFileW, DeleteFileW, FileDispositionInfo, FindFirstFileW, FindNextFileW,
     FlushFileBuffers, GetDiskFreeSpaceW, GetDriveTypeW, GetFileAttributesW, GetFileSizeEx,
     GetVolumePathNameW, MoveFileExW, ReadFile, RemoveDirectoryW, SetEndOfFile, SetFileAttributesW,
-    SetFileInformationByHandle, SetFilePointerEx, WriteFile, CREATE_ALWAYS, DELETE,
+    SetFileInformationByHandle, SetFilePointerEx, WriteFile, CREATE_ALWAYS, CREATE_NEW, DELETE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_DISPOSITION_INFO,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    INVALID_FILE_ATTRIBUTES, LPPROGRESS_ROUTINE_CALLBACK_REASON, MOVEFILE_REPLACE_EXISTING,
-    MOVE_FILE_FLAGS, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+    WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, ResetEvent, SetEvent,
@@ -1031,7 +1032,10 @@ fn resolve_queue_limit(
                         true
                     }
                 } else {
-                    dst_facts.is_rotational == Some(true)
+                    let dst_is_network_or_remote = dst_facts.is_network || is_remote_url(dst_path);
+                    src_facts.is_rotational == Some(true)
+                        || dst_facts.is_rotational == Some(true)
+                        || (!dst_is_network_or_remote && dst_facts.is_rotational.is_none())
                 }
             }
         }
@@ -1275,6 +1279,107 @@ impl VolumeProbeCache {
     fn is_network(&self, path: &str) -> bool {
         self.facts_for(path).is_network
     }
+
+    /// Zero-allocation fast check whether `path` maps to the cached volume root `cached_root`.
+    fn root_matches(cached_root: &str, path: &str) -> bool {
+        let root_bytes = cached_root.as_bytes();
+        if root_bytes.len() == 3
+            && root_bytes[0].is_ascii_uppercase()
+            && root_bytes[1] == b':'
+            && root_bytes[2] == b'\\'
+        {
+            let trimmed = path.trim();
+            let clean = trimmed.strip_prefix("\\\\?\\").unwrap_or(trimmed);
+            let bytes = clean.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0].to_ascii_uppercase() == root_bytes[0]
+                && bytes[1] == b':'
+            {
+                return true;
+            }
+        }
+        Self::root_for(path) == cached_root
+    }
+}
+
+const SPEED_SAMPLE_COALESCE_NS: i64 = 25_000_000;
+
+/// Zero-allocation slice returning the parent directory of `path`, preserving drive roots (`X:\`).
+fn parent_dir_slice(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rfind(['\\', '/']) {
+        Some(pos) if pos > 0 => {
+            if pos == 2 && trimmed.as_bytes()[1] == b':' {
+                &trimmed[..=pos]
+            } else {
+                &trimmed[..pos]
+            }
+        }
+        _ => "",
+    }
+}
+
+/// Run-scoped concurrent cache of destination parent directories confirmed to exist.
+///
+/// Uses `RwLock<HashSet<String>>` so concurrent workers share read-only hits without serializing
+/// on an exclusive mutex, and is cleared at every `CopyEngine::start()`.
+struct ParentDirCache {
+    dirs: RwLock<HashSet<String>>,
+}
+
+impl ParentDirCache {
+    fn new() -> Self {
+        Self {
+            dirs: RwLock::new(HashSet::new()),
+        }
+    }
+
+    fn clear(&self) {
+        self.dirs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn ensure_exists(&self, dir_path: &str) -> bool {
+        let key = canonical_path_key(dir_path);
+        if key.is_empty() {
+            return true;
+        }
+        {
+            let known = self
+                .dirs
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if known.contains(&key) {
+                return true;
+            }
+        }
+        if ensure_directory_exists(dir_path) {
+            self.dirs
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-worker thread-local scratch cache (fresh per `CopyEngine::start()`) avoiding repeated
+/// lock acquisitions and allocations when consecutive items share the same parent folder or
+/// `(source_volume, destination_volume)` pair.
+#[derive(Default)]
+struct WorkerScratch {
+    last_parent: String,
+    last_gate_roots: Option<(String, String)>,
+    last_gate: Option<(Arc<QueueGate>, usize)>,
+}
+
+enum DirectSmallFileOutcome {
+    Finished,
+    DestinationAlreadyExists,
 }
 
 /// All state a worker thread needs. The owner (`CopyEngine`) keeps the joiner handles separate.
@@ -1311,9 +1416,12 @@ struct Shared {
     directory_moves: Mutex<Vec<JobItem>>,
     sync_items: Mutex<Vec<JobItem>>,
     leaf_directory_ids: Mutex<HashSet<u64>>,
-    known_directories: Mutex<HashSet<String>>,
+    parent_dir_cache: ParentDirCache,
     speed_samples: Mutex<VecDeque<SpeedSample>>,
+    pending_speed_bytes: AtomicU64,
+    last_speed_flush_ns: AtomicI64,
     callbacks: Mutex<Callbacks>,
+    has_item_status_callback: AtomicBool,
     reporting_progress: AtomicBool,
     last_progress_report_ns: AtomicI64,
     clock_origin: Instant,
@@ -1323,14 +1431,17 @@ struct Shared {
     streamed_hashes: Mutex<HashMap<u64, Vec<u8>>>,
     /// Per-run file log writer (UI-free; see `core::transfer_log`).
     transfer_log: Mutex<Option<crate::core::transfer_log::TransferLog>>,
+    has_transfer_log: AtomicBool,
     /// Optional crash-safe resume journal (Feature #1).
     resume_journal: Mutex<Option<crate::core::journal::ResumeJournal>>,
+    has_resume_journal: AtomicBool,
     /// Optional undo/rollback transaction log (Feature #5).
     undo_log: Mutex<Option<crate::core::undo::UndoLog>>,
+    undo_recording_enabled: AtomicBool,
     /// Dynamic shared token-bucket rate limiter (`0` = unlimited).
     rate_limiter: Arc<crate::core::rate_limiter::TokenBucketRateLimiter>,
     /// Per-drive/mount bounded concurrency gates when `disk_aware_queue` is enabled.
-    drive_queue_locks: Mutex<HashMap<String, Arc<QueueGate>>>,
+    drive_queue_locks: RwLock<HashMap<String, Arc<QueueGate>>>,
     /// Run-scoped volume topology and filesystem capability cache.
     volume_probe_cache: VolumeProbeCache,
     #[cfg(test)]
@@ -1505,11 +1616,13 @@ mod phase3_engine_tests {
             supports_block_cloning: false,
         };
 
-        // 1. Auto SSD -> capped at 4 per queue instead of 16..32 threads.
+        // 1. Auto SSD -> capped at 4 per queue (or host effective_workers on low-core CI runners)
+        //    instead of 16..32 threads.
         let auto_opts = CopyOptions::default();
+        let auto_eff = auto_opts.effective_workers();
         assert_eq!(
             resolve_queue_limit(&ssd_c, &ssd_c, r"C:\a.bin", r"C:\b.bin", &auto_opts),
-            AUTO_SSD_PER_QUEUE_LIMIT
+            AUTO_SSD_PER_QUEUE_LIMIT.min(auto_eff)
         );
 
         // 2. Explicit NvmeTurbo (workers=16, DiffHdd, disk_aware_queue=true) -> bounded to 8 per drive.
@@ -1529,13 +1642,37 @@ mod phase3_engine_tests {
             16
         );
 
-        // 3. Same HDD or SSD -> HDD serializes to 1 unless parallel_drives forces parallel.
+        // 3. Same HDD, SSD <-> HDD, or unknown local destination media serializes to 1
+        //    unless parallel_drives forces parallel.
+        let unknown_x = VolumeFacts {
+            disk_number: Some(5),
+            is_network: false,
+            is_removable: false,
+            is_rotational: None,
+            supports_block_cloning: false,
+        };
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &ssd_d, r"C:\a.bin", r"D:\b.bin", &auto_opts),
+            AUTO_SSD_PER_QUEUE_LIMIT.min(auto_eff)
+        );
         assert_eq!(
             resolve_queue_limit(&hdd_e, &hdd_e, r"E:\a.bin", r"E:\b.bin", &auto_opts),
             1
         );
         assert_eq!(
             resolve_queue_limit(&ssd_c, &hdd_e, r"C:\a.bin", r"E:\b.bin", &auto_opts),
+            1
+        );
+        assert_eq!(
+            resolve_queue_limit(&hdd_e, &ssd_c, r"E:\a.bin", r"C:\b.bin", &auto_opts),
+            1
+        );
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &unknown_x, r"C:\a.bin", r"X:\b.bin", &auto_opts),
+            1
+        );
+        assert_eq!(
+            resolve_queue_limit(&unknown_x, &unknown_x, r"X:\a.bin", r"X:\b.bin", &auto_opts),
             1
         );
         let forced_opts = CopyOptions {
@@ -1548,13 +1685,21 @@ mod phase3_engine_tests {
             4
         );
 
-        // 4. Removable USB/SD and Network/SMB bounds.
+        // 4. Removable USB/SD and Network/SMB bounds (both Auto and explicit high-worker caps).
+        let explicit_high = CopyOptions {
+            workers: 8,
+            ..CopyOptions::default()
+        };
         assert_eq!(
             resolve_queue_limit(&usb_f, &usb_g, r"F:\a.bin", r"G:\b.bin", &auto_opts),
             1
         );
         assert_eq!(
             resolve_queue_limit(&ssd_c, &usb_f, r"C:\a.bin", r"F:\b.bin", &auto_opts),
+            REMOVABLE_MIXED_PER_QUEUE_LIMIT.min(auto_eff)
+        );
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &usb_f, r"C:\a.bin", r"F:\b.bin", &explicit_high),
             REMOVABLE_MIXED_PER_QUEUE_LIMIT
         );
         assert_eq!(
@@ -1564,6 +1709,16 @@ mod phase3_engine_tests {
                 r"C:\a.bin",
                 r"\\nas\share\b.bin",
                 &auto_opts
+            ),
+            NETWORK_PER_QUEUE_LIMIT.min(auto_eff)
+        );
+        assert_eq!(
+            resolve_queue_limit(
+                &ssd_c,
+                &net_z,
+                r"C:\a.bin",
+                r"\\nas\share\b.bin",
+                &explicit_high
             ),
             NETWORK_PER_QUEUE_LIMIT
         );
@@ -1829,35 +1984,101 @@ mod phase3_engine_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn parent_dir_cache_and_slice_helpers_cache_hits_and_reset_on_clear() {
+        assert_eq!(parent_dir_slice(r"C:\Temp\Sub\file.bin"), r"C:\Temp\Sub");
+        assert_eq!(parent_dir_slice(r"C:\file.bin"), r"C:\");
+        assert_eq!(parent_dir_slice(r"\\nas\share\file.bin"), r"\\nas\share");
+        assert_eq!(parent_dir_slice("file.bin"), "");
+
+        assert!(VolumeProbeCache::root_matches(r"C:\", r"c:\dir\file.bin"));
+        assert!(VolumeProbeCache::root_matches(
+            r"C:\",
+            r"\\?\C:\dir\file.bin"
+        ));
+        assert!(!VolumeProbeCache::root_matches(r"C:\", r"D:\dir\file.bin"));
+        assert!(VolumeProbeCache::root_matches(
+            r"\\nas\share",
+            r"\\NAS\Share\sub\a.bin"
+        ));
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("integration-tmp")
+            .join(format!(
+                "sc_stage4_parent_cache_{}_{}",
+                std::process::id(),
+                stamp
+            ));
+        let nested = base.join("a").join("b");
+        let nested_str = nested.to_string_lossy().into_owned();
+        let cache = ParentDirCache::new();
+        assert!(cache.ensure_exists(&nested_str));
+        assert!(nested.is_dir());
+        assert!(cache.ensure_exists(&nested_str));
+        assert_eq!(cache.dirs.read().unwrap().len(), 1);
+        cache.clear();
+        assert!(cache.dirs.read().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 impl Shared {
     fn queue_gate(&self, destination: &str) -> Arc<QueueGate> {
         let key = self.volume_probe_cache.disk_queue_key(destination);
+        {
+            let locks = self
+                .drive_queue_locks
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(gate) = locks.get(&key) {
+                return Arc::clone(gate);
+            }
+        }
         let mut locks = self
             .drive_queue_locks
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(QueueGate::new())))
     }
 
-    fn acquire_queue_gate(
+    fn acquire_queue_gate_cached(
         &self,
         source: &str,
         destination: &str,
         options: &CopyOptions,
+        scratch: &mut WorkerScratch,
     ) -> Option<QueueGateGuard> {
+        if let (Some((cached_src, cached_dst)), Some((gate, limit))) =
+            (&scratch.last_gate_roots, &scratch.last_gate)
+        {
+            if VolumeProbeCache::root_matches(cached_src, source)
+                && VolumeProbeCache::root_matches(cached_dst, destination)
+            {
+                return gate.acquire(*limit, &self.cancel_requested);
+            }
+        }
         let src_facts = self.volume_probe_cache.facts_for(source);
         let dst_facts = self.volume_probe_cache.facts_for(destination);
         let limit = resolve_queue_limit(&src_facts, &dst_facts, source, destination, options);
         let gate = self.queue_gate(destination);
+        scratch.last_gate_roots = Some((
+            VolumeProbeCache::root_for(source),
+            VolumeProbeCache::root_for(destination),
+        ));
+        scratch.last_gate = Some((Arc::clone(&gate), limit));
         gate.acquire(limit, &self.cancel_requested)
     }
 
     fn notify_queue_gates(&self) {
         let gates: Vec<Arc<QueueGate>> = self
             .drive_queue_locks
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
             .cloned()
@@ -1979,27 +2200,24 @@ impl Shared {
             });
     }
 
-    /// Ensures `dir_path` exists, caching verified directories per run so thousands of files in
-    /// the same folder do not repeatedly issue `GetFileAttributesW`/`CreateDirectoryW` over SMB.
+    /// Ensures `dir_path` exists, caching verified directories per run in `ParentDirCache`.
     fn ensure_directory_cached(&self, dir_path: &str) -> bool {
-        let key = canonical_path_key(dir_path);
-        if key.is_empty() {
+        self.parent_dir_cache.ensure_exists(dir_path)
+    }
+
+    /// Fast-path parent directory ensure using per-worker `scratch.last_parent` before touching
+    /// the shared `ParentDirCache` `RwLock`.
+    fn ensure_parent_dir_for_dest(&self, destination: &str, scratch: &mut WorkerScratch) -> bool {
+        let parent = parent_dir_slice(destination);
+        if parent.is_empty() {
             return true;
         }
-        {
-            let known = self
-                .known_directories
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if known.contains(&key) {
-                return true;
-            }
+        if parent == scratch.last_parent {
+            return true;
         }
-        if ensure_directory_exists(dir_path) {
-            self.known_directories
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key);
+        if self.parent_dir_cache.ensure_exists(parent) {
+            scratch.last_parent.clear();
+            scratch.last_parent.push_str(parent);
             true
         } else {
             false
@@ -2122,9 +2340,10 @@ impl Shared {
             record_failure_detail(&item.source, &item.error_message);
         }
         // Per-item file log (UI-free). Done/Failed are terminal states, so each item is logged once.
-        // Compute any requested file hash OUTSIDE the transfer_log mutex so hashing a large file
-        // never stalls other worker threads (and falls back to destination for completed Moves).
-        if matches!(item.state, ItemState::Done | ItemState::Failed) {
+        // Fast atomic guard skips both mutex locks when logging is disabled.
+        if matches!(item.state, ItemState::Done | ItemState::Failed)
+            && self.has_transfer_log.load(Ordering::Acquire)
+        {
             let hash_request = if item.state == ItemState::Done {
                 self.transfer_log.lock().ok().and_then(|guard| {
                     let log = guard.as_ref()?;
@@ -2167,42 +2386,43 @@ impl Shared {
         }
         // Crash-safe resume journal checkpoint + undo transaction log (Features #1 & #5).
         if item.state == ItemState::Done {
-            if let Ok(mut guard) = self.resume_journal.lock() {
-                if let Some(journal) = guard.as_mut() {
-                    let _ = journal.record_completed(item);
+            if self.has_resume_journal.load(Ordering::Acquire) {
+                if let Ok(mut guard) = self.resume_journal.lock() {
+                    if let Some(journal) = guard.as_mut() {
+                        let _ = journal.record_completed(item);
+                    }
                 }
             }
-            if !is_remote_url(&item.source) && !is_remote_url(&item.destination) {
-                let opts = self.options_snapshot();
-                if !opts.dry_run
-                    && !opts.transfer_mode.is_verify()
-                    && !opts.transfer_mode.is_delete()
-                {
-                    if let Ok(mut guard) = self.undo_log.lock() {
-                        if let Some(undo) = guard.as_mut() {
-                            let action = if item.is_directory {
-                                crate::core::undo::UndoAction::CreatedDir {
-                                    dest: item.destination.clone(),
-                                }
-                            } else if item.kind == JobKind::Move {
-                                crate::core::undo::UndoAction::MovedFile {
-                                    from: item.source.clone(),
-                                    to: item.destination.clone(),
-                                }
-                            } else {
-                                crate::core::undo::UndoAction::CreatedFile {
-                                    dest: item.destination.clone(),
-                                }
-                            };
-                            let _ = undo.record(&action);
-                        }
+            if self.undo_recording_enabled.load(Ordering::Acquire)
+                && !is_remote_url(&item.source)
+                && !is_remote_url(&item.destination)
+            {
+                if let Ok(mut guard) = self.undo_log.lock() {
+                    if let Some(undo) = guard.as_mut() {
+                        let action = if item.is_directory {
+                            crate::core::undo::UndoAction::CreatedDir {
+                                dest: item.destination.clone(),
+                            }
+                        } else if item.kind == JobKind::Move {
+                            crate::core::undo::UndoAction::MovedFile {
+                                from: item.source.clone(),
+                                to: item.destination.clone(),
+                            }
+                        } else {
+                            crate::core::undo::UndoAction::CreatedFile {
+                                dest: item.destination.clone(),
+                            }
+                        };
+                        let _ = undo.record(&action);
                     }
                 }
             }
         }
-        let callback = self.lock_callbacks().item_status.clone();
-        if let Some(callback) = callback {
-            let _ = catch_unwind(AssertUnwindSafe(|| callback(item)));
+        if self.has_item_status_callback.load(Ordering::Acquire) {
+            let callback = self.lock_callbacks().item_status.clone();
+            if let Some(callback) = callback {
+                let _ = catch_unwind(AssertUnwindSafe(|| callback(item)));
+            }
         }
     }
 
@@ -2245,6 +2465,31 @@ impl Shared {
     }
 
     fn record_speed_sample(&self, bytes_transferred: u64) {
+        if bytes_transferred == 0 {
+            return;
+        }
+        self.pending_speed_bytes
+            .fetch_add(bytes_transferred, Ordering::Relaxed);
+        let now_ns = self.clock_origin.elapsed().as_nanos() as i64;
+        let last_ns = self.last_speed_flush_ns.load(Ordering::Relaxed);
+        if now_ns - last_ns < SPEED_SAMPLE_COALESCE_NS {
+            return;
+        }
+        if self
+            .last_speed_flush_ns
+            .compare_exchange(last_ns, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.flush_pending_speed_samples();
+    }
+
+    fn flush_pending_speed_samples(&self) {
+        let pending = self.pending_speed_bytes.swap(0, Ordering::AcqRel);
+        if pending == 0 {
+            return;
+        }
         let now = Instant::now();
         let mut samples = self
             .speed_samples
@@ -2252,7 +2497,7 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         samples.push_back(SpeedSample {
             time: now,
-            bytes: bytes_transferred,
+            bytes: pending,
         });
         while let Some(front) = samples.front() {
             if now.duration_since(front.time) > Duration::from_millis(1000) {
@@ -2264,6 +2509,7 @@ impl Shared {
     }
 
     fn calculate_speed_and_eta(&self) -> (f64, f64) {
+        self.flush_pending_speed_samples();
         let mut speed_bps = 0.0f64;
         let mut eta_seconds = -1.0f64;
         let (oldest, total_bytes_in_window) = {
@@ -2409,7 +2655,13 @@ impl Shared {
         }
     }
 
-    fn process_item(&self, mut item: JobItem, buffer: &mut [u8], options: &CopyOptions) {
+    fn process_item(
+        &self,
+        mut item: JobItem,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+        scratch: &mut WorkerScratch,
+    ) {
         // Per-item Queued state before work starts (P2-13).
         item.state = ItemState::Queued;
         self.notify_item_status(&item);
@@ -2418,7 +2670,7 @@ impl Shared {
         // first, before any local file API (including the symlink probe), so an
         // `ftp://`/`webdav://` URL is never handed to std::fs or a Win32 file function. Directory
         // items keep the existing directory path.
-        if !item.is_directory {
+        if !item.is_directory && is_remote_url(&item.source) && is_remote_url(&item.destination) {
             let source_endpoint = RemoteEndpoint::parse(&item.source);
             let destination_endpoint = RemoteEndpoint::parse(&item.destination);
             if source_endpoint.is_remote() && destination_endpoint.is_remote() {
@@ -2447,7 +2699,7 @@ impl Shared {
         if item.is_directory {
             self.process_directory_item(item, options);
         } else {
-            self.process_file_item(item, buffer, options);
+            self.process_file_item(item, buffer, options, scratch);
         }
     }
 
@@ -2839,7 +3091,13 @@ impl Shared {
         (same_size_and_mtime, source_is_newer)
     }
 
-    fn process_file_item(&self, mut item: JobItem, buffer: &mut [u8], options: &CopyOptions) {
+    fn process_file_item(
+        &self,
+        mut item: JobItem,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+        scratch: &mut WorkerScratch,
+    ) {
         item.state = ItemState::Copying;
         self.notify_item_status(&item);
 
@@ -2908,28 +3166,30 @@ impl Shared {
 
         // Any remote endpoint (FTP/FTPS, WebDAV/WebDAVS, SFTP) is handled before local file APIs
         // so an `sftp://` URL can never reach `file_exists`, `is_same_path` or any Win32 call.
-        let source_endpoint = RemoteEndpoint::parse(&item.source);
-        let destination_endpoint = RemoteEndpoint::parse(&item.destination);
-        if source_endpoint.is_remote() || destination_endpoint.is_remote() {
-            if options.transfer_mode.is_verify() {
-                item.state = ItemState::Failed;
-                item.error_message = "Verify mode is not supported directly against a remote endpoint; download the file first".to_string();
-                self.failed_files.fetch_add(1, Ordering::SeqCst);
-                self.notify_item_status(&item);
+        if is_remote_url(&item.source) || is_remote_url(&item.destination) {
+            let source_endpoint = RemoteEndpoint::parse(&item.source);
+            let destination_endpoint = RemoteEndpoint::parse(&item.destination);
+            if source_endpoint.is_remote() || destination_endpoint.is_remote() {
+                if options.transfer_mode.is_verify() {
+                    item.state = ItemState::Failed;
+                    item.error_message = "Verify mode is not supported directly against a remote endpoint; download the file first".to_string();
+                    self.failed_files.fetch_add(1, Ordering::SeqCst);
+                    self.notify_item_status(&item);
+                    return;
+                }
+                if options.dry_run {
+                    let actual_size = item.size;
+                    item.bytes_transferred = actual_size;
+                    item.state = ItemState::Done;
+                    self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
+                    self.completed_files.fetch_add(1, Ordering::SeqCst);
+                    self.notify_item_status(&item);
+                    self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
+                    return;
+                }
+                self.execute_ftp_transfer(&mut item, options);
                 return;
             }
-            if options.dry_run {
-                let actual_size = item.size;
-                item.bytes_transferred = actual_size;
-                item.state = ItemState::Done;
-                self.completed_bytes.fetch_add(actual_size, Ordering::SeqCst);
-                self.completed_files.fetch_add(1, Ordering::SeqCst);
-                self.notify_item_status(&item);
-                self.trigger_progress(false, item.id, &get_file_name(&item.source), actual_size, actual_size);
-                return;
-            }
-            self.execute_ftp_transfer(&mut item, options);
-            return;
         }
 
         if options.transfer_mode.is_verify() {
@@ -3364,8 +3624,8 @@ impl Shared {
             return;
         }
 
-        // Ensure the target folder exists (cached per run so SMB folders are not re-probed per file).
-        self.ensure_directory_cached(&get_parent_directory(&item.destination));
+        // Ensure the target folder exists (worker-local scratch -> run-scoped RwLock cache).
+        self.ensure_parent_dir_for_dest(&item.destination, scratch);
 
         // Hardlink reproduction: coordinate across workers so sibling links wait until the first
         // canonical copy finishes on disk (never linking to a non-existent or half-written file,
@@ -3580,6 +3840,9 @@ impl Shared {
                 &mut item,
                 &source_extended,
                 &destination_extended,
+                buffer,
+                dest_exists,
+                dest_meta.as_ref(),
                 options,
             ) {
                 if item.state == ItemState::Done {
@@ -3606,20 +3869,276 @@ impl Shared {
         }
     }
 
+    /// Fast direct-create (`CREATE_NEW`) path for brand-new small files when ADS preservation is
+    /// not requested. Reuses the worker's buffer, writes timestamps and attributes on the open
+    /// destination handle via a single `FileBasicInfo` call before closing, and marks
+    /// `FileDispositionInfo` delete-on-close on any error or cancel so no partial file survives.
+    fn execute_small_file_direct_create(
+        &self,
+        item: &mut JobItem,
+        source_extended: &str,
+        destination_extended: &str,
+        buffer: &mut [u8],
+        options: &CopyOptions,
+    ) -> DirectSmallFileOutcome {
+        let source_wide = to_wide(source_extended);
+        // SAFETY: `source_wide` is NUL-terminated; the handle is owned by `ScopedHandle`.
+        let source_raw = unsafe {
+            CreateFileW(
+                wide_ptr(&source_wide),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                HANDLE(std::ptr::null_mut()),
+            )
+        };
+        let mut source_handle = match source_raw {
+            Ok(h) if !h.is_invalid() => ScopedHandle::new(h),
+            _ => {
+                let err = last_error_code();
+                self.classify_failure(item, err, &format_error_message(err));
+                self.notify_item_status(item);
+                return DirectSmallFileOutcome::Finished;
+            }
+        };
+
+        if self.cancel_requested.load(Ordering::Acquire) {
+            source_handle.reset(INVALID_HANDLE_VALUE);
+            self.classify_failure(
+                item,
+                ERROR_OPERATION_ABORTED.0,
+                &format_error_message(ERROR_OPERATION_ABORTED.0),
+            );
+            self.notify_item_status(item);
+            return DirectSmallFileOutcome::Finished;
+        }
+
+        let destination_wide = to_wide(destination_extended);
+        let mut dst_flags = FILE_FLAG_SEQUENTIAL_SCAN;
+        if options.write_through {
+            dst_flags |= windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+        }
+        // SAFETY: `destination_wide` is NUL-terminated; `DELETE` enables atomic delete-on-close.
+        let dest_raw = unsafe {
+            CreateFileW(
+                wide_ptr(&destination_wide),
+                GENERIC_WRITE.0 | DELETE.0,
+                FILE_SHARE_READ,
+                None,
+                CREATE_NEW,
+                dst_flags,
+                HANDLE(std::ptr::null_mut()),
+            )
+        };
+        let mut destination_handle = match dest_raw {
+            Ok(h) if !h.is_invalid() => ScopedHandle::new(h),
+            _ => {
+                let err = last_error_code();
+                source_handle.reset(INVALID_HANDLE_VALUE);
+                if err == ERROR_FILE_EXISTS.0 || err == ERROR_ALREADY_EXISTS.0 {
+                    return DirectSmallFileOutcome::DestinationAlreadyExists;
+                }
+                self.classify_failure(item, err, &format_error_message(err));
+                self.notify_item_status(item);
+                return DirectSmallFileOutcome::Finished;
+            }
+        };
+
+        let mut success = true;
+        let mut transfer_error = ERROR_SUCCESS.0;
+        let mut total_written = 0u64;
+        let mut paused_notified = false;
+        let mut fallback_buf = [0u8; 4096];
+        let chunk_buf: &mut [u8] = if buffer.is_empty() {
+            &mut fallback_buf
+        } else {
+            buffer
+        };
+
+        loop {
+            if self.is_paused.load(Ordering::Acquire) {
+                self.wait_if_paused(item, &mut paused_notified);
+            }
+            if self.cancel_requested.load(Ordering::Acquire) {
+                transfer_error = ERROR_OPERATION_ABORTED.0;
+                success = false;
+                break;
+            }
+
+            let mut bytes_read = 0u32;
+            // SAFETY: `source_handle` is valid and `chunk_buf` is writable.
+            let read_ok = unsafe {
+                ReadFile(
+                    source_handle.get(),
+                    Some(chunk_buf),
+                    Some(&mut bytes_read),
+                    None,
+                )
+            }
+            .is_ok();
+            if !read_ok {
+                transfer_error = last_error_code();
+                success = false;
+                break;
+            }
+            if bytes_read == 0 {
+                break;
+            }
+
+            let mut offset = 0usize;
+            let to_write = bytes_read as usize;
+            while offset < to_write {
+                let mut bytes_written = 0u32;
+                // SAFETY: `destination_handle` is valid and `chunk_buf[offset..to_write]` is init.
+                let write_ok = unsafe {
+                    WriteFile(
+                        destination_handle.get(),
+                        Some(&chunk_buf[offset..to_write]),
+                        Some(&mut bytes_written),
+                        None,
+                    )
+                }
+                .is_ok();
+                if !write_ok || bytes_written == 0 {
+                    transfer_error = last_error_code();
+                    success = false;
+                    break;
+                }
+                offset += bytes_written as usize;
+                total_written += bytes_written as u64;
+                self.rate_limiter
+                    .acquire(bytes_written as u64, &self.cancel_requested);
+            }
+            if !success {
+                break;
+            }
+        }
+
+        if success && self.cancel_requested.load(Ordering::Acquire) {
+            transfer_error = ERROR_OPERATION_ABORTED.0;
+            success = false;
+        }
+
+        let (mut timestamps_applied, mut attributes_applied) = (false, false);
+        if success && (options.preserve_timestamps || options.preserve_attributes) {
+            let (ts_ok, attr_ok) = copy_metadata_by_handles(
+                source_handle.get(),
+                destination_handle.get(),
+                options.preserve_timestamps,
+                options.preserve_attributes,
+            );
+            timestamps_applied = ts_ok;
+            attributes_applied = attr_ok;
+        }
+
+        let mut deleted_on_close = false;
+        if !success && destination_handle.is_valid() {
+            if unsafe { SetFilePointerEx(destination_handle.get(), 0, None, FILE_BEGIN) }.is_ok() {
+                let _ = unsafe { SetEndOfFile(destination_handle.get()) };
+            }
+            let disposition = FILE_DISPOSITION_INFO {
+                DeleteFile: BOOLEAN(1),
+            };
+            deleted_on_close = unsafe {
+                SetFileInformationByHandle(
+                    destination_handle.get(),
+                    FileDispositionInfo,
+                    &disposition as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                    core::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            }
+            .is_ok();
+        }
+
+        source_handle.reset(INVALID_HANDLE_VALUE);
+        destination_handle.reset(INVALID_HANDLE_VALUE);
+
+        if !success {
+            let removed =
+                deleted_on_close || self.remove_partial_destination(destination_extended);
+            self.classify_failure(item, transfer_error, &format_error_message(transfer_error));
+            if !removed {
+                item.error_message.push_str(&format!(
+                    " [partial destination could not be removed: {destination_extended}]"
+                ));
+            }
+            self.notify_item_status(item);
+            return DirectSmallFileOutcome::Finished;
+        }
+
+        if options.preserve_timestamps && !timestamps_applied {
+            copy_timestamps(&item.source, &item.destination);
+        }
+        if options.preserve_attributes && !attributes_applied {
+            copy_attributes(&item.source, &item.destination);
+        }
+        if options.preserve_acl {
+            let acl_ok = copy_security_info(
+                &item.source,
+                &item.destination,
+                true,
+                options.preserve_owner,
+            );
+            if !acl_ok && options.log_acl_errors {
+                self.log_acl_error(&item.source, "ACL/owner copy failed");
+            }
+        }
+
+        item.bytes_transferred = total_written;
+        item.state = ItemState::Done;
+        self.completed_bytes
+            .fetch_add(total_written, Ordering::SeqCst);
+        self.completed_files.fetch_add(1, Ordering::SeqCst);
+        self.record_speed_sample(total_written);
+
+        self.notify_item_status(item);
+        self.trigger_progress(
+            false,
+            item.id,
+            &get_file_name(&item.source),
+            total_written,
+            total_written,
+        );
+        DirectSmallFileOutcome::Finished
+    }
+
     fn execute_small_file_copy(
         &self,
         item: &mut JobItem,
         source_extended: &str,
         destination_extended: &str,
+        buffer: &mut [u8],
+        dest_exists: bool,
+        dest_meta: Option<&WIN32_FILE_ATTRIBUTE_DATA>,
         options: &CopyOptions,
     ) -> bool {
+        let mut destination_existed = dest_exists;
+        if !destination_existed && !options.preserve_ads {
+            match self.execute_small_file_direct_create(
+                item,
+                source_extended,
+                destination_extended,
+                buffer,
+                options,
+            ) {
+                DirectSmallFileOutcome::Finished => return true,
+                DirectSmallFileOutcome::DestinationAlreadyExists => {
+                    destination_existed = true;
+                }
+            }
+        }
+
         // Copy into a sibling staging file and only replace the destination afterwards (P1-1).
         let staging_extended = make_staging_path(destination_extended);
-        let destination_existed = file_exists(&item.destination);
-        let mut destination_attributes = INVALID_FILE_ATTRIBUTES;
-        if destination_existed {
-            destination_attributes = get_attributes(&item.destination);
-        }
+        let destination_attributes = if destination_existed {
+            dest_meta
+                .map(|d| d.dwFileAttributes)
+                .unwrap_or_else(|| get_attributes(&item.destination))
+        } else {
+            INVALID_FILE_ATTRIBUTES
+        };
 
         let mut cancel = BOOL(0);
         let cancel_flag = &self.cancel_requested as *const AtomicBool as *const core::ffi::c_void;
@@ -3709,6 +4228,7 @@ impl Shared {
             last_error_code()
         };
 
+        let mut used_copy_fallback = false;
         if !replaced
             && (replace_error == ERROR_SHARING_VIOLATION.0
                 || replace_error == ERROR_ACCESS_DENIED.0)
@@ -3731,6 +4251,7 @@ impl Shared {
                 )
             }
             .is_ok();
+            used_copy_fallback = replaced;
             if !replaced {
                 replace_error = last_error_code();
             }
@@ -3751,7 +4272,7 @@ impl Shared {
             return true;
         }
 
-        if !self.remove_staging_file(&staging_extended) {
+        if (direct_done || used_copy_fallback) && !self.remove_staging_file(&staging_extended) {
             item.error_message =
                 format!("Copied, but a staging file could not be removed: {staging_extended}");
         }
@@ -7450,6 +7971,7 @@ impl Shared {
                         let _ = journal.finish_and_remove();
                     }
                 }
+                self.has_resume_journal.store(false, Ordering::Release);
             }
         }
 
@@ -7473,10 +7995,7 @@ impl Shared {
         // clear() resets a previous cancel/shutdown/seal (P0-1).
         self.queue.clear();
         self.completion_committed.store(false, Ordering::SeqCst);
-        self.known_directories
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.parent_dir_cache.clear();
         self.directory_moves
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7507,6 +8026,9 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.pending_speed_bytes.store(0, Ordering::Relaxed);
+        self.last_speed_flush_ns
+            .store(-SPEED_SAMPLE_COALESCE_NS, Ordering::Relaxed);
         self.last_progress_report_ns
             .store(-PROGRESS_THROTTLE_NS, Ordering::Relaxed);
         self.reporting_progress.store(false, Ordering::SeqCst);
@@ -7591,9 +8113,12 @@ impl CopyEngine {
                 directory_moves: Mutex::new(Vec::new()),
                 sync_items: Mutex::new(Vec::new()),
                 leaf_directory_ids: Mutex::new(HashSet::new()),
-                known_directories: Mutex::new(HashSet::new()),
+                parent_dir_cache: ParentDirCache::new(),
                 speed_samples: Mutex::new(VecDeque::new()),
+                pending_speed_bytes: AtomicU64::new(0),
+                last_speed_flush_ns: AtomicI64::new(-SPEED_SAMPLE_COALESCE_NS),
                 callbacks: Mutex::new(Callbacks::default()),
+                has_item_status_callback: AtomicBool::new(false),
                 reporting_progress: AtomicBool::new(false),
                 last_progress_report_ns: AtomicI64::new(0),
                 clock_origin: Instant::now(),
@@ -7601,10 +8126,13 @@ impl CopyEngine {
                 hardlink_cv: Condvar::new(),
                 streamed_hashes: Mutex::new(HashMap::new()),
                 transfer_log: Mutex::new(None),
+                has_transfer_log: AtomicBool::new(false),
                 resume_journal: Mutex::new(None),
+                has_resume_journal: AtomicBool::new(false),
                 undo_log: Mutex::new(None),
+                undo_recording_enabled: AtomicBool::new(false),
                 rate_limiter: Arc::new(crate::core::rate_limiter::TokenBucketRateLimiter::new(0)),
-                drive_queue_locks: Mutex::new(HashMap::new()),
+                drive_queue_locks: RwLock::new(HashMap::new()),
                 volume_probe_cache: VolumeProbeCache::new(),
                 #[cfg(test)]
                 test_pause_on_next_progress: AtomicBool::new(false),
@@ -7680,11 +8208,22 @@ impl CopyEngine {
                             .resume_journal
                             .lock()
                             .unwrap_or_else(|p| p.into_inner()) = Some(journal);
+                        self.shared
+                            .has_resume_journal
+                            .store(true, Ordering::Release);
                         &filtered_items
                     }
-                    Err(_) => items,
+                    Err(_) => {
+                        self.shared
+                            .has_resume_journal
+                            .store(false, Ordering::Release);
+                        items
+                    }
                 }
             } else {
+                self.shared
+                    .has_resume_journal
+                    .store(false, Ordering::Release);
                 items
             }
         } else {
@@ -7693,19 +8232,30 @@ impl CopyEngine {
                 .resume_journal
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
+            self.shared
+                .has_resume_journal
+                .store(false, Ordering::Release);
             items
         };
 
         // Feature #5 (Undo / Rollback Transaction Log): open a fresh undo log when configured.
-        *self
-            .shared
-            .undo_log
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = options
+        let undo_log = options
             .undo_log_path
             .as_deref()
             .filter(|p| !p.trim().is_empty())
             .and_then(|p| crate::core::undo::UndoLog::create(p).ok());
+        let undo_active = undo_log.is_some()
+            && !options.dry_run
+            && !options.transfer_mode.is_verify()
+            && !options.transfer_mode.is_delete();
+        *self
+            .shared
+            .undo_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = undo_log;
+        self.shared
+            .undo_recording_enabled
+            .store(undo_active, Ordering::Release);
 
         self.shared.reset_for_start(active_items);
         for item in active_items {
@@ -7719,12 +8269,15 @@ impl CopyEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = options.clone();
         // UI-free file log writer: honours file_log_enabled/error_log/log_path/verbosity/history.
         let log_config = crate::core::transfer_log::TransferLogConfig::from_options(options);
+        let opened_log = crate::core::transfer_log::TransferLog::open(log_config);
+        self.shared
+            .has_transfer_log
+            .store(opened_log.is_some(), Ordering::Release);
         *self
             .shared
             .transfer_log
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            crate::core::transfer_log::TransferLog::open(log_config);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = opened_log;
         // `estimate_mode`: pre-scan only top-level non-nested source roots so pre-expanded child
         // items are never re-scanned O(depth) times.
         if options.estimate_mode {
@@ -7776,7 +8329,7 @@ impl CopyEngine {
         self.shared.compute_leaf_directories(items);
         self.shared
             .drive_queue_locks
-            .lock()
+            .write()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         {
@@ -8020,6 +8573,9 @@ impl CopyEngine {
 
     /// Installs (or clears) the per-item status callback.
     pub fn set_item_status_callback(&mut self, callback: Option<ItemStatusCallback>) {
+        self.shared
+            .has_item_status_callback
+            .store(callback.is_some(), Ordering::Release);
         self.shared.lock_callbacks().item_status = callback;
     }
 
@@ -8144,6 +8700,10 @@ impl CopyEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.shared.pending_speed_bytes.store(0, Ordering::Relaxed);
+        self.shared
+            .last_speed_flush_ns
+            .store(-SPEED_SAMPLE_COALESCE_NS, Ordering::Relaxed);
         self.shared
             .worker_handles
             .lock()
@@ -8154,11 +8714,7 @@ impl CopyEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        self.shared
-            .known_directories
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.shared.parent_dir_cache.clear();
         self.shared.completion_committed.store(false, Ordering::SeqCst);
 
         self.shared.is_running.store(false, Ordering::SeqCst);
@@ -8283,6 +8839,7 @@ fn worker_thread_loop(shared: Arc<Shared>) {
             // One documented helper decides buffer vs I/O-unit precedence (see
             // `CopyOptions::io_chunk_bytes`); never allocate from the raw fields here.
             let mut buffer = vec![0u8; options.io_chunk_bytes()];
+            let mut scratch = WorkerScratch::default();
 
             while !shared.cancel_requested.load(Ordering::SeqCst) {
                 let Some(item) = shared.queue.pop(&shared.cancel_requested) else {
@@ -8292,14 +8849,19 @@ fn worker_thread_loop(shared: Arc<Shared>) {
                     break;
                 }
                 let _drive_guard = if options.disk_aware_queue {
-                    match shared.acquire_queue_gate(&item.source, &item.destination, &options) {
+                    match shared.acquire_queue_gate_cached(
+                        &item.source,
+                        &item.destination,
+                        &options,
+                        &mut scratch,
+                    ) {
                         Some(guard) => Some(guard),
                         None => break,
                     }
                 } else {
                     None
                 };
-                shared.process_item(item, &mut buffer, &options);
+                shared.process_item(item, &mut buffer, &options, &mut scratch);
             }
         }
     }));

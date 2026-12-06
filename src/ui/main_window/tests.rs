@@ -130,11 +130,15 @@ fn empty_and_filtered_scan_outcomes_leave_listing_and_cooperate_with_no_confirm_
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let scratch = std::env::temp_dir().join(format!(
-        "supercopy_empty_scan_test_{}_{}",
-        std::process::id(),
-        stamp
-    ));
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("integration-tmp")
+        .join(format!(
+            "supercopy_empty_scan_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+    let _ = std::fs::remove_dir_all(&scratch);
     let src_dir = scratch.join("src");
     let dst_dir = scratch.join("dst");
     std::fs::create_dir_all(&src_dir).unwrap();

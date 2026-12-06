@@ -245,10 +245,18 @@ mod tests {
 
     #[test]
     fn rollback_handles_out_of_order_parallel_log_and_nested_dirs() {
-        let base = std::env::temp_dir().join(format!(
-            "supercopy_undo_order_{}",
-            std::process::id()
-        ));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("integration-tmp")
+            .join(format!(
+                "supercopy_undo_order_{}_{}",
+                std::process::id(),
+                stamp
+            ));
         let _ = fs::remove_dir_all(&base);
         let parent_dir = base.join("dst");
         let child_dir = parent_dir.join("sub");
@@ -271,6 +279,7 @@ mod tests {
             dest: child_dir.to_string_lossy().into_owned(),
         })
         .unwrap();
+        drop(log);
 
         let report = rollback_transaction(&log_path, false).unwrap();
         assert_eq!(report.reverted, 3, "errors: {:?}", report.errors);

@@ -13,13 +13,17 @@ use supercopy::core::engine::{
     clear_direct_io_failure_injection, direct_io_stats, inject_direct_io_failure,
     reset_direct_io_stats, volume_sector_size_for_path, CopyEngine, DirectIoFailureStage,
 };
-use supercopy::core::path_utils::{directory_exists, ensure_directory_exists, file_exists, get_file_size};
+use supercopy::core::metadata::{get_attributes, get_timestamps, set_attributes};
+use supercopy::core::path_utils::{
+    directory_exists, ensure_directory_exists, file_exists, get_file_size, is_same_path_syntactic,
+};
 use supercopy::core::state_machine::EngineState;
 use supercopy::core::types::{
-    CopyOptions, CopyProgress, ItemState, JobItem, JobKind, TransferMode, VerifyErrorAction,
+    ConflictPolicy, CopyOptions, CopyProgress, ItemState, JobItem, JobKind, TransferMode,
+    VerifyErrorAction,
 };
 use windows::Win32::Foundation::{ERROR_DISK_FULL, ERROR_INVALID_PARAMETER};
-use windows::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, FILE_FLAG_NO_BUFFERING};
 
 fn make_item(id: u64, src: &str, dst: &str, size: u64, kind: JobKind) -> JobItem {
     JobItem {
@@ -1171,4 +1175,153 @@ fn direct_io_cancel_removes_the_partial_destination() {
     );
     assert_eq!(direct_io_stats().attempts, 1);
     assert_eq!(engine.progress().completed_bytes, 0);
+}
+
+#[test]
+fn small_file_direct_create_preserves_timestamps_and_readonly_attributes_without_staging_leftovers()
+{
+    let temp_dir = TestTempDir::new("engine_stage4_direct_create");
+    let src_dir = temp_dir.join("src");
+    let dst_dir = temp_dir.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join("readonly_small.bin").to_string_lossy().into_owned();
+    let dst = dst_dir.join("readonly_small.bin").to_string_lossy().into_owned();
+    create_file_with_pattern(&src, 4096);
+
+    let orig_attrs = get_attributes(&src);
+    assert!(set_attributes(&src, orig_attrs | FILE_ATTRIBUTE_READONLY.0));
+    let src_ts = get_timestamps(&src).expect("source timestamps");
+
+    let options = CopyOptions {
+        workers: 4,
+        small_file_bytes: 256 * 1024,
+        verify: false,
+        preserve_timestamps: true,
+        preserve_attributes: true,
+        disk_aware_queue: true,
+        ..CopyOptions::default()
+    };
+    let mut engine = CopyEngine::new();
+    assert!(engine.start(&[make_item(910, &src, &dst, 4096, JobKind::Copy)], &options));
+    engine.wait();
+
+    assert_eq!(engine.state(), EngineState::Completed);
+    assert_eq!(engine.progress().completed_files, 1);
+    assert_eq!(engine.progress().completed_bytes, 4096);
+    assert!(compare_file_contents(&src, &dst));
+    let dst_ts = get_timestamps(&dst).expect("destination timestamps");
+    assert_eq!(dst_ts.last_write.dwLowDateTime, src_ts.last_write.dwLowDateTime);
+    assert_eq!(dst_ts.last_write.dwHighDateTime, src_ts.last_write.dwHighDateTime);
+    assert_ne!(
+        get_attributes(&dst) & FILE_ATTRIBUTE_READONLY.0,
+        0,
+        "readonly attribute must be preserved on the open handle"
+    );
+    for entry in directory_entry_names(&dst_dir) {
+        assert!(
+            !entry.contains("supercopy_tmp"),
+            "direct CREATE_NEW must leave no staging files: {entry}"
+        );
+    }
+}
+
+#[test]
+fn small_file_overwrite_readonly_destination_preserves_atomic_staging_and_leaves_no_tmp() {
+    let temp_dir = TestTempDir::new("engine_stage4_overwrite");
+    let src = temp_dir.join_str("src_new.bin");
+    let dst = temp_dir.join_str("dst_existing.bin");
+    create_file_with_pattern(&src, 4096);
+    std::fs::write(&dst, b"older-readonly-payload").unwrap();
+    let dst_attrs = get_attributes(&dst);
+    assert!(set_attributes(&dst, dst_attrs | FILE_ATTRIBUTE_READONLY.0));
+
+    let options = CopyOptions {
+        workers: 2,
+        small_file_bytes: 256 * 1024,
+        verify: false,
+        transfer_mode: TransferMode::CopyOverwrite,
+        conflict: ConflictPolicy::Overwrite,
+        force_overwrite_readonly: true,
+        ..CopyOptions::default()
+    };
+    let mut engine = CopyEngine::new();
+    assert!(engine.start(&[make_item(911, &src, &dst, 4096, JobKind::Copy)], &options));
+    engine.wait();
+
+    assert_eq!(engine.state(), EngineState::Completed);
+    assert!(compare_file_contents(&src, &dst));
+    for entry in directory_entry_names(temp_dir.path()) {
+        assert!(
+            !entry.contains("supercopy_tmp"),
+            "overwrite path must leave no staging files behind: {entry}"
+        );
+    }
+}
+
+#[test]
+fn small_file_parallel_batch_records_speed_and_exact_totals() {
+    let temp_dir = TestTempDir::new("engine_stage4_batch");
+    let src_dir = temp_dir.join("src");
+    let dst_dir = temp_dir.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let count = 64usize;
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let name = format!("small_{i:03}.bin");
+        let src = src_dir.join(&name).to_string_lossy().into_owned();
+        let dst = dst_dir.join(&name).to_string_lossy().into_owned();
+        create_file_with_pattern(&src, 4096);
+        items.push(make_item((1000 + i) as u64, &src, &dst, 4096, JobKind::Copy));
+    }
+
+    let options = CopyOptions {
+        workers: 4,
+        small_file_bytes: 256 * 1024,
+        verify: false,
+        disk_aware_queue: true,
+        ..CopyOptions::default()
+    };
+    let mut engine = CopyEngine::new();
+    assert!(engine.start(&items, &options));
+    engine.wait();
+
+    assert_eq!(engine.state(), EngineState::Completed);
+    let progress = engine.progress();
+    assert_eq!(progress.completed_files, count as u64);
+    assert_eq!(progress.completed_bytes, (count * 4096) as u64);
+    assert!(
+        progress.current_speed_bps > 0.0,
+        "coalesced speed sampling must report positive speed on completion"
+    );
+    for item in &items {
+        assert!(compare_file_contents(&item.source, &item.destination));
+    }
+    for entry in directory_entry_names(&dst_dir) {
+        assert!(!entry.contains("supercopy_tmp"), "unexpected staging file: {entry}");
+    }
+}
+
+#[test]
+fn syntactic_same_path_fast_path_matches_normalization_rules() {
+    assert!(is_same_path_syntactic(
+        r"C:\Temp\Sub\File.txt",
+        r"c:\temp\sub\file.txt"
+    ));
+    assert!(is_same_path_syntactic(
+        r"\\?\C:\Temp\Sub\File.txt",
+        r"C:\Temp\Sub\File.txt"
+    ));
+    assert!(is_same_path_syntactic(
+        r"C:\Temp\Sub\",
+        r"c:\temp\sub"
+    ));
+    assert!(is_same_path_syntactic(
+        r"C:\Temp\Sub\..\Sub\File.txt",
+        r"C:\Temp\Sub\File.txt"
+    ));
+    assert!(!is_same_path_syntactic(
+        r"C:\Temp\Sub\A.txt",
+        r"C:\Temp\Sub\B.txt"
+    ));
 }
