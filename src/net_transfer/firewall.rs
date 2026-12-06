@@ -916,13 +916,14 @@ pub fn request_elevated_firewall_rule_fix_blocking_for_ports(
                 }
                 .classify();
             }
-            if sei.hProcess.is_invalid() {
+            let h_process = sei.hProcess;
+            if h_process.is_invalid() {
                 return ElevationOutcome::Applied;
             }
-            let wait_res = WaitForSingleObject(sei.hProcess, 20_000);
+            let wait_res = WaitForSingleObject(h_process, 20_000);
             let mut exit_code: u32 = 1;
-            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-            let _ = CloseHandle(sei.hProcess);
+            let _ = GetExitCodeProcess(h_process, &mut exit_code);
+            let _ = CloseHandle(h_process);
             ElevationSignals {
                 launched: true,
                 last_error: 0,

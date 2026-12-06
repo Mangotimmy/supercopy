@@ -225,12 +225,13 @@ fn load_shell_icon_real_path(
             SHGFI_ICON | size_flag,
         )
     };
-    if ok == 0 || shfi.hIcon.is_invalid() {
+    let hicon = shfi.hIcon;
+    if ok == 0 || hicon.is_invalid() {
         return None;
     }
-    let bitmap = hicon_to_d2d_bitmap(target, wic, shfi.hIcon, icon_px);
+    let bitmap = hicon_to_d2d_bitmap(target, wic, hicon, icon_px);
     unsafe {
-        let _ = DestroyIcon(shfi.hIcon);
+        let _ = DestroyIcon(hicon);
     }
     bitmap
 }
@@ -269,12 +270,13 @@ fn load_shell_icon_bitmap(
             SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
         )
     };
-    if ok == 0 || shfi.hIcon.is_invalid() {
+    let hicon = shfi.hIcon;
+    if ok == 0 || hicon.is_invalid() {
         return None;
     }
-    let bitmap = hicon_to_d2d_bitmap(target, wic, shfi.hIcon, icon_px);
+    let bitmap = hicon_to_d2d_bitmap(target, wic, hicon, icon_px);
     unsafe {
-        let _ = DestroyIcon(shfi.hIcon);
+        let _ = DestroyIcon(hicon);
     }
     bitmap
 }

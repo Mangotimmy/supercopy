@@ -297,6 +297,48 @@ pub fn is_destination_inside_source(source: &str, destination: &str) -> bool {
     dst.starts_with(&format!("{src}\\"))
 }
 
+/// True when two remote URLs (`ftp://`, `ftps://`, `sftp://`, `webdav://`, `webdavs://`, `nfs://`)
+/// refer to the same endpoint or `destination` lies inside `source` (guards remote self-copy).
+pub fn is_remote_destination_inside_source(source: &str, destination: &str) -> bool {
+    if !is_remote_url(source) || !is_remote_url(destination) {
+        return false;
+    }
+    fn split_remote_parts(url: &str) -> Option<(String, String)> {
+        let trimmed = url.trim();
+        let scheme_end = trimmed.find("://")?;
+        let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+        let rest = &trimmed[scheme_end + 3..];
+        let (authority, path) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, "/"),
+        };
+        // Strip optional `user:pass@` so credential formatting differences still match.
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority)
+            .to_ascii_lowercase();
+        let clean_path = format!("/{}", path.trim_matches('/'));
+        Some((format!("{scheme}://{host_port}"), clean_path))
+    }
+    let Some((src_origin, src_path)) = split_remote_parts(source) else {
+        return false;
+    };
+    let Some((dst_origin, dst_path)) = split_remote_parts(destination) else {
+        return false;
+    };
+    if src_origin != dst_origin {
+        return false;
+    }
+    if src_path == dst_path {
+        return true;
+    }
+    if src_path == "/" {
+        return true;
+    }
+    dst_path.starts_with(&format!("{src_path}/"))
+}
+
 /// True when both paths are on the same volume (enables the instant `MoveFileExW` rename path).
 ///
 /// Port of `PathUtils::IsSameVolume`.
@@ -984,16 +1026,20 @@ pub fn describe_link_copy_error(error_code: u32) -> String {
 
 /// Creates `dir_path` (and missing parents) when needed. Returns false on failure.
 ///
-/// Port of `PathUtils::EnsureDirectoryExists`.
+/// Port of `PathUtils::EnsureDirectoryExists`. Handles extended-length (`\\?\X:\...`,
+/// `\\?\UNC\server\share\...`) and deeply nested (`>260`-char) trees cleanly without recursing
+/// past volume/share roots or silently ignoring parent creation failures.
 pub fn ensure_directory_exists(dir_path: &str) -> bool {
     let clean = trim_trailing_slashes(&normalize_path(dir_path, false));
-    if clean.is_empty() || directory_exists(&clean) {
+    if clean.is_empty() || is_volume_or_share_root(&clean) || directory_exists(&clean) {
         return true;
     }
 
     let parent = get_parent_directory(&clean);
-    if !parent.is_empty() && parent != clean {
-        ensure_directory_exists(&parent);
+    if !parent.is_empty() && parent != clean && !is_volume_or_share_root(&parent) {
+        if !ensure_directory_exists(&parent) {
+            return false;
+        }
     }
 
     let extended = to_extended_path(&clean);
@@ -1003,6 +1049,27 @@ pub fn ensure_directory_exists(dir_path: &str) -> bool {
         return true;
     }
     crate::core::handle::last_error_code() == ERROR_ALREADY_EXISTS.0 && directory_exists(&clean)
+}
+
+/// True when `path` is a drive root (`C:`, `C:\`, `\\?\C:`, `\\?\C:\`), a UNC server/share root
+/// (`\\server`, `\\server\share`, `\\?\UNC\server\share`), or a bare separator/prefix.
+fn is_volume_or_share_root(path: &str) -> bool {
+    let stripped = strip_extended_prefix(path).replace('/', "\\");
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    // Drive root: "C:"
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    // UNC server or server\share root: "\\server" or "\\server\share"
+    if let Some(rest) = trimmed.strip_prefix("\\\\") {
+        let segs = rest.split('\\').filter(|s| !s.is_empty()).count();
+        return segs <= 2;
+    }
+    false
 }
 
 /// Joins a directory and a relative name with a single backslash.
@@ -1038,20 +1105,30 @@ pub fn combine_path(dir: &str, file_name: &str) -> String {
     result
 }
 
-/// Parent directory (empty for a path without separators).
+/// Parent directory (empty for a path without separators or at a volume/UNC share root).
 ///
 /// Port of `PathUtils::GetParentDirectory`.
 pub fn get_parent_directory(path: &str) -> String {
     let trimmed = trim_trailing_slashes(path);
+    if is_volume_or_share_root(&trimmed) {
+        return String::new();
+    }
     let Some(position) = trimmed.rfind(|character| character == '\\' || character == '/') else {
         return String::new();
     };
     if position == 0 {
         return trimmed[..1].to_owned();
     }
-    // Handle "C:\" (the separator is at index 2 and the drive letter at index 1).
+    // Handle "C:\foo" -> "C:\" (the separator is at index 2 and the drive letter at index 1).
     if position == 2 && trimmed.as_bytes()[1] == b':' {
         return trimmed[..3].to_owned();
+    }
+    // Handle extended drive root "\\?\C:\foo" -> "\\?\C:\".
+    if position == 6
+        && trimmed.starts_with("\\\\?\\")
+        && trimmed.as_bytes().get(5) == Some(&b':')
+    {
+        return trimmed[..7].to_owned();
     }
     trimmed[..position].to_owned()
 }
@@ -1092,10 +1169,45 @@ pub fn get_stem(path: &str) -> String {
 /// A directory queued for scanning, with the Follow-policy ancestor chain used for loop detection.
 struct ScanDirTask {
     path: String,
+    /// Relative path beneath `source_root` (empty for `source_root` itself). Carrying this
+    /// explicitly avoids per-item `GetFullPathNameW` normalization and makes deep (`>260`-char)
+    /// and UNC/DFS trees immune to prefix-slicing flattening bugs.
+    rel_path: String,
     /// Identities (volume serial, file index) of every directory on the path from the scan root.
     ancestors: Vec<(u32, u64)>,
     /// Number of symbolic links dereferenced to reach this directory.
     link_depth: usize,
+}
+
+/// True when `error_code` is a transient network/SMB hiccup worth retrying briefly during scan.
+fn is_transient_smb_scan_error(error_code: u32) -> bool {
+    matches!(
+        error_code,
+        59  // ERROR_UNEXP_NET_ERR
+        | 64  // ERROR_NETNAME_DELETED
+        | 65  // ERROR_NETWORK_ACCESS_DENIED (transient)
+        | 121 // ERROR_SEM_TIMEOUT
+        | 58  // ERROR_BAD_NET_RESP
+        | 1236 // ERROR_CONNECTION_ABORTED
+    )
+}
+
+/// True when `path` carries a true symbolic link or NTFS junction/mount-point reparse tag
+/// (as opposed to benign cloud-placeholder, dedup, or SMB/Docker overlay reparse tags).
+fn is_symlink_or_junction_reparse(path: &str, reserved0: u32) -> bool {
+    if reserved0 == IO_REPARSE_TAG_SYMLINK || reserved0 == IO_REPARSE_TAG_MOUNT_POINT {
+        return true;
+    }
+    if reserved0 != 0 {
+        // Known non-symlink reparse tag reported directly in `WIN32_FIND_DATAW::dwReserved0`
+        // (e.g., OneDrive cloud placeholder, WCI container overlay, dedup).
+        return false;
+    }
+    // Some SMB/Samba servers leave `dwReserved0 == 0`; fall back to inspecting the reparse buffer.
+    match read_reparse_data(path).ok().and_then(|d| reparse_tag(&d)) {
+        Some(tag) => tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT,
+        None => false,
+    }
 }
 
 fn emit_scan_item(
@@ -1338,12 +1450,10 @@ fn scan_directory_with_policy_and_progress_impl(
     let mut dirs_to_visit: VecDeque<ScanDirTask> = VecDeque::new();
     dirs_to_visit.push_back(ScanDirTask {
         path: source_root.to_owned(),
+        rel_path: String::new(),
         ancestors: Vec::new(),
         link_depth: 0,
     });
-
-    let clean_source_root =
-        trim_trailing_slashes(&strip_extended_prefix(&normalize_path(source_root, false)));
 
     while let Some(current) = dirs_to_visit.pop_front() {
         if let Some(cancel) = cancel {
@@ -1374,19 +1484,38 @@ fn scan_directory_with_policy_and_progress_impl(
         }
 
         let search_pattern = combine_path(&to_extended_path(&current.path), "*");
-        let Some((find_handle, mut find_data)) =
-            find_first_entry(&search_pattern, large_fetch)
-        else {
-            if policy == SymlinkPolicy::Follow {
-                let error = last_error_code();
-                issues.push(format!(
-                    "Cannot enumerate '{}': {}",
-                    current.path,
-                    crate::core::handle::format_error_message(error)
-                ));
+        let mut first_entry = find_first_entry(&search_pattern, large_fetch);
+        if first_entry.is_none() {
+            let mut err = last_error_code();
+            // Retry up to 2 times on transient SMB/UNC hiccups (respecting cancel).
+            for attempt in 0..2 {
+                if !is_transient_smb_scan_error(err) {
+                    break;
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+                // Retry with classic FindFirstFileW (large_fetch = false) on SMB hiccups.
+                first_entry = find_first_entry(&search_pattern, false);
+                if first_entry.is_some() {
+                    break;
+                }
+                err = last_error_code();
             }
-            continue;
-        };
+            if first_entry.is_none() {
+                // ERROR_FILE_NOT_FOUND (2) / ERROR_NO_MORE_FILES (18) simply means empty directory.
+                if err != 2 && err != 18 && err != 0 {
+                    issues.push(format!(
+                        "Cannot enumerate '{}': {}",
+                        current.path,
+                        crate::core::handle::format_error_message(err)
+                    ));
+                }
+                continue;
+            }
+        }
+        let (find_handle, mut find_data) = first_entry.unwrap();
 
         loop {
             if let Some(cancel) = cancel {
@@ -1398,34 +1527,28 @@ fn scan_directory_with_policy_and_progress_impl(
             let file_name = from_wide(&find_data.cFileName);
             if file_name != "." && file_name != ".." {
                 let item_source = combine_path(&current.path, &file_name);
-                let clean_item_source = trim_trailing_slashes(&strip_extended_prefix(&normalize_path(
-                    &item_source,
-                    false,
-                )));
-
-                let relative_path = if clean_item_source.chars().count()
-                    > clean_source_root.chars().count()
-                    && clean_item_source.starts_with(&clean_source_root)
-                {
-                    let mut relative = clean_item_source[clean_source_root.len()..].to_owned();
-                    if relative.starts_with('\\') || relative.starts_with('/') {
-                        relative.remove(0);
-                    }
-                    relative
-                } else {
+                let relative_path = if current.rel_path.is_empty() {
                     file_name.clone()
+                } else {
+                    format!("{}\\{}", current.rel_path, file_name)
                 };
 
-                let item_destination = combine_path(dest_root, &relative_path);
-                let is_link =
+                let item_destination = if dest_root.is_empty() {
+                    String::new()
+                } else {
+                    combine_path(dest_root, &relative_path)
+                };
+                let is_reparse =
                     (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                let is_link = is_reparse
+                    && is_symlink_or_junction_reparse(&item_source, find_data.dwReserved0);
 
                 if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
                     match policy {
                         SymlinkPolicy::Skip => {
-                            // Historical behaviour: never traverse or emit directory links
-                            // (P1-4, DESIGN.md §15). A junction pointing at an ancestor would
-                            // otherwise make this BFS loop forever.
+                            // Historical behaviour: never traverse or emit directory symlinks/junctions
+                            // (P1-4, DESIGN.md §15). Benign non-symlink reparse tags (cloud/overlay/dedup)
+                            // are traversed normally; skipped links are recorded in `issues`.
                             if !is_link {
                                 emit_scan_item(
                                     out_items,
@@ -1438,9 +1561,15 @@ fn scan_directory_with_policy_and_progress_impl(
                                 );
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
+                                    rel_path: relative_path,
                                     ancestors: child_ancestors.clone(),
                                     link_depth: current.link_depth,
                                 });
+                            } else {
+                                issues.push(format!(
+                                    "Skipped directory symlink/junction '{}' (SymlinkPolicy::Skip).",
+                                    item_source
+                                ));
                             }
                         }
                         SymlinkPolicy::CopyAsLink => {
@@ -1457,6 +1586,7 @@ fn scan_directory_with_policy_and_progress_impl(
                             if !is_link {
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
+                                    rel_path: relative_path,
                                     ancestors: child_ancestors.clone(),
                                     link_depth: current.link_depth,
                                 });
@@ -1483,6 +1613,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                     );
                                     dirs_to_visit.push_back(ScanDirTask {
                                         path: item_source,
+                                        rel_path: relative_path,
                                         ancestors: child_ancestors.clone(),
                                         link_depth,
                                     });
@@ -1499,6 +1630,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                 );
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
+                                    rel_path: relative_path,
                                     ancestors: child_ancestors.clone(),
                                     link_depth: current.link_depth,
                                 });
@@ -1525,6 +1657,16 @@ fn scan_directory_with_policy_and_progress_impl(
 
             // SAFETY: `find_handle` is a live search handle and `find_data` is valid.
             if unsafe { FindNextFileW(find_handle.get(), &mut find_data) }.is_err() {
+                let err = last_error_code();
+                // ERROR_NO_MORE_FILES (18) is normal end-of-directory; any other error means
+                // enumeration aborted prematurely (e.g., SMB disconnect mid-listing).
+                if err != 18 && err != 0 {
+                    issues.push(format!(
+                        "Directory listing of '{}' ended early: {}",
+                        current.path,
+                        crate::core::handle::format_error_message(err)
+                    ));
+                }
                 break;
             }
         }

@@ -293,7 +293,9 @@ pub fn connect_tcp_bound_to_local_ip(
             windows::Win32::Networking::WinSock::TCP_NODELAY,
             Some(&1i32.to_ne_bytes()),
         );
-        Ok(TcpStream::from_raw_socket(sock.0 as u64))
+        Ok(TcpStream::from_raw_socket(
+            sock.0 as std::os::windows::io::RawSocket,
+        ))
     }
 }
 

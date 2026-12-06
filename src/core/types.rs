@@ -509,6 +509,12 @@ pub struct CopyOptions {
     /// Group items targeting the same physical drive/mount to run sequentially while
     /// parallelizing across distinct drives.
     pub disk_aware_queue: bool,
+    /// True when the directory scanner reported unreadable/partial folders; Sync refuses to prune
+    /// destination orphans when set so an SMB/permission glitch can never wipe existing backups.
+    pub scan_had_issues: bool,
+    /// Optional filter propagated to Sync orphan pruning so excluded destination files are never
+    /// deleted as orphans.
+    pub sync_filter: Option<crate::core::filter::FileFilter>,
 }
 
 /// Logical-CPU pinning mode (FastCopy "CPU Settings").
@@ -660,6 +666,8 @@ impl Default for CopyOptions {
             resume_journal_path: None,
             undo_log_path: None,
             disk_aware_queue: true,
+            scan_had_issues: false,
+            sync_filter: None,
         }
     }
 }

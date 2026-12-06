@@ -117,7 +117,7 @@ impl TrayIcon {
         if icon_changed {
             self.data.hIcon = icon;
         }
-        copy_to_slice(&mut self.data.szTip, tooltip);
+        self.data.szTip = encode_fixed_utf16(tooltip);
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data).as_bool() };
         if ok {
             self.last_icon = icon_raw;
@@ -174,9 +174,10 @@ impl TrayIcon {
         }
         let mut data = self.data;
         data.uFlags = NIF_INFO;
-        if !warning && !self.data.hIcon.is_invalid() {
+        let h_icon = self.data.hIcon;
+        if !warning && !h_icon.is_invalid() {
             // Show the real SuperCopy app icon in the notification banner (silent).
-            data.hBalloonIcon = self.data.hIcon;
+            data.hBalloonIcon = h_icon;
             data.dwInfoFlags = windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FLAGS(
                 (NIIF_NOSOUND
                     | windows::Win32::UI::Shell::NIIF_USER
@@ -187,8 +188,8 @@ impl TrayIcon {
             data.dwInfoFlags =
                 windows::Win32::UI::Shell::NOTIFY_ICON_INFOTIP_FLAGS(Self::balloon_info_flags(warning));
         }
-        copy_to_slice(&mut data.szInfoTitle, title);
-        copy_to_slice(&mut data.szInfo, text);
+        data.szInfoTitle = encode_fixed_utf16(title);
+        data.szInfo = encode_fixed_utf16(text);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
     }
 
@@ -300,7 +301,7 @@ impl TrayIcon {
 
         let mut ok = true;
         data.uFlags = NIF_ICON | NIF_TIP;
-        copy_to_slice(&mut data.szTip, "SuperCopy self-test update");
+        data.szTip = encode_fixed_utf16("SuperCopy self-test update");
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() } == false {
             ok = false;
         }
@@ -329,14 +330,16 @@ impl Default for TrayIcon {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn copy_to_slice(destination: &mut [u16], text: &str) {
-    let max_len = destination.len().saturating_sub(1);
-    let mut written = 0;
-    for u in text.encode_utf16().take(max_len) {
-        destination[written] = u;
-        written += 1;
+/// Encodes UTF-8 into a fixed-length NUL-terminated UTF-16 array by value so assigning into
+/// `#[repr(C, packed(1))]` Win32 structs (`NOTIFYICONDATAW` on 32-bit `i686`) never creates an
+/// unaligned `&mut [u16]` reference.
+fn encode_fixed_utf16<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    let max_len = N.saturating_sub(1);
+    for (dst, u) in out.iter_mut().take(max_len).zip(text.encode_utf16()) {
+        *dst = u;
     }
-    destination[written] = 0;
+    out
 }
 
 fn fill_common(data: &mut NOTIFYICONDATAW, owner: HWND, icon: HICON, tooltip: &str) {
@@ -347,7 +350,7 @@ fn fill_common(data: &mut NOTIFYICONDATAW, owner: HWND, icon: HICON, tooltip: &s
     data.uCallbackMessage = TRAY_MESSAGE;
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     data.hIcon = icon;
-    copy_to_slice(&mut data.szTip, tooltip);
+    data.szTip = encode_fixed_utf16(tooltip);
 }
 
 // ---------------------------------------------------------------------------

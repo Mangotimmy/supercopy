@@ -695,7 +695,7 @@ unsafe fn keygen_wnd_proc_inner(
         WM_CREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let state_ptr = cs.lpCreateParams as *mut KeygenState;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            supercopy::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, state_ptr as isize);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {

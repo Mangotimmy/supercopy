@@ -23,10 +23,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_REL_I386_DIR32NB: u16 = 0x0007;
 const IMAGE_REL_AMD64_ADDR32NB: u16 = 0x0003;
 const IMAGE_REL_ARM64_ADDR32NB: u16 = 0x0002;
 const RT_ICON: u32 = 3;
@@ -110,7 +112,7 @@ fn main() {
         return;
     }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if arch != "x86_64" && arch != "aarch64" {
+    if arch != "x86" && arch != "x86_64" && arch != "aarch64" {
         println!(
             "cargo:warning=SuperCopy resource embedding skipped: unsupported COFF arch '{arch}'"
         );
@@ -497,16 +499,11 @@ fn build_coff(
         pointer_to_symbol_table + symbol_count * COFF_SYMBOL_SIZE + string_table_length as usize,
     );
 
-    let is_arm64 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
-    let coff_machine = if is_arm64 {
-        IMAGE_FILE_MACHINE_ARM64
-    } else {
-        IMAGE_FILE_MACHINE_AMD64
-    };
-    let coff_reloc_addr32nb = if is_arm64 {
-        IMAGE_REL_ARM64_ADDR32NB
-    } else {
-        IMAGE_REL_AMD64_ADDR32NB
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let (coff_machine, coff_reloc_addr32nb) = match arch.as_str() {
+        "x86" => (IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32NB),
+        "aarch64" => (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32NB),
+        _ => (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB),
     };
 
     // IMAGE_FILE_HEADER.

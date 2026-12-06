@@ -1104,7 +1104,11 @@ unsafe fn setup_wnd_proc_inner(
     match msg {
         WM_CREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            supercopy::ui::ffi_safety::set_window_long_ptr(
+                hwnd,
+                GWLP_USERDATA,
+                cs.lpCreateParams as isize,
+            );
             // Windows 11 Dark Title Bar + Rounded Corners
             let dark: BOOL = BOOL(1);
             let _ = DwmSetWindowAttribute(

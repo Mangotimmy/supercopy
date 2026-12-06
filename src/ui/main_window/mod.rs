@@ -2864,7 +2864,7 @@ unsafe extern "system" fn wnd_proc(
         self_ptr = create.lpCreateParams as *mut MainWindow;
         // SAFETY: stores the pointer on the new window.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self_ptr as isize);
+            crate::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, self_ptr as isize);
         }
         if !self_ptr.is_null() {
             // SAFETY: the MainWindow box outlives the window.
@@ -9177,7 +9177,7 @@ impl MainWindow {
                 .separator()
                 .item(TrayMenuCommand::Settings.as_u32(), crate::ui::i18n::t("settings.title"))
                 .icon(MenuIcon::Settings)
-                .item(TrayMenuCommand::CheckUpdates.as_u32(), crate::ui::i18n::t("menu.help.check_updates"))
+                .item(TrayMenuCommand::CheckUpdates.as_u32(), crate::ui::i18n::t("menu.help.updates"))
                 .icon(MenuIcon::Update)
                 .separator()
                 .item(TrayMenuCommand::Exit.as_u32(), crate::ui::i18n::t("menu.file.exit"))

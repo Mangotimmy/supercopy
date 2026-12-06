@@ -259,7 +259,11 @@ pub fn show_fluent_dialog(
             WM_CREATE => {
                 let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                    crate::ui::ffi_safety::set_window_long_ptr(
+                        hwnd,
+                        GWLP_USERDATA,
+                        cs.lpCreateParams as isize,
+                    );
                 }
                 LRESULT(0)
             }
@@ -1146,7 +1150,11 @@ pub fn run_fluent_modal_ex<FInit, FMsg>(
         if msg == WM_CREATE {
             let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                crate::ui::ffi_safety::set_window_long_ptr(
+                    hwnd,
+                    GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
             }
             return LRESULT(0);
         }

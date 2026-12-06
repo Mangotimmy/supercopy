@@ -490,7 +490,7 @@ pub fn show_pattern_list_editor(
     });
     let state_ptr = &mut *state as *mut EditorState;
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        crate::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, state_ptr as isize);
         if !top_owner.is_invalid() {
             let _ = EnableWindow(top_owner, BOOL(0));
         }

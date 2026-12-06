@@ -533,8 +533,8 @@ impl Default for Settings {
             write_through: false,
             speed_limit_bytes_per_sec: 0,
             filter_include_files: "*".to_owned(),
-            filter_exclude_files: "*.tmp;*.bak;~$*;Thumbs.db;desktop.ini;.DS_Store".to_owned(),
-            filter_exclude_folders: ".git;.svn;node_modules;target;obj;bin;$RECYCLE.BIN;System Volume Information".to_owned(),
+            filter_exclude_files: String::new(),
+            filter_exclude_folders: String::new(),
             filter_min_size_bytes: 0,
             filter_max_size_bytes: 0,
             preserve_ads: false,
@@ -868,7 +868,7 @@ impl Settings {
         copy.clamp();
 
         let mut fields: Vec<(&'static str, String)> = Vec::with_capacity(22);
-        fields.push(("schemaVersion", "1".to_owned()));
+        fields.push(("schemaVersion", "2".to_owned()));
         fields.push(("workers", copy.workers.to_string()));
         fields.push(("bufferBytes", copy.buffer_bytes.to_string()));
         fields.push(("smallFileBytes", copy.small_file_bytes.to_string()));
@@ -1225,9 +1225,13 @@ impl Settings {
 
         let mut reader = JsonReader::new(json_text);
         let mut parsed = Self::defaults();
+        let mut schema_version: u64 = 1;
 
         reader.parse_top_level_object(|key, r| {
             match key {
+                "schemaVersion" => {
+                    schema_version = r.read_u64(key, 0, u64::MAX)?;
+                }
                 "workers" => {
                     parsed.workers = r.read_int(key, -1000, 1000)?;
                 }
@@ -1787,6 +1791,22 @@ impl Settings {
             }
             Ok(())
         })?;
+
+        // Migrate v1 settings that persisted the old auto-shipped developer exclusion lists
+        // (which silently dropped `bin`, `obj`, `target`, `*.bak`, etc. on ordinary folder copies).
+        // Any user-customized filter value is preserved untouched.
+        if schema_version < 2 {
+            const LEGACY_EXCLUDE_FILES: &str =
+                "*.tmp;*.bak;~$*;Thumbs.db;desktop.ini;.DS_Store";
+            const LEGACY_EXCLUDE_FOLDERS: &str =
+                ".git;.svn;node_modules;target;obj;bin;$RECYCLE.BIN;System Volume Information";
+            if parsed.filter_exclude_files == LEGACY_EXCLUDE_FILES {
+                parsed.filter_exclude_files.clear();
+            }
+            if parsed.filter_exclude_folders == LEGACY_EXCLUDE_FOLDERS {
+                parsed.filter_exclude_folders.clear();
+            }
+        }
 
         parsed.clamp();
         Ok(parsed)

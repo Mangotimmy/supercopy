@@ -7859,8 +7859,8 @@ fn activate_focused_push_button(dialog: HWND) -> bool {
         if !class.eq_ignore_ascii_case("Button") {
             return false;
         }
-        let style = GetWindowLongPtrW(focus, GWL_STYLE);
-        let kind = (style & BS_TYPEMASK as isize) as u32;
+        let style = GetWindowLongPtrW(focus, GWL_STYLE) as u32;
+        let kind = style & BS_TYPEMASK as u32;
         if kind != BS_PUSHBUTTON as u32
             && kind != BS_DEFPUSHBUTTON as u32
             && kind != BS_OWNERDRAW as u32
@@ -8698,7 +8698,7 @@ unsafe fn page_wnd_proc_inner(
         context_ptr = create.lpCreateParams as *mut DialogContext;
         // SAFETY: stores the context pointer on the new window.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, context_ptr as isize);
+            crate::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, context_ptr as isize);
         }
     }
     if context_ptr.is_null() {
@@ -9169,7 +9169,7 @@ unsafe fn settings_wnd_proc_inner(
         context_ptr = create.lpCreateParams as *mut DialogContext;
         // SAFETY: stores the context pointer on the new window.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, context_ptr as isize);
+            crate::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, context_ptr as isize);
         }
         if !context_ptr.is_null() {
             // SAFETY: the context is live for the whole modal loop.
@@ -9965,7 +9965,11 @@ unsafe extern "system" fn hud_overlay_wnd_proc(
 ) -> LRESULT {
     if message == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        crate::ui::ffi_safety::set_window_long_ptr(
+            hwnd,
+            GWLP_USERDATA,
+            cs.lpCreateParams as isize,
+        );
         return LRESULT(1);
     }
     if message == WM_ERASEBKGND {

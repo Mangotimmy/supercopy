@@ -398,7 +398,11 @@ unsafe extern "system" fn sfx_wnd_proc(
 ) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        crate::ui::ffi_safety::set_window_long_ptr(
+            hwnd,
+            GWLP_USERDATA,
+            cs.lpCreateParams as isize,
+        );
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 

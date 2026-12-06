@@ -4,9 +4,11 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use windows::core::PCSTR;
-use windows::Win32::Foundation::{BOOL, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows::Win32::UI::WindowsAndMessaging::{AdjustWindowRectEx, WINDOW_EX_STYLE, WINDOW_STYLE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE,
+};
 
 fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -109,5 +111,23 @@ pub fn adjust_window_rect_for_dpi(
             }
         }
         AdjustWindowRectEx(rect, style, has_menu, ex_style).is_ok()
+    }
+}
+
+/// Cross-architecture `SetWindowLongPtrW` wrapper (`windows 0.58` aliases `SetWindowLongPtrW`
+/// to `SetWindowLongW(..., i32)` on 32-bit `i686` and uses `isize` on 64-bit targets).
+#[inline]
+pub unsafe fn set_window_long_ptr(
+    hwnd: HWND,
+    index: WINDOW_LONG_PTR_INDEX,
+    value: isize,
+) -> isize {
+    #[cfg(target_pointer_width = "32")]
+    {
+        SetWindowLongPtrW(hwnd, index, value as i32) as isize
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        SetWindowLongPtrW(hwnd, index, value)
     }
 }

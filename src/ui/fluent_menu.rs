@@ -668,7 +668,11 @@ unsafe extern "system" fn fluent_menu_wnd_proc(
 ) -> LRESULT {
     if msg == WM_CREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        crate::ui::ffi_safety::set_window_long_ptr(
+            hwnd,
+            GWLP_USERDATA,
+            cs.lpCreateParams as isize,
+        );
         return LRESULT(0);
     }
 

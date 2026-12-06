@@ -30,6 +30,21 @@ impl Default for FileFilter {
     fn default() -> Self {
         Self {
             include_files: vec!["*".to_owned()],
+            exclude_files: Vec::new(),
+            exclude_folders: Vec::new(),
+            min_size_bytes: 0,
+            max_size_bytes: 0,
+            from_date_unix: 0,
+            to_date_unix: 0,
+        }
+    }
+}
+
+impl FileFilter {
+    /// Opt-in developer preset excluding common VCS, build artifact, and OS metadata entries.
+    pub fn developer_preset() -> Self {
+        Self {
+            include_files: vec!["*".to_owned()],
             exclude_files: vec![
                 "*.tmp".to_owned(),
                 "*.bak".to_owned(),
@@ -54,9 +69,7 @@ impl Default for FileFilter {
             to_date_unix: 0,
         }
     }
-}
 
-impl FileFilter {
     /// Constructs a `FileFilter` from application settings.
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
@@ -97,13 +110,42 @@ impl FileFilter {
 
     /// Determines whether a `JobItem` should be processed.
     pub fn should_include(&self, item: &JobItem) -> bool {
+        self.should_include_relative(item, "")
+    }
+
+    /// Determines whether a `JobItem` should be processed while scoping `exclude_folders` strictly
+    /// to path segments *below* `source_root` (so copying from `C:\bin\MyGame` or `\\nas\target\data`
+    /// never excludes every item because an ancestor outside the copied tree matched a folder rule).
+    pub fn should_include_relative(&self, item: &JobItem, source_root: &str) -> bool {
+        let relative_source: String = if source_root.is_empty() {
+            item.source.clone()
+        } else {
+            let norm_item = path_utils::strip_extended_prefix(&item.source).replace('/', "\\");
+            let norm_root = path_utils::strip_extended_prefix(source_root)
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_owned();
+            let item_lower = norm_item.to_lowercase();
+            let root_lower = norm_root.to_lowercase();
+            if item_lower == root_lower {
+                String::new()
+            } else if item_lower.starts_with(&format!("{root_lower}\\")) {
+                norm_item[norm_root.len() + 1..].to_owned()
+            } else {
+                norm_item
+            }
+        };
+
         if item.is_directory {
-            return !self.path_contains_excluded_folder(&item.source);
+            if relative_source.is_empty() {
+                return true;
+            }
+            return !self.path_contains_excluded_folder(&relative_source);
         }
 
-        // Check parent path segments for excluded folders
+        // Check parent path segments strictly inside `source_root` for excluded folders.
         let filename = path_utils::get_file_name(&item.source);
-        let parent = path_utils::get_parent_directory(&item.source);
+        let parent = path_utils::get_parent_directory(&relative_source);
         if !parent.is_empty() && self.path_contains_excluded_folder(&parent) {
             return false;
         }
@@ -256,7 +298,26 @@ mod tests {
 
     #[test]
     fn test_file_filter_defaults() {
-        let filter = FileFilter::default();
+        // Default filter copies all files and subfolders faithfully (including `bin`/`obj`/`target`).
+        let default_filter = FileFilter::default();
+        let bin_file = JobItem {
+            id: 1,
+            source: "C:\\Game\\sub\\bin\\engine.dll".to_owned(),
+            destination: "D:\\Backup\\sub\\bin\\engine.dll".to_owned(),
+            size: 1024,
+            kind: JobKind::Copy,
+            state: ItemState::Queued,
+            bytes_transferred: 0,
+            error_code: 0,
+            error_message: String::new(),
+            is_directory: false,
+            verified: false,
+        };
+        assert!(default_filter.should_include(&bin_file));
+
+        // Explicit developer preset excludes `.tmp`, `.git`, `bin`, etc., and relative scoping
+        // ignores ancestor folders outside `source_root`.
+        let filter = FileFilter::developer_preset();
 
         let normal_file = JobItem {
             id: 1,
@@ -272,6 +333,22 @@ mod tests {
             verified: false,
         };
         assert!(filter.should_include(&normal_file));
+
+        // Ancestor `bin` outside `source_root` (`C:\bin\MyGame`) must NOT drop files inside `MyGame`.
+        let under_bin_ancestor = JobItem {
+            id: 5,
+            source: "C:\\bin\\MyGame\\assets\\map.pak".to_owned(),
+            destination: "D:\\Backup\\MyGame\\assets\\map.pak".to_owned(),
+            size: 4096,
+            kind: JobKind::Copy,
+            state: ItemState::Queued,
+            bytes_transferred: 0,
+            error_code: 0,
+            error_message: String::new(),
+            is_directory: false,
+            verified: false,
+        };
+        assert!(filter.should_include_relative(&under_bin_ancestor, "C:\\bin\\MyGame"));
 
         let tmp_file = JobItem {
             id: 2,
