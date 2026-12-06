@@ -3567,6 +3567,7 @@ impl MainWindow {
                     return LRESULT(0);
                 }
                 if wparam.0 == CONSOLE_POLL_TIMER_ID {
+                    self.poll_pending_scan_completion();
                     if self.console_open
                         && crate::platform::console::log_generation() != self.console_log_gen
                     {
@@ -8301,12 +8302,79 @@ impl ScanJobShared {
         result.is_ok()
     }
 
+    /// Posts `MSG_SCAN_FINISHED` to the UI thread with a short bounded retry if `PostMessageW`
+    /// fails transiently while a live target window is attached.
+    fn post_finished(&self) -> bool {
+        const MAX_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_ATTEMPTS {
+            if self.torn_down.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.post_target.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            if self.post(MSG_SCAN_FINISHED, 0) {
+                return true;
+            }
+            if attempt + 1 < MAX_ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        false
+    }
+
     /// Coalesced progress post: at most one message is in flight; the UI clears the flag when it
     /// consumes `MSG_SCAN_PROGRESS`.
     fn post_progress(&self, count: u64) {
         if !self.progress_posted.swap(true, Ordering::AcqRel) && !self.post(MSG_SCAN_PROGRESS, count as usize) {
             self.progress_posted.store(false, Ordering::Release);
         }
+    }
+}
+
+/// RAII guard for the `ScanWorker` thread: guarantees a completed/error `ScanOutcome` is written
+/// before notifying the UI, even if the worker unwinds due to a panic.
+struct ScanFinishGuard {
+    shared: Arc<ScanJobShared>,
+    completed: bool,
+}
+
+impl ScanFinishGuard {
+    fn new(shared: Arc<ScanJobShared>) -> Self {
+        Self {
+            shared,
+            completed: false,
+        }
+    }
+
+    fn finish(mut self, outcome: ScanOutcome) {
+        {
+            let mut state = self.shared.lock();
+            state.outcome = Some(outcome);
+        }
+        self.completed = true;
+        let _ = self.shared.post_finished();
+    }
+}
+
+impl Drop for ScanFinishGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut state = self.shared.lock();
+            if state.outcome.is_none() {
+                state.outcome = Some(ScanOutcome {
+                    cancelled: self.shared.cancel.load(Ordering::Acquire),
+                    error: Some(
+                        "Listing failed: the scan worker stopped unexpectedly.".to_owned(),
+                    ),
+                    ..ScanOutcome::default()
+                });
+            }
+        }
+        let _ = self.shared.post_finished();
     }
 }
 
@@ -8344,11 +8412,27 @@ impl ScanWorker {
     }
 
     fn start_with_target(request: ScanRequest, post_target: usize) -> Result<Self, String> {
+        Self::start_with_fn(post_target, move |cancel, progress| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_job_items(&request, cancel, progress)
+            }))
+            .unwrap_or_else(|_| ScanOutcome {
+                error: Some("Listing failed: the scan worker stopped unexpectedly.".to_owned()),
+                ..ScanOutcome::default()
+            })
+        })
+    }
+
+    fn start_with_fn<F>(post_target: usize, job: F) -> Result<Self, String>
+    where
+        F: FnOnce(&AtomicBool, &mut dyn FnMut(u64)) -> ScanOutcome + Send + 'static,
+    {
         let shared = Arc::new(ScanJobShared::new(post_target));
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("supercopy-scan".to_owned())
             .spawn(move || {
+                let guard = ScanFinishGuard::new(Arc::clone(&worker));
                 if let Ok(mut id) = worker.thread_id.lock() {
                     *id = Some(std::thread::current().id());
                 }
@@ -8356,20 +8440,8 @@ impl ScanWorker {
                     shared: Arc::clone(&worker),
                     last_post: Instant::now(),
                 };
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    build_job_items(&request, &worker.cancel, &mut |count| reporter.report(count))
-                }))
-                .unwrap_or_else(|_| ScanOutcome {
-                    error: Some(
-                        "Listing failed: the scan worker stopped unexpectedly.".to_owned(),
-                    ),
-                    ..ScanOutcome::default()
-                });
-                {
-                    let mut state = worker.lock();
-                    state.outcome = Some(outcome);
-                }
-                worker.post(MSG_SCAN_FINISHED, 0);
+                let outcome = job(&worker.cancel, &mut |count| reporter.report(count));
+                guard.finish(outcome);
             })
             .map_err(|error| format!("scan: cannot start the listing thread: {error}"))?;
         Ok(Self {
@@ -8403,6 +8475,11 @@ impl ScanWorker {
     /// Items emitted so far (also updated by the progress reporter).
     pub fn scanned_count(&self) -> u64 {
         self.shared.lock().scanned
+    }
+
+    /// True when the worker has published a completed outcome in shared state.
+    pub fn has_outcome(&self) -> bool {
+        self.shared.lock().outcome.is_some()
     }
 
     /// Takes the completed outcome (the UI calls this from `MSG_SCAN_FINISHED`).
@@ -15582,6 +15659,9 @@ impl MainWindow {
     }
 
     fn on_snapshot_retry_timer(&mut self) {
+        if self.poll_pending_scan_completion() {
+            return;
+        }
         self.snapshot.retry_needed.store(false, Ordering::Release);
         self.ensure_snapshot_posts();
         if self.hwnd.is_invalid() {
@@ -15591,7 +15671,7 @@ impl MainWindow {
             let state = self.snapshot.lock();
             state.has_pending_progress || state.has_pending_state || !state.pending_items.is_empty()
         };
-        if !pending {
+        if !pending && !self.scanning {
             // SAFETY: the window is live; the timer belongs to this window.
             unsafe {
                 let _ = KillTimer(self.hwnd, SNAPSHOT_RETRY_TIMER_ID);
@@ -17482,6 +17562,13 @@ impl MainWindow {
         match ScanWorker::start_with_target(request, self.hwnd.0 as usize) {
             Ok(worker) => {
                 self.scan_worker = Some(worker);
+                if !self.hwnd.is_invalid() {
+                    // Keep a lightweight 200ms fallback timer alive while scanning so a dropped
+                    // `MSG_SCAN_FINISHED` still recovers even when `reduced_motion` is enabled.
+                    unsafe {
+                        let _ = SetTimer(self.hwnd, SNAPSHOT_RETRY_TIMER_ID, 200, None);
+                    }
+                }
             }
             Err(error) => {
                 self.fail_scan(error);
@@ -17496,6 +17583,16 @@ impl MainWindow {
         self.invalidate();
     }
 
+    /// Idempotent fallback: if `MSG_SCAN_FINISHED` failed to post or was dropped, consume the
+    /// completed outcome from shared state once and exit the listing state.
+    fn poll_pending_scan_completion(&mut self) -> bool {
+        if self.scanning && self.scan_worker.as_ref().is_some_and(ScanWorker::has_outcome) {
+            self.on_scan_finished();
+            return true;
+        }
+        false
+    }
+
     /// Incremental listing progress: the item count only, because the transfer counters are not
     /// available until the engine starts. This keeps the window responsive on a huge tree.
     fn on_scan_progress(&mut self, count: u64) {
@@ -17504,6 +17601,9 @@ impl MainWindow {
         }
         if let Some(worker) = self.scan_worker.as_ref() {
             worker.note_progress_handled();
+        }
+        if self.poll_pending_scan_completion() {
+            return;
         }
         let listing = crate::ui::i18n::t("ui.state.listing");
         self.result_text = format!("{listing} \u{00B7} {count} item(s)");
@@ -17605,24 +17705,41 @@ impl MainWindow {
             self.show_info(&outcome.issues.join("\n"));
         }
         if outcome.items.is_empty() {
+            let empty_message = if is_delete_mode {
+                "Nothing to delete: the selected items no longer exist or were excluded by filters."
+            } else {
+                "Nothing to copy: the selected items no longer exist or were excluded by filters."
+            };
             self.running = false;
             self.scanning = false;
+            self.paused = false;
             self.engine_state = EngineState::Idle;
             self.pending_scan = None;
             self.release_run_slot();
             self.snap_progress();
+            self.result_text = if outcome.issues.is_empty() {
+                empty_message.to_owned()
+            } else {
+                outcome.issues[0]
+                    .lines()
+                    .next()
+                    .unwrap_or(empty_message)
+                    .to_owned()
+            };
+            self.update_tray_text();
+            self.update_edit_chrome();
             self.update_menu_state();
             self.compute_layout_internal();
             self.invalidate();
-            if outcome.issues.is_empty() {
-                self.show_info(if is_delete_mode {
-                    "Nothing to delete: the selected items no longer exist or were excluded by filters."
-                } else {
-                    "Nothing to copy: the selected items no longer exist or were excluded by filters."
-                });
+            if outcome.issues.is_empty() && !self.cli_auto_close && !self.cli_no_confirm_ops {
+                self.show_info(empty_message);
             }
             if self.unattended {
                 self.finish_unattended(1, "state=failed reason=no items to transfer");
+                return;
+            }
+            if outcome.issues.is_empty() {
+                let _ = self.maybe_auto_close_after_run(EngineState::Completed);
             }
             return;
         }
@@ -20035,6 +20152,9 @@ impl MainWindow {
     }
 
     fn on_motion_timer(&mut self) {
+        if self.poll_pending_scan_completion() {
+            return;
+        }
         let dt = self.last_motion_instant.elapsed().as_secs_f32().clamp(0.001, 0.05);
         self.last_motion_instant = Instant::now();
         let damp = |speed: f32| 1.0 - (-speed * dt).exp();
