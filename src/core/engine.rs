@@ -893,7 +893,232 @@ impl Drop for HardlinkPublisher<'_> {
 struct VolumeFacts {
     disk_number: Option<u32>,
     is_network: bool,
+    is_removable: bool,
+    is_rotational: Option<bool>,
     supports_block_cloning: bool,
+}
+
+const AUTO_SSD_PER_QUEUE_LIMIT: usize = 4;
+const MAX_SSD_PER_QUEUE_LIMIT: usize = 8;
+const REMOVABLE_MIXED_PER_QUEUE_LIMIT: usize = 2;
+const NETWORK_PER_QUEUE_LIMIT: usize = 4;
+
+/// Cancel-aware bounded concurrency gate for one destination physical disk, drive, or remote
+/// endpoint.
+struct QueueGate {
+    in_flight: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct QueueGateGuard {
+    gate: Arc<QueueGate>,
+}
+
+impl QueueGate {
+    fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Acquires one concurrency slot up to `limit.max(1)`, returning `None` if cancelled.
+    fn acquire(self: &Arc<Self>, limit: usize, cancel: &AtomicBool) -> Option<QueueGateGuard> {
+        let cap = limit.max(1);
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *in_flight >= cap {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(in_flight, Duration::from_millis(50))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight = guard;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        *in_flight += 1;
+        Some(QueueGateGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+}
+
+impl Drop for QueueGateGuard {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        self.gate.cv.notify_all();
+    }
+}
+
+fn same_physical_from_facts(
+    src_facts: &VolumeFacts,
+    dst_facts: &VolumeFacts,
+    src_path: &str,
+    dst_path: &str,
+    options: &CopyOptions,
+) -> bool {
+    if let (Some(s), Some(d)) = (
+        crate::platform::topology::extract_drive_letter(src_path),
+        crate::platform::topology::extract_drive_letter(dst_path),
+    ) {
+        if s == d {
+            return true;
+        }
+        if crate::platform::topology::parse_groups(&options.drive_groups)
+            .iter()
+            .any(|group| group.contains(&s) && group.contains(&d))
+        {
+            return true;
+        }
+        return src_facts.disk_number.is_some() && src_facts.disk_number == dst_facts.disk_number;
+    }
+    if let (Some((s_server, s_share)), Some((d_server, d_share))) = (
+        crate::platform::topology::unc_parts(src_path),
+        crate::platform::topology::unc_parts(dst_path),
+    ) {
+        return match options.unc_policy {
+            1 => s_server == d_server,
+            2 => true,
+            _ => s_server == d_server && s_share == d_share,
+        };
+    }
+    false
+}
+
+/// Computes the bounded per-queue concurrency limit for a `(source, destination)` pair from cached
+/// volume facts and `CopyOptions`.
+fn resolve_queue_limit(
+    src_facts: &VolumeFacts,
+    dst_facts: &VolumeFacts,
+    src_path: &str,
+    dst_path: &str,
+    options: &CopyOptions,
+) -> usize {
+    let effective = options.effective_workers();
+    let parallel = crate::platform::topology::parse_letters(&options.parallel_drives);
+    let forced_parallel = [src_path, dst_path]
+        .iter()
+        .filter_map(|p| crate::platform::topology::extract_drive_letter(p))
+        .any(|letter| parallel.contains(&letter));
+
+    let same_physical = same_physical_from_facts(src_facts, dst_facts, src_path, dst_path, options);
+    let serialize = if forced_parallel {
+        false
+    } else {
+        match options.hdd_mode {
+            crate::platform::topology::HddMode::DiffHdd => false,
+            crate::platform::topology::HddMode::SameHdd => true,
+            crate::platform::topology::HddMode::Auto => {
+                if same_physical {
+                    if crate::platform::topology::extract_drive_letter(src_path).is_some() {
+                        src_facts.is_rotational != Some(false)
+                    } else {
+                        true
+                    }
+                } else {
+                    dst_facts.is_rotational == Some(true)
+                }
+            }
+        }
+    };
+    if serialize {
+        return 1;
+    }
+
+    let mut limit = if options.workers <= 0 {
+        effective.min(AUTO_SSD_PER_QUEUE_LIMIT)
+    } else if options.disk_aware_queue {
+        effective.min(MAX_SSD_PER_QUEUE_LIMIT)
+    } else {
+        effective
+    };
+
+    if !forced_parallel {
+        if src_facts.is_removable && dst_facts.is_removable {
+            return 1;
+        }
+        if src_facts.is_removable || dst_facts.is_removable {
+            limit = limit.min(REMOVABLE_MIXED_PER_QUEUE_LIMIT);
+        }
+        if src_facts.is_network
+            || dst_facts.is_network
+            || is_remote_url(src_path)
+            || is_remote_url(dst_path)
+        {
+            limit = limit.min(NETWORK_PER_QUEUE_LIMIT);
+        }
+        if options.hdd_mode == crate::platform::topology::HddMode::Auto
+            && dst_facts.is_rotational == Some(true)
+        {
+            limit = 1;
+        }
+    }
+
+    limit.max(1)
+}
+
+/// Computes the bounded worker-pool size from per-queue budgets and item count so Auto mode never
+/// spawns idle threads or allocates unused chunk buffers.
+fn compute_bounded_worker_count_with<F>(
+    items: &[JobItem],
+    options: &CopyOptions,
+    mut probe: F,
+) -> usize
+where
+    F: FnMut(&str) -> (String, VolumeFacts),
+{
+    if items.is_empty() {
+        return 0;
+    }
+    let effective = options.effective_workers();
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut per_dst_key_limit: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        let src_root = VolumeProbeCache::root_for(&item.source);
+        let (dst_key, dst_facts) = probe(&item.destination);
+        if !seen_pairs.insert((src_root, dst_key.clone())) {
+            continue;
+        }
+        let (_, src_facts) = probe(&item.source);
+        let limit = resolve_queue_limit(
+            &src_facts,
+            &dst_facts,
+            &item.source,
+            &item.destination,
+            options,
+        );
+        per_dst_key_limit
+            .entry(dst_key)
+            .and_modify(|existing| *existing = (*existing).max(limit))
+            .or_insert(limit);
+    }
+
+    let total_gate_budget: usize = per_dst_key_limit.values().copied().sum();
+    let bounded = if options.workers <= 0 || options.disk_aware_queue {
+        effective.min(total_gate_budget.max(1))
+    } else if total_gate_budget == 1 && per_dst_key_limit.len() == 1 {
+        1
+    } else {
+        effective
+    };
+
+    bounded.min(items.len()).clamp(1, effective)
 }
 
 /// Run-scoped cache for repeated volume probes. Entries are keyed by normalized volume root and
@@ -979,9 +1204,19 @@ impl VolumeProbeCache {
                 ..VolumeFacts::default()
             }
         } else if let Some(drive) = drive {
+            let disk_number = crate::platform::topology::get_drive_device_number(drive);
+            let is_network = crate::core::fs_extra::is_network_drive_or_unc(path);
+            let is_removable = crate::core::fs_extra::is_removable_drive(path);
+            let is_rotational = if !is_network && disk_number.is_some() {
+                crate::platform::topology::is_rotational(drive)
+            } else {
+                None
+            };
             VolumeFacts {
-                disk_number: crate::platform::topology::get_drive_device_number(drive),
-                is_network: crate::core::fs_extra::is_network_drive_or_unc(path),
+                disk_number,
+                is_network,
+                is_removable,
+                is_rotational,
                 supports_block_cloning:
                     crate::platform::block_clone::volume_supports_block_cloning(path),
             }
@@ -1094,8 +1329,8 @@ struct Shared {
     undo_log: Mutex<Option<crate::core::undo::UndoLog>>,
     /// Dynamic shared token-bucket rate limiter (`0` = unlimited).
     rate_limiter: Arc<crate::core::rate_limiter::TokenBucketRateLimiter>,
-    /// Per-drive/mount serialization locks when `disk_aware_queue` is enabled.
-    drive_queue_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-drive/mount bounded concurrency gates when `disk_aware_queue` is enabled.
+    drive_queue_locks: Mutex<HashMap<String, Arc<QueueGate>>>,
     /// Run-scoped volume topology and filesystem capability cache.
     volume_probe_cache: VolumeProbeCache,
     #[cfg(test)]
@@ -1233,6 +1468,271 @@ mod phase3_engine_tests {
     }
 
     #[test]
+    fn bounded_concurrency_gate_caps_auto_ssd_hdd_removable_network_and_item_count() {
+        let ssd_c = VolumeFacts {
+            disk_number: Some(0),
+            is_network: false,
+            is_removable: false,
+            is_rotational: Some(false),
+            supports_block_cloning: true,
+        };
+        let ssd_d = VolumeFacts {
+            disk_number: Some(1),
+            ..ssd_c.clone()
+        };
+        let hdd_e = VolumeFacts {
+            disk_number: Some(2),
+            is_rotational: Some(true),
+            supports_block_cloning: false,
+            ..ssd_c.clone()
+        };
+        let usb_f = VolumeFacts {
+            disk_number: Some(3),
+            is_removable: true,
+            is_rotational: Some(false),
+            supports_block_cloning: false,
+            is_network: false,
+        };
+        let usb_g = VolumeFacts {
+            disk_number: Some(4),
+            ..usb_f.clone()
+        };
+        let net_z = VolumeFacts {
+            disk_number: None,
+            is_network: true,
+            is_removable: false,
+            is_rotational: None,
+            supports_block_cloning: false,
+        };
+
+        // 1. Auto SSD -> capped at 4 per queue instead of 16..32 threads.
+        let auto_opts = CopyOptions::default();
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &ssd_c, r"C:\a.bin", r"C:\b.bin", &auto_opts),
+            AUTO_SSD_PER_QUEUE_LIMIT
+        );
+
+        // 2. Explicit NvmeTurbo (workers=16, DiffHdd, disk_aware_queue=true) -> bounded to 8 per drive.
+        let mut turbo_opts = CopyOptions {
+            workers: 16,
+            hdd_mode: crate::platform::topology::HddMode::DiffHdd,
+            disk_aware_queue: true,
+            ..CopyOptions::default()
+        };
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &ssd_c, r"C:\a.bin", r"C:\b.bin", &turbo_opts),
+            MAX_SSD_PER_QUEUE_LIMIT
+        );
+        turbo_opts.disk_aware_queue = false;
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &ssd_c, r"C:\a.bin", r"C:\b.bin", &turbo_opts),
+            16
+        );
+
+        // 3. Same HDD or SSD -> HDD serializes to 1 unless parallel_drives forces parallel.
+        assert_eq!(
+            resolve_queue_limit(&hdd_e, &hdd_e, r"E:\a.bin", r"E:\b.bin", &auto_opts),
+            1
+        );
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &hdd_e, r"C:\a.bin", r"E:\b.bin", &auto_opts),
+            1
+        );
+        let forced_opts = CopyOptions {
+            parallel_drives: "E".to_owned(),
+            workers: 4,
+            ..CopyOptions::default()
+        };
+        assert_eq!(
+            resolve_queue_limit(&hdd_e, &hdd_e, r"E:\a.bin", r"E:\b.bin", &forced_opts),
+            4
+        );
+
+        // 4. Removable USB/SD and Network/SMB bounds.
+        assert_eq!(
+            resolve_queue_limit(&usb_f, &usb_g, r"F:\a.bin", r"G:\b.bin", &auto_opts),
+            1
+        );
+        assert_eq!(
+            resolve_queue_limit(&ssd_c, &usb_f, r"C:\a.bin", r"F:\b.bin", &auto_opts),
+            REMOVABLE_MIXED_PER_QUEUE_LIMIT
+        );
+        assert_eq!(
+            resolve_queue_limit(
+                &ssd_c,
+                &net_z,
+                r"C:\a.bin",
+                r"\\nas\share\b.bin",
+                &auto_opts
+            ),
+            NETWORK_PER_QUEUE_LIMIT
+        );
+        assert_eq!(
+            resolve_queue_limit(
+                &net_z,
+                &net_z,
+                r"\\nas\share\a.bin",
+                r"\\nas\share\b.bin",
+                &auto_opts
+            ),
+            1
+        );
+
+        // 5. Pool worker count caps by item count and sums across distinct SSD queues.
+        let single_item = vec![JobItem {
+            id: 1,
+            source: r"C:\src\big.bin".to_owned(),
+            destination: r"D:\dst\big.bin".to_owned(),
+            ..JobItem::default()
+        }];
+        let two_drives_many: Vec<JobItem> = (0..10)
+            .map(|i| JobItem {
+                id: i + 1,
+                source: r"C:\src\f.bin".to_owned(),
+                destination: if i % 2 == 0 {
+                    format!(r"C:\dst\f{i}.bin")
+                } else {
+                    format!(r"D:\dst\f{i}.bin")
+                },
+                ..JobItem::default()
+            })
+            .collect();
+        let probe_fn = |path: &str| {
+            let upper = path.to_ascii_uppercase();
+            if upper.starts_with("D:") {
+                ("disk:1".to_owned(), ssd_d.clone())
+            } else if upper.starts_with("E:") {
+                ("disk:2".to_owned(), hdd_e.clone())
+            } else {
+                ("disk:0".to_owned(), ssd_c.clone())
+            }
+        };
+
+        assert_eq!(
+            compute_bounded_worker_count_with(&single_item, &auto_opts, probe_fn),
+            1
+        );
+        let multi_opts = CopyOptions {
+            workers: 8,
+            ..CopyOptions::default()
+        };
+        assert_eq!(
+            compute_bounded_worker_count_with(&two_drives_many, &multi_opts, probe_fn),
+            8
+        );
+        let single_drive_many: Vec<JobItem> = (0..10)
+            .map(|i| JobItem {
+                id: i + 1,
+                source: r"C:\src\f.bin".to_owned(),
+                destination: format!(r"C:\dst\f{i}.bin"),
+                ..JobItem::default()
+            })
+            .collect();
+        let auto_capped_opts = CopyOptions {
+            workers: 0,
+            ..CopyOptions::default()
+        };
+        assert_eq!(
+            compute_bounded_worker_count_with(&single_drive_many, &auto_capped_opts, probe_fn),
+            AUTO_SSD_PER_QUEUE_LIMIT.min(auto_capped_opts.effective_workers())
+        );
+
+        let hdd_many: Vec<JobItem> = (0..10)
+            .map(|i| JobItem {
+                id: i + 1,
+                source: r"E:\src\f.bin".to_owned(),
+                destination: format!(r"E:\dst\f{i}.bin"),
+                ..JobItem::default()
+            })
+            .collect();
+        assert_eq!(
+            compute_bounded_worker_count_with(&hdd_many, &auto_capped_opts, probe_fn),
+            1
+        );
+    }
+
+    #[test]
+    fn queue_gate_enforces_bound_and_wakes_on_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = Arc::new(QueueGate::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let g = Arc::clone(&gate);
+            let c = Arc::clone(&cancel);
+            let cur = Arc::clone(&in_flight);
+            let max_s = Arc::clone(&max_seen);
+            handles.push(std::thread::spawn(move || {
+                let _permit = g.acquire(2, &c).expect("permit acquired");
+                let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max_s.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                cur.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+
+        // Cancel wakes a waiter blocked on a saturated gate.
+        let held = gate.acquire(1, &cancel).expect("hold single permit");
+        let g2 = Arc::clone(&gate);
+        let c2 = Arc::clone(&cancel);
+        let waiter = std::thread::spawn(move || g2.acquire(1, &c2).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        cancel.store(true, Ordering::Release);
+        gate.notify_all();
+        assert!(waiter.join().unwrap(), "cancelled waiter must return None");
+        drop(held);
+    }
+
+    #[test]
+    fn copy_engine_bounded_concurrency_handles_single_item_cleanly() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("integration-tmp")
+            .join(format!("sc_phase3_single_{}", std::process::id()));
+        let src = base.join("one.bin");
+        let dst = base.join("one_dst.bin");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&src, b"single-item-bounded-worker").unwrap();
+
+        let item = JobItem {
+            id: 1,
+            kind: JobKind::Copy,
+            source: src.to_string_lossy().into_owned(),
+            destination: dst.to_string_lossy().into_owned(),
+            size: 26,
+            ..JobItem::default()
+        };
+        let options = CopyOptions {
+            workers: 0,
+            disk_aware_queue: true,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(&[item], &options));
+        assert_eq!(
+            engine.worker_ids.len(),
+            1,
+            "single-item transfer must spawn only 1 worker"
+        );
+        engine.wait();
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"single-item-bounded-worker"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn copy_engine_older_or_diff_and_blake3_verify_sets_verified_flag() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -1332,13 +1832,39 @@ mod phase3_engine_tests {
 }
 
 impl Shared {
-    fn drive_queue_mutex(&self, destination: &str) -> Arc<Mutex<()>> {
+    fn queue_gate(&self, destination: &str) -> Arc<QueueGate> {
         let key = self.volume_probe_cache.disk_queue_key(destination);
         let mut locks = self
             .drive_queue_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(QueueGate::new())))
+    }
+
+    fn acquire_queue_gate(
+        &self,
+        source: &str,
+        destination: &str,
+        options: &CopyOptions,
+    ) -> Option<QueueGateGuard> {
+        let src_facts = self.volume_probe_cache.facts_for(source);
+        let dst_facts = self.volume_probe_cache.facts_for(destination);
+        let limit = resolve_queue_limit(&src_facts, &dst_facts, source, destination, options);
+        let gate = self.queue_gate(destination);
+        gate.acquire(limit, &self.cancel_requested)
+    }
+
+    fn notify_queue_gates(&self) {
+        let gates: Vec<Arc<QueueGate>> = self
+            .drive_queue_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for gate in gates {
+            gate.notify_all();
+        }
     }
 
     fn finalize_remote_upload_verify(
@@ -1404,6 +1930,7 @@ impl Shared {
             let _ = unsafe { SetEvent(self.pause_event.get()) };
         }
         self.queue.shutdown();
+        self.notify_queue_gates();
         // When workers are running, `commit_completion()` transitions to `EngineState::Cancelled`
         // once the workers finish aborting and draining the queue so the UI thread never blocks
         // inside `engine.wait()` while SMB handles are still closing.
@@ -1589,6 +2116,7 @@ impl Shared {
             && !self.stop_on_error.swap(true, Ordering::SeqCst)
         {
             self.queue.shutdown();
+        self.notify_queue_gates();
         }
         if item.state == ItemState::Failed && !item.error_message.is_empty() {
             record_failure_detail(&item.source, &item.error_message);
@@ -7279,12 +7807,20 @@ impl CopyEngine {
             }
         }
 
+        let worker_count = compute_bounded_worker_count_with(active_items, options, |path| {
+            (
+                self.shared.volume_probe_cache.disk_queue_key(path),
+                self.shared.volume_probe_cache.facts_for(path),
+            )
+        });
+
         crate::platform::console::log_event(
             "ENGINE",
             &format!(
-                "Transfer started: items={}, mode={:?}, workers={}, verify={} ({}), compute={}",
-                items.len(),
+                "Transfer started: items={}, mode={:?}, workers={} (requested={}), verify={} ({}), compute={}",
+                active_items.len(),
                 options.transfer_mode,
+                worker_count,
                 options.workers,
                 options.verify,
                 options.hash_algo.key(),
@@ -7301,19 +7837,6 @@ impl CopyEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
-        let topo_cfg = crate::platform::topology::TopologyConfig {
-            parallel_drives: options.parallel_drives.clone(),
-            drive_groups: options.drive_groups.clone(),
-            unc_policy: options.unc_policy,
-        };
-        let should_serialize = !items.is_empty()
-            && crate::platform::topology::should_serialize(
-                options.hdd_mode,
-                &items[0].source,
-                &items[0].destination,
-                &topo_cfg,
-            );
-
         self.shared.queue.push_batch(active_items);
         self.shared.queue.seal();
 
@@ -7324,38 +7847,6 @@ impl CopyEngine {
         }
 
         self.shared.state_machine.transition_to(EngineState::Queued);
-
-        let worker_count = if should_serialize {
-            1
-        } else {
-            let mut count = options.effective_workers();
-            if options.hdd_mode == crate::platform::topology::HddMode::Auto && !items.is_empty() {
-                let src = &items[0].source;
-                let dst = &items[0].destination;
-                let parallel = crate::platform::topology::parse_letters(&options.parallel_drives);
-                let forced_parallel = [src.as_str(), dst.as_str()]
-                    .iter()
-                    .filter_map(|p| crate::platform::topology::extract_drive_letter(p))
-                    .any(|letter| parallel.contains(&letter));
-                if !forced_parallel {
-                    let src_removable = crate::core::fs_extra::is_removable_drive(src);
-                    let dst_removable = crate::core::fs_extra::is_removable_drive(dst);
-                    if src_removable && dst_removable {
-                        count = 1;
-                    } else if src_removable || dst_removable {
-                        // Single-channel SD/USB flash controllers thrash heavily under >2 concurrent readers/writers.
-                        count = count.min(2);
-                    }
-                    if self.shared.volume_probe_cache.is_network(src)
-                        || self.shared.volume_probe_cache.is_network(dst)
-                    {
-                        // Cap concurrent SMB/UNC streams so 32 workers do not saturate a single SMB session.
-                        count = count.min(4);
-                    }
-                }
-            }
-            count
-        };
         self.shared
             .active_workers
             .store(worker_count as i32, Ordering::SeqCst);
@@ -7800,12 +8291,14 @@ fn worker_thread_loop(shared: Arc<Shared>) {
                 if shared.cancel_requested.load(Ordering::SeqCst) {
                     break;
                 }
-                let drive_lock = options
-                    .disk_aware_queue
-                    .then(|| shared.drive_queue_mutex(&item.destination));
-                let _drive_guard = drive_lock
-                    .as_ref()
-                    .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+                let _drive_guard = if options.disk_aware_queue {
+                    match shared.acquire_queue_gate(&item.source, &item.destination, &options) {
+                        Some(guard) => Some(guard),
+                        None => break,
+                    }
+                } else {
+                    None
+                };
                 shared.process_item(item, &mut buffer, &options);
             }
         }
