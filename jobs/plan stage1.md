@@ -130,7 +130,7 @@ To eliminate text truncation and provide comfortable margins:
    - Create solid brushes from dark palette tokens (`dark::K_CANVAS`, `dark::K_SURFACE`, `dark::K_TEXT_PRIMARY`, etc.).
    - Invoke `update_window_dark_mode(context.hwnd, context.dark)`.
 
-### Phase 3: MainWindow Connection (`src/ui/main_window.rs`)
+### Phase 3: MainWindow Connection (`src/ui/main_window/mod.rs`)
 1. In `open_job_dialog()`:
    - Calculate `is_dark`: `match self.theme_mode { ThemeMode::System => is_system_dark_mode(), ThemeMode::Dark => true, ThemeMode::Light => false }`.
    - Call `show_job_dialog(self.hwnd, &sources, &dest, mode, is_dark, self.dpi)`.

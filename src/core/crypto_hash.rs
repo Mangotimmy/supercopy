@@ -1,6 +1,114 @@
-//! Zero-dependency pure Rust SHA-256 and HMAC-SHA256 implementation.
+//! Zero-dependency SHA-256 and HMAC-SHA256 implementations.
 //!
-//! Conforms to FIPS 180-4 and RFC 2104. Completely portable, static, and runtime-free.
+//! The portable Rust implementation conforms to FIPS 180-4 and RFC 2104; file hashing can also
+//! use the shared Windows CNG provider.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use windows::core::PCWSTR;
+use windows::Win32::Security::Cryptography::{
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+    BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
+    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
+};
+
+/// Shared Windows CNG SHA-256 provider. The provider is process-lifetime state; each hasher owns
+/// and destroys its independent hash handle.
+static SHA256_PROVIDER: OnceLock<Result<usize, String>> = OnceLock::new();
+
+fn sha256_provider() -> Result<BCRYPT_ALG_HANDLE, String> {
+    let provider = SHA256_PROVIDER.get_or_init(|| unsafe {
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        let status = BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_SHA256_ALGORITHM,
+            PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if status.0 < 0 {
+            Err(format!(
+                "BCryptOpenAlgorithmProvider(SHA256) failed: 0x{:08X}",
+                status.0 as u32
+            ))
+        } else {
+            Ok(alg.0 as usize)
+        }
+    });
+
+    provider
+        .as_ref()
+        .map(|raw| BCRYPT_ALG_HANDLE(*raw as *mut c_void))
+        .map_err(Clone::clone)
+}
+
+/// Streaming Windows CNG SHA-256 hasher. Its algorithm provider is shared and cached process-wide.
+pub struct CngSha256 {
+    hash: BCRYPT_HASH_HANDLE,
+}
+
+impl CngSha256 {
+    /// Creates a per-hasher CNG state using the shared SHA-256 provider.
+    pub fn new() -> Result<Self, String> {
+        let alg = sha256_provider()?;
+        unsafe {
+            let mut hash = BCRYPT_HASH_HANDLE::default();
+            let status = BCryptCreateHash(alg, &mut hash, None, None, 0);
+            if status.0 < 0 {
+                return Err(format!(
+                    "BCryptCreateHash(SHA256) failed: 0x{:08X}",
+                    status.0 as u32
+                ));
+            }
+            Ok(Self { hash })
+        }
+    }
+
+    /// Feeds data in ULONG-sized chunks so oversized slices are never truncated by the Win32 API.
+    pub fn update(&mut self, data: &[u8]) -> Result<(), String> {
+        for chunk in data.chunks(u32::MAX as usize) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let status = unsafe { BCryptHashData(self.hash, chunk, 0) };
+            if status.0 < 0 {
+                return Err(format!("BCryptHashData failed: 0x{:08X}", status.0 as u32));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes the hash and returns the raw 32-byte digest.
+    pub fn finalize(self) -> Result<[u8; 32], String> {
+        let mut digest = [0u8; 32];
+        let status = unsafe { BCryptFinishHash(self.hash, &mut digest, 0) };
+        if status.0 < 0 {
+            return Err(format!(
+                "BCryptFinishHash failed: 0x{:08X}",
+                status.0 as u32
+            ));
+        }
+        Ok(digest)
+    }
+
+    /// Computes the SHA-256 digest of a slice in one shot.
+    pub fn digest_bytes(data: &[u8]) -> Result<[u8; 32], String> {
+        let mut hasher = Self::new()?;
+        hasher.update(data)?;
+        hasher.finalize()
+    }
+}
+
+impl Drop for CngSha256 {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hash.is_invalid() {
+                let _ = BCryptDestroyHash(self.hash);
+                self.hash = BCRYPT_HASH_HANDLE::default();
+            }
+        }
+    }
+}
 
 /// Computes SHA-256 hash of `data`.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -210,6 +318,32 @@ mod tests {
         let h = sha256(b"hello");
         let hex = h.iter().map(|b| format!("{:02x}", b)).collect::<String>();
         assert_eq!(hex, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    }
+
+    #[test]
+    fn cng_sha256_matches_pure_rust_at_boundaries_and_across_chunks() {
+        for size in [
+            0,
+            1,
+            63,
+            64,
+            65,
+            1024 * 1024 - 1,
+            1024 * 1024,
+            1024 * 1024 + 97,
+        ] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let expected = sha256(&data);
+            let mut cng = CngSha256::new().expect("CNG SHA-256 provider");
+            for chunk in data.chunks(64 * 1024) {
+                cng.update(chunk).expect("CNG SHA-256 update");
+            }
+            assert_eq!(
+                cng.finalize().expect("CNG SHA-256 finalize"),
+                expected,
+                "size={size}"
+            );
+        }
     }
 
     #[test]

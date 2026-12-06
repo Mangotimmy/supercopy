@@ -254,7 +254,7 @@ fn accessible_names_are_wired_for_the_owner_drawn_dialogs() {
     );
 
     // The Direct2D main window exposes its own IAccessible snapshot.
-    let main = read("main_window.rs");
+    let main = read("main_window/mod.rs");
     assert!(main.contains("custom_wm_getobject") && main.contains("fn accessible_snapshot"));
 }
 

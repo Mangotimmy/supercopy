@@ -28,9 +28,9 @@ Read `AGENTS.md` first. This is a backlog, not a design spec; use the linked doc
 | Slice | Evidence (path / symbol) | Why do not redo |
 |---|---|---|
 | M2 LAN P2P core | `src/net_transfer/protocol.rs` (`TransferCompleteAck`, `SessionPing/Pong/Close`); `src/net_transfer/engine.rs` (`TransferPlan`, `FileProgress`, `TransferCompleted`, `send_files_to_peers`); `src/ui/renderer.rs` (`LanTargetProgress`, `file_rows`, completed card); `tests/test_lan_p2p.rs` | ACK, per-file progress, receive-offer modal and completion summary are wired and tested. Do not add a second progress event path. |
-| M3 tunnel lifecycle | `src/net_transfer/share_code.rs` (`ClaimReleaseGuard`, `SessionPing/Pong/Close`, `disconnect_peer`); Settings/UI regenerate-disconnect in `src/ui/main_window.rs` | Claim release + heartbeat + regenerate/disconnect already landed; `tests/test_share_code.rs` covers code reuse. |
-| M4 hot reload / refresh / multi-PC | `src/net_transfer/engine.rs` (`refresh_network`, IP-change `NetworkStatus`); `src/ui/layout.rs` (`lan_btn_refresh_network`); `src/ui/main_window.rs` (`checked_peers`, `send_files_to_peers`); `src/ui/renderer.rs` (`LanTargetProgress`) | IP refresh, multi-select and per-target speed/ETA are present. Only shared mmap/correlation remain (see §3-M4). |
-| M5 welcome v1 | `src/ui/main_window.rs` (`run_welcome_wizard`); `src/platform/settings.rs` (`has_completed_welcome`, `device_display_name`, `lan_receive_dir`); `src/net_transfer/engine.rs` (`set_device_name`) | Language/device/folder/mode flow and Settings/Help entry exist. Do not replace it with another ad-hoc first-run popup. |
+| M3 tunnel lifecycle | `src/net_transfer/share_code.rs` (`ClaimReleaseGuard`, `SessionPing/Pong/Close`, `disconnect_peer`); Settings/UI regenerate-disconnect in `src/ui/main_window/mod.rs` | Claim release + heartbeat + regenerate/disconnect already landed; `tests/test_share_code.rs` covers code reuse. |
+| M4 hot reload / refresh / multi-PC | `src/net_transfer/engine.rs` (`refresh_network`, IP-change `NetworkStatus`); `src/ui/layout.rs` (`lan_btn_refresh_network`); `src/ui/main_window/mod.rs` (`checked_peers`, `send_files_to_peers`); `src/ui/renderer.rs` (`LanTargetProgress`) | IP refresh, multi-select and per-target speed/ETA are present. Only shared mmap/correlation remain (see §3-M4). |
+| M5 welcome v1 | `src/ui/main_window/mod.rs` (`run_welcome_wizard`); `src/platform/settings.rs` (`has_completed_welcome`, `device_display_name`, `lan_receive_dir`); `src/net_transfer/engine.rs` (`set_device_name`) | Language/device/folder/mode flow and Settings/Help entry exist. Do not replace it with another ad-hoc first-run popup. |
 | M6 FTP resume | `src/core/remote/ftp.rs` (`resume_upload_streaming`, `parse_ftp_size_response`); `src/core/engine.rs` (`set_ftp_resume_uploads`); `src/ui/settings_dialog.rs` (`ID_FTP_RESUME_UPLOADS`) | REST/SIZE and the opt-in setting are integrated; safety/1GB validation remains (§2 P0-3, §3-M6). |
 | M8 SMB discovery | `src/platform/smb_discovery.rs`; `src/ui/mount_dialog.rs` (`ID_DISCOVER_SMB`, `WM_SMB_DISCOVERED`); Tools menu `MENU_TOOLS_DISCOVER_SMB` | mDNS discovery, Tools action and Quick Mount auto-fill exist. Multi-select/live validation remain (§3-M8). |
 | M10 Toast/WebHook | `src/platform/toast.rs` (AUMID, `TOAST_ACTIVATED_MESSAGE`, Activated handler); `src/platform/webhook.rs`; `installer/SuperCopy.iss` (`AppUserModelID`) | Do not remove AUMID or duplicate toast code; leak/live verification remain (§2 P0-2, §3-M10). |
@@ -185,9 +185,9 @@ cargo test --release --all-targets -- --test-threads=1
 
 - Shared dialog: `src/ui/fluent_dialog.rs` (`FluentDialogSpec`, `show_fluent_dialog`, `show_message`)
 - Remaining dialogs: `src/ui/font_dialog.rs`, `src/ui/ftp_dialog.rs`, `src/ui/ftp_advanced_dialog.rs`, `src/ui/job_dialog.rs`, `src/ui/license_dialog.rs`, `src/ui/mount_dialog.rs`
-- P2P/M4: `src/net_transfer/engine.rs` (`send_files_to_peers`, `TransferFinished`), `src/ui/renderer.rs` (`LanTargetProgress`, `target_rows`), `src/ui/main_window.rs` (`multi_pending`, `target_rows`)
+- P2P/M4: `src/net_transfer/engine.rs` (`send_files_to_peers`, `TransferFinished`), `src/ui/renderer.rs` (`LanTargetProgress`, `target_rows`), `src/ui/main_window/mod.rs` (`multi_pending`, `target_rows`)
 - P2P/M2/M3: `src/net_transfer/protocol.rs`, `src/net_transfer/share_code.rs`
-- M5: `src/ui/main_window.rs` (`run_welcome_wizard`, `close_settings_view_after_language_change`), `src/ui/settings_dialog.rs`
+- M5: `src/ui/main_window/mod.rs` (`run_welcome_wizard`, `close_settings_view_after_language_change`), `src/ui/settings_dialog.rs`
 - M6: `src/core/remote/ftp.rs` (`resume_upload_streaming`), `src/core/engine.rs` (`set_ftp_resume_uploads`)
 - M8: `src/platform/smb_discovery.rs`, `src/ui/mount_dialog.rs`
 - M10: `src/platform/toast.rs`, `src/platform/webhook.rs`, `installer/SuperCopy.iss`

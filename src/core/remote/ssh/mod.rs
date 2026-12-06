@@ -754,16 +754,20 @@ impl SshSession {
         }
     }
 
+    fn close_channel_state(transport: &mut Transport, state: &mut ChannelState) {
+        if state.open {
+            let mut body = Vec::new();
+            wire::put_u32(&mut body, state.remote_id);
+            let _ = transport.write_message(MSG_CHANNEL_EOF, &body);
+            let _ = transport.write_message(MSG_CHANNEL_CLOSE, &body);
+            state.open = false;
+            state.closed = true;
+        }
+    }
+
     pub fn close_channel(&mut self, channel: u32) {
         if let Some(state) = self.channels.get_mut(&channel) {
-            if state.open {
-                let mut body = Vec::new();
-                wire::put_u32(&mut body, state.remote_id);
-                let _ = self.transport.write_message(MSG_CHANNEL_EOF, &body);
-                let _ = self.transport.write_message(MSG_CHANNEL_CLOSE, &body);
-                state.open = false;
-                state.closed = true;
-            }
+            Self::close_channel_state(&mut self.transport, state);
         }
     }
 
@@ -807,8 +811,8 @@ impl SshSession {
         if self.disconnected {
             return;
         }
-        for channel in self.channels.keys().copied().collect::<Vec<_>>() {
-            self.close_channel(channel);
+        for state in self.channels.values_mut() {
+            Self::close_channel_state(&mut self.transport, state);
         }
         self.transport.disconnect(reason, description);
         self.disconnected = true;
