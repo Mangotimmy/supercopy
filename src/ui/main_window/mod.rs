@@ -1212,6 +1212,7 @@ pub struct MainWindow {
     reduced_motion: bool,
     pub theme_mode: ThemeMode,
     pub transfer_mode: crate::core::types::TransferMode,
+    cancel_pending: bool,
     display_progress: f32,
     motion_active: bool,
     motion_end_tick: u64,
@@ -1496,6 +1497,7 @@ impl MainWindow {
             reduced_motion: false,
             theme_mode: ThemeMode::System,
             transfer_mode: crate::core::types::TransferMode::DiffSizeDate,
+            cancel_pending: false,
             display_progress: 0.0,
             motion_active: false,
             motion_end_tick: 0,
@@ -3994,6 +3996,13 @@ impl MainWindow {
             },
         )));
         engine.set_conflict_callback(None);
+    }
+
+    fn ensure_engine(&mut self) {
+        if self.engine.is_none() {
+            self.engine = Some(CopyEngine::new());
+            self.install_engine_callbacks();
+        }
     }
 
     fn on_destroy(&mut self) {
@@ -6756,7 +6765,7 @@ impl MainWindow {
         self.options.workers = self.worker_setting;
         self.options.buffer_bytes = self.settings.buffer_bytes as usize;
         self.options.small_file_bytes = self.settings.small_file_bytes as usize;
-        self.options.verify = self.settings.verify_by_default;
+        self.options.verify = self.settings.verify_by_default || self.transfer_mode.is_verify();
         self.options.preserve_timestamps = self.settings.preserve_timestamps;
         self.options.preserve_attributes = self.settings.preserve_attributes;
         self.options.preserve_acl = self.settings.preserve_acl;
@@ -6791,6 +6800,7 @@ impl MainWindow {
             }
         }
         self.rebuild_edit_brush();
+        self.update_menu_state();
         if !self.edit.is_invalid() {
             unsafe {
                 let _ = InvalidateRect(self.edit, None, BOOL(1));
@@ -7909,6 +7919,11 @@ pub fn build_job_items(
         } else {
             let is_remote_ftp = is_transferable_remote(&entry.path);
             if is_remote_ftp {
+                if path_utils::is_remote_destination_inside_source(&entry.path, normalized_destination) {
+                    outcome.error =
+                        Some("The destination cannot be inside the selected source folder.".to_owned());
+                    return outcome;
+                }
                 let endpoint = crate::core::remote::RemoteEndpoint::parse(&entry.path);
                 match endpoint {
                     crate::core::remote::RemoteEndpoint::WebDav { host, port, user, pass, path, use_ssl } => {
@@ -8293,6 +8308,23 @@ pub fn build_job_items(
                         Some("The destination cannot be inside the selected source folder.".to_owned());
                     return outcome;
                 }
+                // Emit the selected root directory itself (`SUB-5`) so empty selected folders are
+                // faithfully created at the destination.
+                next_id += 1;
+                scanned.push(JobItem {
+                    id: next_id,
+                    source: entry.path.clone(),
+                    destination: destination_root.clone(),
+                    size: 0,
+                    kind: request.kind,
+                    state: ItemState::Queued,
+                    bytes_transferred: 0,
+                    error_code: 0,
+                    error_message: String::new(),
+                    is_directory: true,
+                    verified: false,
+                });
+                progress(next_id);
                 path_utils::scan_directory_with_policy_and_progress_large_fetch(
                     &entry.path,
                     &destination_root,
@@ -8332,8 +8364,13 @@ pub fn build_job_items(
         }
 
         let mut ids = Vec::with_capacity(scanned.len());
+        let filter_root = if entry.is_directory {
+            entry.path.as_str()
+        } else {
+            ""
+        };
         for item in scanned {
-            if request.filter.should_include(&item) {
+            if request.filter.should_include_relative(&item, filter_root) {
                 ids.push(item.id);
                 items.push(item);
             }
@@ -12403,7 +12440,7 @@ impl MainWindow {
             ),
             (
                 tools_menu,
-                MF_STRING,
+                MF_STRING | if self.settings.developer_mode { MF_CHECKED } else { MF_UNCHECKED },
                 MENU_TOOLS_DEV_HUD,
                 crate::ui::i18n::t("menu.tools.dev_hud"),
             ),
@@ -12611,6 +12648,80 @@ impl MainWindow {
         enable(MENU_TOOLS_CONSOLE_NATIVE, true);
         enable(MENU_TOOLS_PHONE_REMOTE, true);
         enable(MENU_TOOLS_DEV_HUD, true);
+        // Lock transfer mode switching in the menu while a transfer is actively running so UI
+        // labels and engine mode cannot diverge mid-run.
+        for idx in 0..12u32 {
+            enable(MENU_MODE_BASE + idx, !running);
+        }
+        // Sync all radio dots and checkmarks so `⋯` menu state always matches UI/Settings state.
+        let cur_mode_idx = crate::core::types::TransferMode::ALL
+            .iter()
+            .position(|&m| m == self.transfer_mode)
+            .unwrap_or(1) as u32;
+        let cur_theme_idx = match self.theme_mode {
+            ThemeMode::System => 0u32,
+            ThemeMode::Light => 1u32,
+            ThemeMode::Dark => 2u32,
+        };
+        let cur_lang_idx = crate::ui::i18n::Language::ALL
+            .iter()
+            .position(|&l| l == crate::ui::i18n::current_language())
+            .unwrap_or(0) as u32;
+        for menu in &menus {
+            unsafe {
+                let _ = CheckMenuRadioItem(
+                    *menu,
+                    MENU_MODE_BASE,
+                    MENU_MODE_BASE + 11,
+                    MENU_MODE_BASE + cur_mode_idx,
+                    MF_BYCOMMAND.0,
+                );
+                let _ = CheckMenuRadioItem(
+                    *menu,
+                    MENU_THEME_SYSTEM,
+                    MENU_THEME_DARK,
+                    MENU_THEME_SYSTEM + cur_theme_idx,
+                    MF_BYCOMMAND.0,
+                );
+                let _ = CheckMenuRadioItem(
+                    *menu,
+                    MENU_LANG_BASE,
+                    MENU_LANG_BASE + 5,
+                    MENU_LANG_BASE + cur_lang_idx,
+                    MF_BYCOMMAND.0,
+                );
+                let _ = CheckMenuItem(
+                    *menu,
+                    MENU_TOOLS_ALWAYS_ON_TOP,
+                    MF_BYCOMMAND.0
+                        | if self.settings.always_on_top {
+                            MF_CHECKED.0
+                        } else {
+                            MF_UNCHECKED.0
+                        },
+                );
+                let _ = CheckMenuItem(
+                    *menu,
+                    MENU_TOOLS_CONSOLE_DRAWER,
+                    MF_BYCOMMAND.0
+                        | if self.console_open {
+                            MF_CHECKED.0
+                        } else {
+                            MF_UNCHECKED.0
+                        },
+                );
+                let _ = CheckMenuItem(
+                    *menu,
+                    MENU_TOOLS_DEV_HUD,
+                    MF_BYCOMMAND.0
+                        | if self.settings.developer_mode {
+                            MF_CHECKED.0
+                        } else {
+                            MF_UNCHECKED.0
+                        },
+                );
+            }
+        }
         enable(MENU_HELP_LICENSE, true);
         enable(MENU_HELP_CHECK_UPDATES, true);
         enable(MENU_HELP_TOUR, true);
@@ -12744,6 +12855,7 @@ impl MainWindow {
                         let _ = InvalidateRect(self.edit, None, BOOL(1));
                     }
                 }
+                self.update_menu_state();
                 self.rebuild_settings_view_if_stale();
                 self.invalidate();
             }
@@ -12759,6 +12871,7 @@ impl MainWindow {
                         let _ = InvalidateRect(self.edit, None, BOOL(1));
                     }
                 }
+                self.update_menu_state();
                 self.rebuild_settings_view_if_stale();
                 self.invalidate();
             }
@@ -12774,6 +12887,7 @@ impl MainWindow {
                         let _ = InvalidateRect(self.edit, None, BOOL(1));
                     }
                 }
+                self.update_menu_state();
                 self.rebuild_settings_view_if_stale();
                 self.invalidate();
             }
@@ -12795,9 +12909,11 @@ impl MainWindow {
                 self.open_ftp_dialog(true);
             }
             id if (MENU_MODE_BASE..MENU_MODE_BASE + 12).contains(&id) => {
-                let idx = (id - MENU_MODE_BASE) as usize;
-                if let Some(&mode) = crate::core::types::TransferMode::ALL.get(idx) {
-                    self.set_transfer_mode(mode);
+                if !self.running {
+                    let idx = (id - MENU_MODE_BASE) as usize;
+                    if let Some(&mode) = crate::core::types::TransferMode::ALL.get(idx) {
+                        self.set_transfer_mode(mode);
+                    }
                 }
             }
             id if (MENU_LANG_BASE..MENU_LANG_BASE + 6).contains(&id) => {
@@ -12853,6 +12969,7 @@ impl MainWindow {
             MENU_TOOLS_DEV_HUD => {
                 self.settings.developer_mode = !self.settings.developer_mode;
                 let _ = self.settings.save();
+                self.update_menu_state();
                 self.invalidate();
             }
             MENU_HELP_LICENSE => self.open_license_dialog(),
@@ -15626,16 +15743,32 @@ impl MainWindow {
             self.last_elapsed_seconds = self.run_elapsed_seconds();
             self.running = false;
             self.paused = false;
+            self.cancel_pending = false;
             // The run is over for the cross-process limiter too: another instance may start.
             self.release_run_slot();
             self.speed_sampler.reset();
             self.speed_samples.clear();
             self.last_info_update_tick = 0;
+            // Non-blocking drain (`HZ-4`): if any SMB worker thread is still closing handles,
+            // retire the old engine on a background reaper thread and allocate a fresh one so the
+            // UI message loop NEVER stalls with `(Not Responding)`.
             if let Some(mut engine) = self.engine.take() {
-                while !engine.wait_for(Duration::from_millis(20)) {
-                    self.pump_pending_messages();
+                if engine.wait_for(Duration::from_millis(0)) {
+                    self.engine = Some(engine);
+                } else {
+                    engine.set_progress_callback(None);
+                    engine.set_item_status_callback(None);
+                    engine.set_conflict_callback(None);
+                    engine.set_state_change_callback(None);
+                    std::thread::Builder::new()
+                        .name("supercopy-engine-reaper".to_owned())
+                        .spawn(move || {
+                            engine.wait();
+                        })
+                        .ok();
+                    self.engine = None;
+                    self.ensure_engine();
                 }
-                self.engine = Some(engine);
             }
             self.on_snapshot_item();
             self.recompute_entry_states();
@@ -15657,7 +15790,19 @@ impl MainWindow {
                 self.last_failed_sources = self.entries.iter().map(|e| e.path.clone()).collect();
             }
             if self.transfer_mode.is_delete() && state == EngineState::Completed {
-                self.entries.retain(|e| path_utils::file_exists(&e.path) || path_utils::directory_exists(&e.path));
+                // Use in-memory item states instead of synchronous `file_exists` / `directory_exists`
+                // on the UI thread (avoids UNC freezes on DeleteAll completion, `HZ-4`).
+                let states = self.entry_states.clone();
+                let mut idx = 0usize;
+                self.entries.retain(|_| {
+                    let keep = states
+                        .get(idx)
+                        .copied()
+                        .map(|s| s != ItemState::Done)
+                        .unwrap_or(false);
+                    idx += 1;
+                    keep
+                });
                 self.build_entry_index();
             }
             self.snap_progress();
@@ -17750,11 +17895,28 @@ impl MainWindow {
             return;
         }
 
-        // Join the previous run's engine and bump the snapshot generation so stale progress/item
-        // messages from an earlier run cannot leak into this one (UI-3).
-        if let Some(engine) = self.engine.as_mut() {
-            engine.wait();
+        // Join the previous run's engine without blocking the UI thread (`HZ-4`), and bump the
+        // snapshot generation so stale progress/item messages from an earlier run cannot leak.
+        if let Some(mut engine) = self.engine.take() {
+            if engine.wait_for(Duration::from_millis(0)) {
+                self.engine = Some(engine);
+            } else {
+                engine.set_progress_callback(None);
+                engine.set_item_status_callback(None);
+                engine.set_conflict_callback(None);
+                engine.set_state_change_callback(None);
+                engine.cancel();
+                std::thread::Builder::new()
+                    .name("supercopy-engine-reaper".to_owned())
+                    .spawn(move || {
+                        engine.wait();
+                    })
+                    .ok();
+                self.engine = None;
+                self.ensure_engine();
+            }
         }
+        self.cancel_pending = false;
         self.snapshot.run_generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut state = self.snapshot.lock();
@@ -18076,6 +18238,8 @@ impl MainWindow {
         // reached after the confirm dialogs above, so an interactive run is confirmed; an
         // unattended run (scheduled job, `/job=` start) has no dialog and must never prune.
         options.sync_delete_confirmed = !self.unattended && !self.self_test_mode;
+        options.scan_had_issues = !outcome.issues.is_empty();
+        options.sync_filter = Some(FileFilter::from_settings(&self.settings));
         options.preallocate_space = self.settings.preallocate_space;
         options.timestamp_tolerance_ms = self.settings.timestamp_tolerance_ms;
         options.dst_grace = self.settings.dst_grace;
@@ -18372,8 +18536,9 @@ impl MainWindow {
         if let Some(engine) = self.engine.as_ref() {
             engine.cancel();
         }
+        self.cancel_pending = true;
         self.paused = false;
-        self.result_text = crate::ui::i18n::t("ui.state.cancelled").to_owned();
+        self.result_text = crate::ui::i18n::tf("fluent.active.cancelling").to_owned();
         self.update_menu_state();
         self.update_tray_text();
         self.invalidate();
@@ -19943,23 +20108,69 @@ impl MainWindow {
                     }
                 }
                 UiHit::RailPolicyOverwrite if self.composer_open => {
-                    self.policy_index = 0;
-                    self.options.conflict = ConflictPolicy::Overwrite;
-                    self.invalidate();
+                    if !self.transfer_mode.is_delete()
+                        && !self.transfer_mode.is_verify()
+                        && !self.transfer_mode.is_sync()
+                    {
+                        self.policy_index = 0;
+                        self.options.conflict = ConflictPolicy::Overwrite;
+                        if self.transfer_mode == crate::core::types::TransferMode::MoveNoOverwrite {
+                            self.transfer_mode = crate::core::types::TransferMode::MoveOverwrite;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        } else if self.transfer_mode == crate::core::types::TransferMode::DiffNoOverwrite {
+                            self.transfer_mode = crate::core::types::TransferMode::DiffSizeDate;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        }
+                        self.invalidate();
+                    }
                 }
                 UiHit::RailPolicySkip if self.composer_open => {
-                    self.policy_index = 1;
-                    self.options.conflict = ConflictPolicy::Skip;
-                    self.invalidate();
+                    if !self.transfer_mode.is_delete()
+                        && !self.transfer_mode.is_verify()
+                        && !self.transfer_mode.is_sync()
+                    {
+                        self.policy_index = 1;
+                        self.options.conflict = ConflictPolicy::Skip;
+                        if self.transfer_mode == crate::core::types::TransferMode::MoveOverwrite {
+                            self.transfer_mode = crate::core::types::TransferMode::MoveNoOverwrite;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        } else if self.transfer_mode == crate::core::types::TransferMode::CopyOverwrite
+                            || self.transfer_mode == crate::core::types::TransferMode::DiffSizeDate
+                        {
+                            self.transfer_mode = crate::core::types::TransferMode::DiffNoOverwrite;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        }
+                        self.invalidate();
+                    }
                 }
                 UiHit::RailPolicyRename if self.composer_open => {
-                    self.policy_index = 2;
-                    self.options.conflict = ConflictPolicy::Rename;
-                    self.invalidate();
+                    if !self.transfer_mode.is_delete()
+                        && !self.transfer_mode.is_verify()
+                        && !self.transfer_mode.is_sync()
+                    {
+                        self.policy_index = 2;
+                        self.options.conflict = ConflictPolicy::Rename;
+                        if self.transfer_mode == crate::core::types::TransferMode::MoveNoOverwrite {
+                            self.transfer_mode = crate::core::types::TransferMode::MoveOverwrite;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        } else if self.transfer_mode == crate::core::types::TransferMode::DiffNoOverwrite {
+                            self.transfer_mode = crate::core::types::TransferMode::DiffSizeDate;
+                            self.options.transfer_mode = self.transfer_mode;
+                            self.sync_transfer_mode_menu();
+                        }
+                        self.invalidate();
+                    }
                 }
                 UiHit::RailVerify if self.composer_open => {
-                    self.options.verify = !self.options.verify;
-                    self.invalidate();
+                    if !self.transfer_mode.is_delete() && !self.transfer_mode.is_verify() {
+                        self.options.verify = !self.options.verify;
+                        self.invalidate();
+                    }
                 }
                 UiHit::RailTimestamps if self.composer_open => {
                     self.options.preserve_timestamps = !self.options.preserve_timestamps;
@@ -20153,6 +20364,15 @@ impl MainWindow {
                 self.policy_index = 2;
                 self.options.conflict = ConflictPolicy::Rename;
                 self.settings.default_conflict_policy = ConflictPolicy::Rename;
+                if self.transfer_mode == crate::core::types::TransferMode::MoveNoOverwrite {
+                    self.transfer_mode = crate::core::types::TransferMode::MoveOverwrite;
+                    self.options.transfer_mode = self.transfer_mode;
+                    self.sync_transfer_mode_menu();
+                } else if self.transfer_mode == crate::core::types::TransferMode::DiffNoOverwrite {
+                    self.transfer_mode = crate::core::types::TransferMode::DiffSizeDate;
+                    self.options.transfer_mode = self.transfer_mode;
+                    self.sync_transfer_mode_menu();
+                }
                 if !self.self_test_mode {
                     let _ = self.settings.save();
                 }

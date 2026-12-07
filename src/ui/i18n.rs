@@ -262,6 +262,61 @@ const FLUENT_TEXTS: &[FluentText] = &[
         ],
     },
     FluentText {
+        key: "fluent.active.verifying",
+        text: [
+            "Verifying {} items · {} total",
+            "正在校驗 {} 個項目 · 共 {}",
+            "正在校驗 {} 個項目 · 共 {}",
+            "正在校验 {} 个项目 · 共 {}",
+            "{} 件を検証中 · 合計 {}",
+            "{} Elemente werden geprüft · {}",
+        ],
+    },
+    FluentText {
+        key: "fluent.active.deleting",
+        text: [
+            "Deleting {} items · {} total",
+            "正在刪除 {} 個項目 · 共 {}",
+            "正在刪除 {} 個項目 · 共 {}",
+            "正在删除 {} 个项目 · 共 {}",
+            "{} 件を削除中 · 合計 {}",
+            "{} Elemente werden gelöscht · {}",
+        ],
+    },
+    FluentText {
+        key: "fluent.active.syncing",
+        text: [
+            "Syncing {} items · {} total",
+            "正在同步 {} 個項目 · 共 {}",
+            "正在同步 {} 個項目 · 共 {}",
+            "正在同步 {} 个项目 · 共 {}",
+            "{} 件を同期中 · 合計 {}",
+            "{} Elemente werden synchronisiert · {}",
+        ],
+    },
+    FluentText {
+        key: "fluent.active.scanning",
+        text: [
+            "Scanning {} items...",
+            "正在掃描 {} 個項目...",
+            "正在掃描 {} 個項目...",
+            "正在扫描 {} 个项目...",
+            "{} 件をスキャン中...",
+            "{} Elemente werden gescannt...",
+        ],
+    },
+    FluentText {
+        key: "fluent.active.cancelling",
+        text: [
+            "Cancelling...",
+            "正在取消...",
+            "正在取消...",
+            "正在取消...",
+            "キャンセル中...",
+            "Wird abgebrochen...",
+        ],
+    },
+    FluentText {
         key: "fluent.active.queued",
         text: [
             "{} queued items · {} total",
@@ -473,6 +528,50 @@ const FLUENT_TEXTS: &[FluentText] = &[
             "正在复制",
             "コピー中",
             "Wird kopiert",
+        ],
+    },
+    FluentText {
+        key: "fluent.stat.current_move",
+        text: [
+            "Currently moving",
+            "目前移動",
+            "目前移動",
+            "正在移动",
+            "移動中",
+            "Wird verschoben",
+        ],
+    },
+    FluentText {
+        key: "fluent.stat.current_verify",
+        text: [
+            "Currently verifying",
+            "目前校驗",
+            "目前校驗",
+            "正在校验",
+            "検証中",
+            "Wird geprüft",
+        ],
+    },
+    FluentText {
+        key: "fluent.stat.current_delete",
+        text: [
+            "Currently deleting",
+            "目前刪除",
+            "目前刪除",
+            "正在删除",
+            "削除中",
+            "Wird gelöscht",
+        ],
+    },
+    FluentText {
+        key: "fluent.stat.current_sync",
+        text: [
+            "Currently syncing",
+            "目前同步",
+            "目前同步",
+            "正在同步",
+            "同期中",
+            "Wird synchronisiert",
         ],
     },
     FluentText {

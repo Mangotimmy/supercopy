@@ -407,42 +407,86 @@ impl MainWindow {
         } else {
             leaf
         };
-        let count_str = self.entries.len().to_string();
-        let total_size_str = format_bytes_for_ui(model.total_bytes);
-        model.active_items_text = match &job_status {
-            JobStatus::Running => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf(if self.current_kind == JobKind::Move {
-                    "fluent.active.moving"
-                } else {
-                    "fluent.active.items"
-                }),
-                &[&count_str, &total_size_str],
-            ),
-            JobStatus::Paused => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("fluent.active.paused"),
-                &[&count_str, &total_size_str],
-            ),
-            JobStatus::Completed => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("fluent.active.completed"),
-                &[&count_str, &total_size_str],
-            ),
-            JobStatus::Canceled => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("fluent.active.canceled"),
-                &[&count_str, &total_size_str],
-            ),
-            JobStatus::Failed { failed_items, .. } => {
-                let fail_n = (self.progress.failed_files as usize)
-                    .max(failed_items.len())
-                    .max(1);
+        let display_count = if self.progress.total_files > 0 {
+            self.progress.total_files as usize
+        } else {
+            self.entries.len()
+        };
+        let display_total_bytes = self.progress.total_bytes.max(model.total_bytes);
+        let count_str = display_count.to_string();
+        let total_size_str = format_bytes_for_ui(display_total_bytes);
+        let mode_label = Self::transfer_mode_display_name(self.transfer_mode);
+        model.active_current_label = crate::ui::i18n::tf(if self.transfer_mode.is_verify() {
+            "fluent.stat.current_verify"
+        } else if self.transfer_mode.is_delete() {
+            "fluent.stat.current_delete"
+        } else if self.transfer_mode.is_sync() {
+            "fluent.stat.current_sync"
+        } else if self.transfer_mode.is_move() || self.current_kind == JobKind::Move {
+            "fluent.stat.current_move"
+        } else {
+            "fluent.stat.current"
+        })
+        .to_owned();
+        model.active_items_text = if self.running && self.cancel_pending {
+            crate::ui::i18n::tf("fluent.active.cancelling").to_owned()
+        } else if self.running && self.scanning {
+            let scanned_str = self.progress.total_files.max(self.entries.len() as u64).to_string();
+            format!(
+                "{} · {}",
                 crate::ui::i18n::fill_template(
-                    crate::ui::i18n::tf("fluent.active.failed"),
-                    &[&fail_n.to_string(), &count_str],
-                )
+                    crate::ui::i18n::tf("fluent.active.scanning"),
+                    &[&scanned_str],
+                ),
+                mode_label
+            )
+        } else {
+            let base = match &job_status {
+                JobStatus::Running => crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf(if self.transfer_mode.is_verify() {
+                        "fluent.active.verifying"
+                    } else if self.transfer_mode.is_delete() {
+                        "fluent.active.deleting"
+                    } else if self.transfer_mode.is_sync() {
+                        "fluent.active.syncing"
+                    } else if self.transfer_mode.is_move() || self.current_kind == JobKind::Move {
+                        "fluent.active.moving"
+                    } else {
+                        "fluent.active.items"
+                    }),
+                    &[&count_str, &total_size_str],
+                ),
+                JobStatus::Paused => crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf("fluent.active.paused"),
+                    &[&count_str, &total_size_str],
+                ),
+                JobStatus::Completed => crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf("fluent.active.completed"),
+                    &[&count_str, &total_size_str],
+                ),
+                JobStatus::Canceled => crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf("fluent.active.canceled"),
+                    &[&count_str, &total_size_str],
+                ),
+                JobStatus::Failed { failed_items, .. } => {
+                    let fail_n = (self.progress.failed_files as usize)
+                        .max(failed_items.len())
+                        .max(1);
+                    crate::ui::i18n::fill_template(
+                        crate::ui::i18n::tf("fluent.active.failed"),
+                        &[&fail_n.to_string(), &count_str],
+                    )
+                }
+                JobStatus::Queued => crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf("fluent.active.queued"),
+                    &[&count_str, &total_size_str],
+                ),
+            };
+            if matches!(job_status, JobStatus::Failed { .. }) || mode_label.is_empty() {
+                base
+            } else {
+                format!("{base} · {mode_label}")
             }
-            JobStatus::Queued => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("fluent.active.queued"),
-                &[&count_str, &total_size_str],
-            ),
         };
         model.active_source_path = self
             .entries

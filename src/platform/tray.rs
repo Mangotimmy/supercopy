@@ -406,9 +406,8 @@ mod tests {
 
     #[test]
     fn tooltip_copy_truncation() {
-        let mut buf = [0u16; 128];
         let long_str = "a".repeat(200);
-        copy_to_slice(&mut buf, &long_str);
+        let buf: [u16; 128] = encode_fixed_utf16(&long_str);
 
         // 127 chars + null
         assert_eq!(buf[127], 0);

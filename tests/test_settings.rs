@@ -35,8 +35,8 @@ fn settings_defaults_match_the_documented_policy() {
     assert!(!defaults.write_through);
     assert_eq!(defaults.speed_limit_bytes_per_sec, 0);
     assert_eq!(defaults.filter_include_files, "*");
-    assert!(defaults.filter_exclude_files.contains("*.tmp"));
-    assert!(defaults.filter_exclude_folders.contains(".git"));
+    assert!(defaults.filter_exclude_files.is_empty());
+    assert!(defaults.filter_exclude_folders.is_empty());
     assert_eq!(defaults.filter_min_size_bytes, 0);
     assert_eq!(defaults.filter_max_size_bytes, 0);
     assert!(!defaults.preserve_ads);

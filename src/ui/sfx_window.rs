@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, BS_OWNERDRAW, CREATESTRUCTW, CW_USEDEFAULT,
     GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,

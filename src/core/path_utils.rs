@@ -1105,13 +1105,22 @@ pub fn combine_path(dir: &str, file_name: &str) -> String {
     result
 }
 
-/// Parent directory (empty for a path without separators or at a volume/UNC share root).
+/// Parent directory (empty for a path without separators; idempotent at a volume or UNC share root).
 ///
 /// Port of `PathUtils::GetParentDirectory`.
 pub fn get_parent_directory(path: &str) -> String {
     let trimmed = trim_trailing_slashes(path);
-    if is_volume_or_share_root(&trimmed) {
+    if trimmed.is_empty() {
         return String::new();
+    }
+    if is_volume_or_share_root(&trimmed) {
+        if trimmed.len() == 6
+            && trimmed.starts_with("\\\\?\\")
+            && trimmed.as_bytes()[5] == b':'
+        {
+            return format!("{trimmed}\\");
+        }
+        return trimmed;
     }
     let Some(position) = trimmed.rfind(|character| character == '\\' || character == '/') else {
         return String::new();

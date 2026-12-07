@@ -315,6 +315,7 @@ pub struct UiModel {
     pub active_eta_text: String,
     pub active_speed_text: String,
     pub active_remaining_text: String,
+    pub active_current_label: String,
     pub active_file_text: String,
     pub active_failed_count: usize,
     pub active_status: crate::core::types::JobStatus,
@@ -862,6 +863,7 @@ impl Default for UiModel {
             active_eta_text: String::new(),
             active_speed_text: String::new(),
             active_remaining_text: String::new(),
+            active_current_label: String::new(),
             active_file_text: String::new(),
             active_failed_count: 0,
             active_status: crate::core::types::JobStatus::Queued,
@@ -3636,7 +3638,7 @@ impl Renderer {
             // Copy options card.
             if !theme::is_empty(layout.rail_options) {
                 self.draw_card(layout.rail_options, Some(crate::ui::i18n::t("ui.copy_options")));
-                let verify_enabled = enabled && !model.is_delete;
+                let verify_enabled = enabled && !model.is_delete && !model.is_verify;
                 let meta_enabled = enabled && !model.is_delete && !model.is_verify;
                 self.draw_checkbox(
                     layout.rail_verify,
@@ -8087,10 +8089,24 @@ impl Renderer {
             let live = model.running || can_start_idle;
             let hovered = live && model.hovered == UiHit::ActivePause;
             if can_start_idle {
+                let (btn_label, btn_kind) = if model.is_delete {
+                    let s = crate::ui::i18n::t("ui.delete");
+                    (if s.is_empty() { "Delete" } else { s }, ButtonKind::Danger)
+                } else if model.is_verify {
+                    let s = crate::ui::i18n::t("ui.verify_action");
+                    (if s.is_empty() { "Verify" } else { s }, ButtonKind::Primary)
+                } else if model.is_sync {
+                    let s = crate::ui::i18n::t("ui.sync_action");
+                    (if s.is_empty() { "Sync" } else { s }, ButtonKind::Primary)
+                } else if model.is_move_mode {
+                    (crate::ui::i18n::tf("fluent.composer.start_move"), ButtonKind::Primary)
+                } else {
+                    (crate::ui::i18n::t("ui.start"), ButtonKind::Primary)
+                };
                 self.draw_button(
                     layout.active_card_pause,
-                    crate::ui::i18n::t("ui.start"),
-                    ButtonKind::Primary,
+                    btn_label,
+                    btn_kind,
                     self.state_for(UiHit::ActivePause, true, model),
                     self.is_focused(UiHit::ActivePause, model),
                     true,
@@ -8271,7 +8287,11 @@ impl Renderer {
             }
         }
 
-        let paths = format!("{}  →  {}", model.active_source_path, model.active_dest_path);
+        let paths = if model.active_dest_path.trim().is_empty() {
+            model.active_source_path.clone()
+        } else {
+            format!("{}  →  {}", model.active_source_path, model.active_dest_path)
+        };
         self.draw_string(
             &paths,
             FontRole::Body,
@@ -8462,21 +8482,29 @@ impl Renderer {
             self.draw_fluent_speed_chart(layout.active_card_chart, &model.speed_samples);
         }
 
-        for (rect, label, value) in [
+        let current_col_label = if model.active_current_label.is_empty() {
+            crate::ui::i18n::tf("fluent.stat.current")
+        } else {
+            model.active_current_label.as_str()
+        };
+        for (rect, label, value, is_current_col) in [
             (
                 layout.active_card_stats_col1,
                 crate::ui::i18n::tf("fluent.stat.speed"),
                 &model.active_speed_text,
+                false,
             ),
             (
                 layout.active_card_stats_col2,
                 crate::ui::i18n::tf("fluent.stat.remaining"),
                 &model.active_remaining_text,
+                false,
             ),
             (
                 layout.active_card_stats_col3,
-                crate::ui::i18n::tf("fluent.stat.current"),
+                current_col_label,
                 &model.active_file_text,
+                true,
             ),
         ] {
             if theme::is_empty(rect) {
@@ -8501,7 +8529,7 @@ impl Renderer {
                 FontRole::BodyStrong,
                 TextAlign::Leading,
                 theme::rect(rect.left, rect.top + 18.0, rect.right, rect.bottom),
-                if is_failed && label == crate::ui::i18n::tf("fluent.stat.current") {
+                if is_failed && is_current_col {
                     ColorToken::Danger
                 } else {
                     ColorToken::TextPrimary

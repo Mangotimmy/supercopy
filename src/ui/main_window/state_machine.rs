@@ -179,4 +179,66 @@ mod phase1_state_machine_tests {
         assert!(!ready_count.contains("footer."));
         assert!(!crate::ui::i18n::t("menu.file.remove").contains("menu."));
     }
+
+    #[test]
+    fn active_card_labels_and_counts_sync_with_all_transfer_modes() {
+        use crate::core::types::TransferMode;
+        use crate::ui::layout::UiHit;
+
+        let mut window = MainWindow::new();
+        window.entries.push(SourceEntry {
+            path: r"\\100.73.53.46\docker\Bt\GTA6".to_owned(),
+            is_directory: true,
+            size: 0,
+            selected: false,
+        });
+        window.destination = r"D:\gta6".to_owned();
+        window.running = true;
+        window.engine_state = EngineState::Copying;
+        window.progress.total_files = 142;
+        window.progress.total_bytes = 208 * 1024 * 1024 * 1024;
+
+        // VerifyOnly must show verifying label (never "Copying"/"正在複製") and scanned totals (142, not 1 / 0 B).
+        window.set_transfer_mode(TransferMode::VerifyOnly);
+        let mut model = UiModel::default();
+        window.build_ui_model(&mut model);
+        assert!(model.active_items_text.contains("142"), "got: {}", model.active_items_text);
+        assert!(!model.active_items_text.contains("0 B"), "got: {}", model.active_items_text);
+        assert!(!model.active_items_text.contains("Copying"), "got: {}", model.active_items_text);
+        assert!(!model.active_items_text.contains("正在複製"), "got: {}", model.active_items_text);
+        assert_eq!(
+            model.active_current_label,
+            crate::ui::i18n::tf("fluent.stat.current_verify")
+        );
+
+        // DeleteAll must show deleting label & current_delete column header.
+        window.set_transfer_mode(TransferMode::DeleteAll);
+        window.build_ui_model(&mut model);
+        assert_eq!(
+            model.active_current_label,
+            crate::ui::i18n::tf("fluent.stat.current_delete")
+        );
+
+        // SyncSizeDate must show syncing label & current_sync column header.
+        window.set_transfer_mode(TransferMode::SyncSizeDate);
+        window.build_ui_model(&mut model);
+        assert_eq!(
+            model.active_current_label,
+            crate::ui::i18n::tf("fluent.stat.current_sync")
+        );
+
+        // Menu mode command while running must be ignored (locked mid-transfer).
+        window.on_menu_command(super::super::MENU_MODE_BASE); // DiffNoOverwrite
+        assert_eq!(
+            window.transfer_mode,
+            TransferMode::SyncSizeDate,
+            "mode menu must be locked while running"
+        );
+
+        // When idle, Composer Rail Rename transitions out of MoveNoOverwrite cleanly.
+        window.running = false;
+        window.set_transfer_mode(TransferMode::MoveNoOverwrite);
+        window.activate_hit(UiHit::RailPolicyRename, -1, false);
+        assert_eq!(window.transfer_mode, TransferMode::MoveOverwrite);
+    }
 }

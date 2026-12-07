@@ -3657,9 +3657,10 @@ impl Shared {
             if item.destination.is_empty() {
                 // Verify source file alone (fully cancellable, pausable, live progress & speed).
                 let total_sz = item.size.max(get_file_size(&item.source)).max(1);
+                let src_path = item.source.clone();
                 match self.hash_file_streaming(
                     &mut item,
-                    &item.source.clone(),
+                    &src_path,
                     options.hash_algo,
                     &file_name,
                     0,
@@ -10215,19 +10216,6 @@ pub(crate) fn sha256_file(path: &str) -> Result<[u8; 32], u32> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes[..32]);
     Ok(out)
-}
-
-fn verify_file_checksum(
-    source_path: &str,
-    destination_path: &str,
-    algo: crate::core::hash::HashAlgo,
-) -> Result<Vec<u8>, u32> {
-    let source_hash = hash_file(source_path, algo)?;
-    let destination_hash = hash_file(destination_path, algo)?;
-    if crate::core::simd::compare_blocks_simd(&source_hash, &destination_hash).is_some() {
-        return Err(ERROR_CRC.0);
-    }
-    Ok(source_hash)
 }
 
 fn verify_file_checksum_cancellable(
