@@ -960,13 +960,20 @@ impl MainWindow {
         };
         let status_txt = if !self.lan_ws.transfer_status_text.is_empty() {
             self.lan_ws.transfer_status_text.clone()
+        } else if !self.lan_ws.relay_warning_text.is_empty() {
+            self.lan_ws.relay_warning_text.clone()
         } else {
             crate::ui::i18n::t("lan.status.idle").to_string()
         };
 
         let streams_txt = crate::ui::i18n::t("lan.streams_suffix")
             .replace("{}", &self.settings.lan_parallel_streams.to_string());
-        let mode_label = match self.settings.lan_transport_mode.as_str() {
+        let effective_mode = self
+            .lan_ws
+            .session_transport_mode
+            .as_deref()
+            .unwrap_or(self.settings.lan_transport_mode.as_str());
+        let base_mode_label = match effective_mode {
             "tcp" => format!("{} · {}", crate::ui::i18n::t("lan.mode.tcp"), streams_txt),
             "udp" => format!(
                 "{} · {} · MTU {}",
@@ -975,6 +982,15 @@ impl MainWindow {
                 self.settings.lan_udp_mtu_payload
             ),
             _ => format!("{} · {}", crate::ui::i18n::t("lan.mode.auto"), streams_txt),
+        };
+        let mode_label = if self.lan_ws.session_transport_mode.is_some() {
+            format!(
+                "{} ({})",
+                base_mode_label,
+                crate::ui::i18n::tf("lan.mode.synced_suffix")
+            )
+        } else {
+            base_mode_label
         };
         LanTransferViewModel {
             local_ips_text,

@@ -341,6 +341,8 @@ pub struct ManifestOffer {
     /// True when the top-level payload the user sent was a folder (or contained one). Used only
     /// for the receiver's PC→PC illustration; older peers omit it and default to false.
     pub payload_is_dir: bool,
+    /// Sender's active transport mode (`"tcp"`, `"udp"`, `"auto"`, or `""` for legacy peers).
+    pub transport_mode: String,
 }
 
 /// Existing `.scpart` byte offset reported by the receiver for resumable transfer.
@@ -422,13 +424,14 @@ impl ManifestOffer {
     pub fn to_json(&self) -> String {
         let mut s = String::from("{");
         s.push_str(&format!(
-            "\"session_token\":\"{}\",\"sender_hostname\":\"{}\",\"sender_ip\":\"{}\",\"pin\":\"{}\",\"total_bytes\":{},\"payload_is_dir\":{},\"files\":[",
+            "\"session_token\":\"{}\",\"sender_hostname\":\"{}\",\"sender_ip\":\"{}\",\"pin\":\"{}\",\"total_bytes\":{},\"payload_is_dir\":{},\"transport_mode\":\"{}\",\"files\":[",
             json_escape(&self.session_token),
             json_escape(&self.sender_hostname),
             json_escape(&self.sender_ip),
             json_escape(&self.pin),
             self.total_bytes,
-            if self.payload_is_dir { 1 } else { 0 }
+            if self.payload_is_dir { 1 } else { 0 },
+            json_escape(&self.transport_mode)
         ));
         for (i, f) in self.files.iter().enumerate() {
             if i > 0 {
@@ -456,6 +459,7 @@ impl ManifestOffer {
         let pin = extract_json_str(json, "pin").unwrap_or_default();
         let total_bytes = extract_json_u64(json, "total_bytes").unwrap_or(0);
         let payload_is_dir = extract_json_u64(json, "payload_is_dir").unwrap_or(0) != 0;
+        let transport_mode = extract_json_str(json, "transport_mode").unwrap_or_default();
 
         let mut files = Vec::new();
         if let Some(arr_pos) = json.find("\"files\"") {
@@ -535,6 +539,7 @@ impl ManifestOffer {
             total_bytes,
             files,
             payload_is_dir,
+            transport_mode,
         })
     }
 }
@@ -670,6 +675,7 @@ mod tests {
             pin: "4829".to_string(),
             total_bytes: 1_048_576,
             payload_is_dir: true,
+            transport_mode: "udp".to_string(),
             files: vec![
                 ManifestFileEntry {
                     file_id: 0,

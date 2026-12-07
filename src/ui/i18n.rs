@@ -3023,6 +3023,72 @@ const FLUENT_TEXTS: &[FluentText] = &[
         ],
     },
     FluentText {
+        key: "settings.lan.cloudflare_missing_hint",
+        text: [
+            "cloudflared is not installed — WAN shares will automatically fall back to Bore ({})",
+            "未安裝 cloudflared — WAN 分享將自動改用 Bore 中繼 ({})",
+            "未安裝 cloudflared — WAN 分享將自動改用 Bore 中繼 ({})",
+            "未安装 cloudflared — WAN 分享将自动改用 Bore 中继 ({})",
+            "cloudflared 未インストール — WAN 共有は Bore リレー ({}) に自動フォールバックします",
+            "cloudflared nicht installiert — WAN-Freigaben nutzen automatisch Bore ({})",
+        ],
+    },
+    FluentText {
+        key: "lan.mode.synced_suffix",
+        text: [
+            "Synced",
+            "已同步",
+            "已同步",
+            "已同步",
+            "同期済み",
+            "Synchronisiert",
+        ],
+    },
+    FluentText {
+        key: "share.relay.cloudflare_missing_fallback",
+        text: [
+            "cloudflared not installed — using {} instead",
+            "未安裝 cloudflared，已自動改用 {}",
+            "未安裝 cloudflared，已自動改用 {}",
+            "未安装 cloudflared，已自动改用 {}",
+            "cloudflared 未インストールのため {} を使用中",
+            "cloudflared nicht installiert — {} wird verwendet",
+        ],
+    },
+    FluentText {
+        key: "share.relay.active_mode",
+        text: [
+            "Active relay mode: {}",
+            "目前中繼模式：{}",
+            "目前中繼模式：{}",
+            "当前中继模式：{}",
+            "現在のリレーモード: {}",
+            "Aktiver Relay-Modus: {}",
+        ],
+    },
+    FluentText {
+        key: "share.status.sender_disconnected",
+        text: [
+            "Source PC disconnected — stopped searching.",
+            "來源電腦已斷線，已停止搜尋。",
+            "來源電腦已斷線，已停止搜尋。",
+            "源电脑已断开连接，已停止搜索。",
+            "送信元 PC が切断されたため検索を停止しました。",
+            "Quell-PC getrennt — Suche beendet.",
+        ],
+    },
+    FluentText {
+        key: "mount.dialog.subtitle",
+        text: [
+            "Connect to FTP, FTPS, SFTP, WebDAV, NFS, or SMB/UNC network shares.",
+            "快速連線至 FTP、FTPS、SFTP、WebDAV、NFS 或 SMB/UNC 網路芳鄰。",
+            "快速連線至 FTP、FTPS、SFTP、WebDAV、NFS 或 SMB/UNC 網路芳鄰。",
+            "快速连接至 FTP、FTPS、SFTP、WebDAV、NFS 或 SMB/UNC 网络共享。",
+            "FTP / FTPS / SFTP / WebDAV / NFS / SMB (UNC) 共有へ素早く接続します。",
+            "Schnellverbindung zu FTP, FTPS, SFTP, WebDAV, NFS oder SMB/UNC-Freigaben.",
+        ],
+    },
+    FluentText {
         key: "browser.col.move_left",
         text: [
             "Move Column Left",

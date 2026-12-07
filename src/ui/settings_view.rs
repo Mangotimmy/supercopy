@@ -2249,10 +2249,25 @@ impl SettingsViewState {
                     s.lan_auto_firewall,
                     None,
                 ));
+                let cf_ready = crate::net_transfer::tunnel::find_cloudflared_binary().is_some();
+                let bore_srv = if s.lan_relay_server.trim().is_empty() {
+                    "bore.pub"
+                } else {
+                    s.lan_relay_server.trim()
+                };
+                let cf_missing_warn =
+                    if s.lan_relay_mode.eq_ignore_ascii_case("cloudflare") && !cf_ready {
+                        format!(
+                            "⚠ {}",
+                            tf("settings.lan.cloudflare_missing_hint").replace("{}", bore_srv)
+                        )
+                    } else {
+                        String::new()
+                    };
                 rows.push(dropdown_row(
                     SettingId::LanWanRelayMode,
                     tf("settings.lan.relay_mode"),
-                    "",
+                    &cf_missing_warn,
                     vec![
                         tf("settings.lan.relay_bore").to_owned(),
                         tf("settings.lan.relay_cloudflare").to_owned(),
@@ -2268,11 +2283,10 @@ impl SettingsViewState {
                     &["bore.pub", "localhost:7835"],
                     None,
                 ));
-                let cf_ready = crate::net_transfer::tunnel::find_cloudflared_binary().is_some();
                 rows.push(SettingRowKind::ActionButton {
                     id: SettingId::LanCloudflaredAction,
                     label: "cloudflared".to_owned(),
-                    desc: String::new(),
+                    desc: cf_missing_warn,
                     button_text: if cf_ready {
                         tf("settings.lan.cf_installed").to_owned()
                     } else {

@@ -964,6 +964,10 @@ struct LanWorkspaceState {
     p2p_incoming: bool,
     /// Received file/folder paths collected during the active P2P receive batch.
     received_items: Vec<std::path::PathBuf>,
+    /// Sender-driven active session transport mode (temporary override; never overwrites saved default).
+    session_transport_mode: Option<String>,
+    /// Active WAN relay mode / Cloudflare fallback warning banner text.
+    relay_warning_text: String,
 }
 
 impl LanWorkspaceState {
@@ -1010,6 +1014,8 @@ impl LanWorkspaceState {
             p2p_current_item: String::new(),
             p2p_incoming: false,
             received_items: Vec::new(),
+            session_transport_mode: None,
+            relay_warning_text: String::new(),
         }
     }
 
@@ -1022,6 +1028,9 @@ impl LanWorkspaceState {
         self.transfer_eta_text.clear();
         self.sha256_verified = false;
         self.p2p_current_item.clear();
+        self.p2p_peer_name.clear();
+        self.session_transport_mode = None;
+        self.relay_warning_text.clear();
         self.phase = crate::ui::renderer::P2pPhase::Idle;
         self.transfer_status_text = status_text;
         self.received_items.clear();
@@ -1045,9 +1054,14 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
         Ev::Connecting { attempt, .. } => {
             fill_template(t("share.status.connecting"), &[attempt.to_string()])
         }
-        Ev::ConnectedWaitingForFiles | Ev::WaitingForFiles => {
-            t("share.status.connected_waiting").to_string()
+        Ev::ConnectedWaitingForFiles { peer_name, .. } => {
+            if !peer_name.is_empty() {
+                format!("{peer_name} · {}", t("share.status.connected_waiting"))
+            } else {
+                t("share.status.connected_waiting").to_string()
+            }
         }
+        Ev::WaitingForFiles => t("share.status.connected_waiting").to_string(),
         Ev::ReceivingFile {
             name,
             index,
@@ -1086,14 +1100,43 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
             _ => fill_template(t("share.status.retry_timeout"), &[endpoints.clone()]),
         },
         Ev::Failed { kind, detail } => {
+            let lower = detail.to_ascii_lowercase();
             if *kind == ShareFailureKind::InvalidCode {
                 fill_template(t("share.status.invalid_code"), &[detail.clone()])
+            } else if lower.contains("closed the session")
+                || lower.contains("closed the connection")
+                || lower.contains("source pc disconnected")
+            {
+                crate::ui::i18n::tf("share.status.sender_disconnected").to_string()
             } else {
                 fill_template(t("share.status.failed_terminal"), &[detail.clone()])
             }
         }
         Ev::SenderWaitingForPeer => t("share.status.sender_waiting").to_string(),
-        Ev::SenderPeerConnected => t("share.status.sender_peer_connected").to_string(),
+        Ev::SenderPeerConnected { peer_name, .. } => {
+            if !peer_name.is_empty() {
+                format!("{peer_name} · {}", t("share.status.sender_peer_connected"))
+            } else {
+                t("share.status.sender_peer_connected").to_string()
+            }
+        }
+        Ev::RelayStatus {
+            active_mode,
+            fallback_reason,
+            ..
+        } => {
+            if fallback_reason.is_some() {
+                fill_template(
+                    crate::ui::i18n::tf("share.relay.cloudflare_missing_fallback"),
+                    &[active_mode.clone()],
+                )
+            } else {
+                fill_template(
+                    crate::ui::i18n::tf("share.relay.active_mode"),
+                    &[active_mode.clone()],
+                )
+            }
+        }
         Ev::SenderWaitingForFiles => t("share.status.sender_waiting_files").to_string(),
         Ev::SenderMapping {
             mapped,
@@ -14258,7 +14301,7 @@ impl MainWindow {
                         && matches!(
                             event,
                             Ev::SenderWaitingForPeer
-                                | Ev::SenderPeerConnected
+                                | Ev::SenderPeerConnected { .. }
                                 | Ev::SenderWaitingForFiles
                         )
                     {
@@ -14309,15 +14352,47 @@ impl MainWindow {
                     {
                         // Keep the mapping/UPnP guidance visible; "waiting for a friend" is shown
                         // by the panel and would otherwise overwrite it immediately.
-                        self.modal_share_status = text;
+                        self.modal_share_status = text.clone();
                     }
                     match &event {
-                        Ev::SenderPeerConnected => {
+                        Ev::RelayStatus {
+                            active_mode,
+                            fallback_reason,
+                            ..
+                        } => {
+                            if fallback_reason.is_some() {
+                                self.lan_ws.relay_warning_text = format!("⚠ {text}");
+                                self.modal_share_status = format!("⚠ {text}");
+                                self.modal_share_meta = format!("TCP · E2EE · {active_mode}");
+                            } else {
+                                self.lan_ws.relay_warning_text = text.clone();
+                            }
+                        }
+                        Ev::ConnectedWaitingForFiles {
+                            peer_name,
+                            active_mode,
+                            ..
+                        } => {
+                            self.lan_ws.p2p_local_name =
+                                crate::net_transfer::engine::local_hostname();
+                            if !peer_name.is_empty() {
+                                self.lan_ws.p2p_peer_name = peer_name.clone();
+                            }
+                            if !active_mode.is_empty() {
+                                self.lan_ws.session_transport_mode = Some(active_mode.clone());
+                            }
+                        }
+                        Ev::SenderPeerConnected {
+                            peer_name,
+                            peer_mode: _,
+                        } => {
                             self.lan_ws.p2p_live = true;
                             self.lan_ws.p2p_incoming = false;
                             self.lan_ws.p2p_local_name =
                                 crate::net_transfer::engine::local_hostname();
-                            if self.lan_ws.p2p_peer_name.is_empty() {
+                            if !peer_name.is_empty() {
+                                self.lan_ws.p2p_peer_name = peer_name.clone();
+                            } else if self.lan_ws.p2p_peer_name.is_empty() {
                                 self.lan_ws.p2p_peer_name =
                                     crate::ui::i18n::t("lan.p2p.wan_peer").to_string();
                             }

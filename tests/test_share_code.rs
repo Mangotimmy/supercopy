@@ -337,7 +337,7 @@ fn persistent_sender_serves_files_enqueued_after_peer_connects() {
             .lock()
             .unwrap()
             .iter()
-            .any(|e| matches!(e, ShareCodeEvent::ConnectedWaitingForFiles))
+            .any(|e| matches!(e, ShareCodeEvent::ConnectedWaitingForFiles { .. }))
         {
             saw_waiting = true;
             break;
@@ -379,7 +379,7 @@ fn persistent_sender_serves_files_enqueued_after_peer_connects() {
     let sent = sender_events.lock().unwrap().clone();
     assert!(
         sent.iter()
-            .any(|e| matches!(e, ShareCodeEvent::SenderPeerConnected)),
+            .any(|e| matches!(e, ShareCodeEvent::SenderPeerConnected { .. })),
         "sender never reported the peer: {sent:?}"
     );
     assert!(
@@ -1005,7 +1005,7 @@ fn v3_bidirectional_clipboard_portal_syncs_text_and_lossless_png() {
         Vec::new(),
         LanTransferConfig::default(),
         move |ev| match ev {
-            ShareCodeEvent::SenderPeerConnected => {
+            ShareCodeEvent::SenderPeerConnected { .. } => {
                 let _ = peer_conn_tx.send(());
             }
             ShareCodeEvent::ClipboardReceived { payload } => {

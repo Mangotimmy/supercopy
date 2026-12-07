@@ -202,6 +202,75 @@ fn drain_streaming_wave(
     wave
 }
 
+/// Peer metadata exchanged immediately after the `v3` mutual handshake via a `HELLO:<json>`
+/// encrypted control frame so both sides display the real remote PC hostname and synced mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct V3PeerHello {
+    pub hostname: String,
+    pub transport_mode: String,
+    pub relay_mode: String,
+}
+
+fn hello_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn hello_extract_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = json.find(&pat)?;
+    let after = &json[pos + pat.len()..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            return Some(out);
+        }
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+pub fn encode_v3_hello_frame(hello: &V3PeerHello) -> Vec<u8> {
+    format!(
+        "HELLO:{{\"hostname\":\"{}\",\"transport_mode\":\"{}\",\"relay_mode\":\"{}\"}}",
+        hello_json_escape(&hello.hostname),
+        hello_json_escape(&hello.transport_mode),
+        hello_json_escape(&hello.relay_mode),
+    )
+    .into_bytes()
+}
+
+pub fn decode_v3_hello_frame(body: &[u8]) -> Option<V3PeerHello> {
+    let rest = body.strip_prefix(b"HELLO:")?;
+    let json = std::str::from_utf8(rest).ok()?;
+    Some(V3PeerHello {
+        hostname: hello_extract_str(json, "hostname").unwrap_or_default(),
+        transport_mode: hello_extract_str(json, "transport_mode").unwrap_or_default(),
+        relay_mode: hello_extract_str(json, "relay_mode").unwrap_or_default(),
+    })
+}
+
 /// Serves an authenticated `v3` peer over `EncryptedFrameCodec` with:
 /// - Streaming multi-wave dispatch (`DEFAULT_STREAMING_WAVE_MAX_FILES` files per wave)
 /// - Multi-stream Dual-Lane execution (Lane A: up to 6 `SCW2` striped streams for large files;
@@ -226,7 +295,35 @@ pub fn serve_v3_encrypted_peer(
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) {
     watchdog.mark_connected();
-    on_status(ShareCodeEvent::SenderPeerConnected);
+    // Exchange encrypted HELLO metadata (hostname + active mode) immediately after handshake.
+    let local_hello = V3PeerHello {
+        hostname: local_hostname(),
+        transport_mode: "tcp".to_string(),
+        relay_mode: "v3".to_string(),
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = codec.write_frame(
+        stream,
+        EncryptedFrameKind::Control,
+        &encode_v3_hello_frame(&local_hello),
+    );
+    let _ = stream.flush();
+
+    let mut peer_hello = V3PeerHello::default();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let mut probe = [0u8; 1];
+    if matches!(stream.peek(&mut probe), Ok(n) if n > 0) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        if let Ok((_, body)) = codec.read_frame(stream) {
+            if let Some(parsed) = decode_v3_hello_frame(&body) {
+                peer_hello = parsed;
+            }
+        }
+    }
+    on_status(ShareCodeEvent::SenderPeerConnected {
+        peer_name: peer_hello.hostname,
+        peer_mode: peer_hello.transport_mode,
+    });
 
     while let Ok(paths) = batch_rx.try_recv() {
         if !paths.is_empty() {
@@ -364,6 +461,7 @@ pub fn serve_v3_encrypted_peer(
                 total_bytes: wave_bytes,
                 files: entries.iter().map(|(e, _)| e.clone()).collect(),
                 payload_is_dir,
+                transport_mode: "tcp".to_string(),
             };
 
             let offer_json = manifest.to_json();
@@ -1008,6 +1106,23 @@ pub fn receive_v3_encrypted_stream(
     let mut grand_total_bytes = 0u64;
     let mut wave_idx = 0u64;
     let mut announced_wait = false;
+    let mut peer_hostname = String::new();
+    let mut peer_transport_mode = "tcp".to_string();
+    let mut peer_relay_mode = String::new();
+
+    // Send our encrypted HELLO frame immediately so the host sees our real PC hostname.
+    let local_hello = V3PeerHello {
+        hostname: local_hostname(),
+        transport_mode: "tcp".to_string(),
+        relay_mode: String::new(),
+    };
+    let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = ctrl_codec.write_frame(
+        ctrl_stream,
+        EncryptedFrameKind::Control,
+        &encode_v3_hello_frame(&local_hello),
+    );
+    let _ = ctrl_stream.flush();
 
     loop {
         // 1. Wait for next wave OFFER:<json> or ALL_WAVES_DONE
@@ -1038,9 +1153,32 @@ pub fn receive_v3_encrypted_stream(
                 Ok(_) => {
                     let _ = ctrl_stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let (_, body) = ctrl_codec.read_frame(ctrl_stream)?;
+                    if let Some(hello) = decode_v3_hello_frame(&body) {
+                        if !hello.hostname.is_empty() {
+                            peer_hostname = hello.hostname;
+                        }
+                        if !hello.transport_mode.is_empty() {
+                            peer_transport_mode = hello.transport_mode;
+                        }
+                        if !hello.relay_mode.is_empty() {
+                            peer_relay_mode = hello.relay_mode;
+                        }
+                        on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                            peer_name: peer_hostname.clone(),
+                            active_mode: peer_transport_mode.clone(),
+                            relay_mode: peer_relay_mode.clone(),
+                        });
+                        announced_wait = true;
+                        last_tick = Instant::now();
+                        continue;
+                    }
                     if body == b"WAIT" {
                         if !announced_wait {
-                            on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                            on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                                peer_name: peer_hostname.clone(),
+                                active_mode: peer_transport_mode.clone(),
+                                relay_mode: peer_relay_mode.clone(),
+                            });
                             announced_wait = true;
                             last_tick = Instant::now();
                         } else if last_tick.elapsed() >= Duration::from_secs(15) {

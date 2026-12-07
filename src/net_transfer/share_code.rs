@@ -86,7 +86,11 @@ pub enum ShareCodeEvent {
     /// A receiving attempt is starting.
     Connecting { attempt: u32, endpoints: usize },
     /// The peer handshake succeeded and the sender has no files queued yet.
-    ConnectedWaitingForFiles,
+    ConnectedWaitingForFiles {
+        peer_name: String,
+        active_mode: String,
+        relay_mode: String,
+    },
     /// Still waiting for the sender to queue files (periodic reminder).
     WaitingForFiles,
     /// A file transfer is starting.
@@ -115,7 +119,10 @@ pub enum ShareCodeEvent {
     /// The sender is waiting for a friend to enter the code.
     SenderWaitingForPeer,
     /// A friend completed the handshake.
-    SenderPeerConnected,
+    SenderPeerConnected {
+        peer_name: String,
+        peer_mode: String,
+    },
     /// A friend is connected but no batch is queued on this side yet.
     SenderWaitingForFiles,
     /// Result of the gateway port-mapping attempt for the session port (`mapped`/`verified` are
@@ -144,6 +151,13 @@ pub enum ShareCodeEvent {
     },
     /// A clipboard item was sent to the peer over the encrypted v3 session.
     ClipboardSent { is_image: bool, bytes: usize },
+    /// Reports which WAN relay mode was requested vs. actually active (and any fallback reason,
+    /// e.g. Cloudflare Tunnel selected while `cloudflared.exe` is not installed).
+    RelayStatus {
+        requested_mode: String,
+        active_mode: String,
+        fallback_reason: Option<String>,
+    },
     /// The session was cancelled/stopped by the user.
     Stopped,
 }
@@ -157,6 +171,10 @@ impl ShareCodeEvent {
                 | Self::Retry { .. }
                 | Self::SenderCgnat
                 | Self::SenderBatchFailed { .. }
+                | Self::RelayStatus {
+                    fallback_reason: Some(_),
+                    ..
+                }
         )
     }
 }
@@ -191,16 +209,29 @@ pub fn classify_failure(message: &str) -> ShareFailureKind {
 }
 
 /// `true` when retrying the same share code cannot possibly succeed.
-fn failure_is_terminal(kind: ShareFailureKind, message: &str) -> bool {
+pub(crate) fn failure_is_terminal(kind: ShareFailureKind, message: &str) -> bool {
     if kind == ShareFailureKind::InvalidCode {
         return true;
     }
     let lower = message.to_ascii_lowercase();
     lower.contains("cancelled")
         || lower.contains("session was rejected")
+        || lower.contains("closed the session")
+        || lower.contains("closed the connection")
         || lower.contains("path traversal")
         || lower.contains("escapes target directory")
         || lower.contains("invalid session")
+}
+
+/// Decides whether `receive_share_code_persistent` should stop retrying after an unclean disconnect.
+/// - `Refused`: stops after 3 consecutive failures (~6s).
+/// - `Timeout` / `Reset` / `Other`: stops after 5 consecutive failures (~15–20s).
+pub(crate) fn should_stop_after_consecutive_failure(
+    kind: ShareFailureKind,
+    consecutive_refused: u32,
+    consecutive_failures: u32,
+) -> bool {
+    (kind == ShareFailureKind::Refused && consecutive_refused >= 3) || consecutive_failures >= 5
 }
 
 fn describe_endpoints(endpoints: &[SocketAddrV4]) -> String {
@@ -227,6 +258,7 @@ fn empty_manifest_offer_bytes(session_id: u32) -> Vec<u8> {
         total_bytes: 0,
         files: Vec::new(),
         payload_is_dir: false,
+        transport_mode: "tcp".to_string(),
     }
     .to_json()
     .into_bytes()
@@ -1368,6 +1400,7 @@ fn run_tcp_share_sender(
         payload_is_dir: file_pairs
             .iter()
             .any(|(entry, _)| entry.relative_path.contains('/') || entry.relative_path.contains('\\')),
+        transport_mode: "tcp".to_string(),
     };
     let manifest_bytes = manifest.to_json().into_bytes();
 
@@ -1647,6 +1680,7 @@ fn run_udp_share_sender(
         payload_is_dir: file_pairs
             .iter()
             .any(|(entry, _)| entry.relative_path.contains('/') || entry.relative_path.contains('\\')),
+        transport_mode: "udp".to_string(),
     };
     let manifest_dgram = encode_udp_control_datagram(
         MsgType::ManifestOffer,
@@ -2220,7 +2254,15 @@ fn wait_for_manifest_offer(
                         let offer = ManifestOffer::from_json(&String::from_utf8_lossy(&body))?;
                         if offer.files.is_empty() {
                             if !announced {
-                                on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                                on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                                    peer_name: offer.sender_hostname.clone(),
+                                    active_mode: if offer.transport_mode.is_empty() {
+                                        "tcp".to_string()
+                                    } else {
+                                        offer.transport_mode.clone()
+                                    },
+                                    relay_mode: String::new(),
+                                });
                                 announced = true;
                                 last_tick = Instant::now();
                             } else if last_tick.elapsed() >= PERSISTENT_BEACON_INTERVAL {
@@ -2251,7 +2293,11 @@ fn wait_for_manifest_offer(
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if !announced {
-                    on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                    on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                        peer_name: String::new(),
+                        active_mode: "tcp".to_string(),
+                        relay_mode: String::new(),
+                    });
                     announced = true;
                     last_tick = Instant::now();
                 } else if last_tick.elapsed() >= PERSISTENT_BEACON_INTERVAL {
@@ -2301,7 +2347,11 @@ fn receive_udp_attempt(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                    peer_name: String::new(),
+                    active_mode: "udp".to_string(),
+                    relay_mode: String::new(),
+                });
                 continue;
             }
             Err(e) => {
@@ -2315,7 +2365,15 @@ fn receive_udp_attempt(
             if hdr.msg_type == MsgType::ManifestOffer {
                 let offer = ManifestOffer::from_json(&String::from_utf8_lossy(&body))?;
                 if offer.files.is_empty() {
-                    on_status(ShareCodeEvent::ConnectedWaitingForFiles);
+                    on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+                        peer_name: offer.sender_hostname.clone(),
+                        active_mode: if offer.transport_mode.is_empty() {
+                            "udp".to_string()
+                        } else {
+                            offer.transport_mode.clone()
+                        },
+                        relay_mode: String::new(),
+                    });
                     continue;
                 }
                 break offer;
@@ -2713,6 +2771,12 @@ fn start_persistent_share_sender_inner(
             let cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>> =
                 Arc::new(Mutex::new(None));
             let cf_ready = Arc::new(AtomicBool::new(false));
+            let bore_label = nat_options
+                .bore_server
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(crate::net_transfer::tunnel::DEFAULT_BORE_SERVER)
+                .to_string();
             if options.mode == ShareTransportMode::CloudflareTcp {
                 let cf_proc_bg = Arc::clone(&cloudflare_proc);
                 let cf_ready_bg = Arc::clone(&cf_ready);
@@ -2722,56 +2786,85 @@ fn start_persistent_share_sender_inner(
                 let eps_cf = endpoints.clone();
                 let bore_cancel_cf = nat_session.tunnel_token();
                 let slug_shared_cf = Arc::clone(&tunnel_slug_shared);
-                std::thread::spawn(move || {
-                    match crate::net_transfer::tunnel::start_cloudflare_sender(port) {
-                        Ok((proc, slug)) => {
-                            if cancel_cf.load(Ordering::SeqCst) {
-                                drop(proc);
-                                return;
-                            }
-                            if let Ok(mut slot) = cf_proc_bg.lock() {
-                                *slot = Some(proc);
-                            }
-                            if let Ok(mut slug_slot) = slug_shared_cf.lock() {
-                                *slug_slot = Some(slug.clone());
-                            }
-                            cf_ready_bg.store(true, Ordering::SeqCst);
-                            if let Some(tok) = bore_cancel_cf {
-                                tok.cancel();
-                            }
-                            let cf_payload = ShareCodePayload {
-                                version: if session_secret.is_some() {
-                                    SHARE_CODE_VERSION_V3
-                                } else {
-                                    SHARE_CODE_VERSION_V2
-                                },
-                                mode: ShareTransportMode::CloudflareTcp,
-                                session_id,
-                                endpoints: eps_cf,
-                                tunnel_slug: Some(slug.clone()),
-                                session_secret,
-                            };
-                            if let Ok(code) = encode_share_code(&cf_payload) {
-                                if let Ok(mut slot) = code_cf.lock() {
-                                    *slot = code.clone();
+                let bore_label_cf = bore_label.clone();
+                if crate::net_transfer::tunnel::find_cloudflared_binary().is_none() {
+                    crate::platform::console::log_event(
+                        "P2P-CF",
+                        &format!("cloudflared not installed; using Bore relay fallback ({bore_label_cf})"),
+                    );
+                    on_status(ShareCodeEvent::RelayStatus {
+                        requested_mode: "cloudflare".to_string(),
+                        active_mode: format!("Bore ({bore_label_cf})"),
+                        fallback_reason: Some("cloudflared_missing".to_string()),
+                    });
+                } else {
+                    std::thread::spawn(move || {
+                        match crate::net_transfer::tunnel::start_cloudflare_sender(port) {
+                            Ok((proc, slug)) => {
+                                if cancel_cf.load(Ordering::SeqCst) {
+                                    drop(proc);
+                                    return;
                                 }
+                                if let Ok(mut slot) = cf_proc_bg.lock() {
+                                    *slot = Some(proc);
+                                }
+                                if let Ok(mut slug_slot) = slug_shared_cf.lock() {
+                                    *slug_slot = Some(slug.clone());
+                                }
+                                cf_ready_bg.store(true, Ordering::SeqCst);
+                                if let Some(tok) = bore_cancel_cf {
+                                    tok.cancel();
+                                }
+                                let cf_payload = ShareCodePayload {
+                                    version: if session_secret.is_some() {
+                                        SHARE_CODE_VERSION_V3
+                                    } else {
+                                        SHARE_CODE_VERSION_V2
+                                    },
+                                    mode: ShareTransportMode::CloudflareTcp,
+                                    session_id,
+                                    endpoints: eps_cf,
+                                    tunnel_slug: Some(slug.clone()),
+                                    session_secret,
+                                };
+                                if let Ok(code) = encode_share_code(&cf_payload) {
+                                    if let Ok(mut slot) = code_cf.lock() {
+                                        *slot = code.clone();
+                                    }
+                                    crate::platform::console::log_event(
+                                        "P2P-CF",
+                                        &format!("Cloudflare Quick Tunnel ready: {slug}.trycloudflare.com"),
+                                    );
+                                    status_cf(ShareCodeEvent::RelayStatus {
+                                        requested_mode: "cloudflare".to_string(),
+                                        active_mode: "Cloudflare Tunnel".to_string(),
+                                        fallback_reason: None,
+                                    });
+                                    status_cf(ShareCodeEvent::SenderTunnelReady {
+                                        endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                                        share_code: code,
+                                    });
+                                }
+                            }
+                            Err(err) => {
                                 crate::platform::console::log_event(
                                     "P2P-CF",
-                                    &format!("Cloudflare Quick Tunnel ready: {slug}.trycloudflare.com"),
+                                    &format!("Cloudflare Tunnel unavailable ({err}); using Bore relay fallback"),
                                 );
-                                status_cf(ShareCodeEvent::SenderTunnelReady {
-                                    endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-                                    share_code: code,
+                                status_cf(ShareCodeEvent::RelayStatus {
+                                    requested_mode: "cloudflare".to_string(),
+                                    active_mode: format!("Bore ({bore_label_cf})"),
+                                    fallback_reason: Some(err),
                                 });
                             }
                         }
-                        Err(err) => {
-                            crate::platform::console::log_event(
-                                "P2P-CF",
-                                &format!("Cloudflare Tunnel unavailable ({err}); using Bore relay fallback"),
-                            );
-                        }
-                    }
+                    });
+                }
+            } else {
+                on_status(ShareCodeEvent::RelayStatus {
+                    requested_mode: "bore".to_string(),
+                    active_mode: format!("Bore ({bore_label})"),
+                    fallback_reason: None,
                 });
             }
             if let Some(tunnel_rx) = nat_session.take_tunnel_rx() {
@@ -3518,7 +3611,10 @@ fn serve_persistent_tcp_peer(
         }
     }
     watchdog.mark_connected();
-    on_status(ShareCodeEvent::SenderPeerConnected);
+    on_status(ShareCodeEvent::SenderPeerConnected {
+        peer_name: String::new(),
+        peer_mode: "tcp".to_string(),
+    });
 
     while let Ok(paths) = batch_rx.try_recv() {
         if !paths.is_empty() {
@@ -3611,6 +3707,7 @@ fn serve_persistent_tcp_peer(
             total_bytes,
             files: file_pairs.iter().map(|(e, _)| e.clone()).collect(),
             payload_is_dir: paths.iter().any(|path| path.is_dir()),
+            transport_mode: "tcp".to_string(),
         };
         set_session_state(
             state,
@@ -3784,7 +3881,10 @@ fn run_persistent_udp_worker(
             let Ok(sock_clone) = socket.try_clone() else {
                 return;
             };
-            on_status(ShareCodeEvent::SenderPeerConnected);
+            on_status(ShareCodeEvent::SenderPeerConnected {
+                peer_name: String::new(),
+                peer_mode: "udp".to_string(),
+            });
             let result = run_udp_share_sender(
                 sock_clone,
                 session_id,
@@ -3898,6 +3998,8 @@ pub fn receive_via_share_code_persistent_with_clipboard(
 
     let client_id = generate_client_instance_id();
     let mut attempt: u32 = 0;
+    let mut consecutive_refused: u32 = 0;
+    let mut consecutive_failures: u32 = 0;
     while !cancel.load(Ordering::Relaxed) {
         attempt = attempt.saturating_add(1);
         on_status(ShareCodeEvent::Connecting {
@@ -3951,6 +4053,8 @@ pub fn receive_via_share_code_persistent_with_clipboard(
         };
         match result {
             Ok(bytes) => {
+                consecutive_refused = 0;
+                consecutive_failures = 0;
                 on_status(ShareCodeEvent::BatchDone { bytes });
                 // Give the sender a moment, then reconnect for the next batch.
                 for _ in 0..5 {
@@ -3971,6 +4075,24 @@ pub fn receive_via_share_code_persistent_with_clipboard(
                         detail: e.clone(),
                     });
                     return Err(e);
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if kind == ShareFailureKind::Refused {
+                    consecutive_refused = consecutive_refused.saturating_add(1);
+                } else {
+                    consecutive_refused = 0;
+                }
+                if should_stop_after_consecutive_failure(
+                    kind,
+                    consecutive_refused,
+                    consecutive_failures,
+                ) {
+                    let detail = format!("Source PC disconnected ({e})");
+                    on_status(ShareCodeEvent::Failed {
+                        kind,
+                        detail: detail.clone(),
+                    });
+                    return Err(detail);
                 }
                 on_status(ShareCodeEvent::Retry {
                     attempt,
@@ -4010,5 +4132,46 @@ mod tunnel_code_tests {
         let merged = merge_tunnel_endpoint(&[relay, lan, stun, fourth], relay);
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0], relay);
+    }
+
+    #[test]
+    fn clean_close_is_immediately_terminal_and_unclean_disconnects_are_bounded() {
+        assert!(failure_is_terminal(
+            ShareFailureKind::Other,
+            "Sender closed the session"
+        ));
+        assert!(failure_is_terminal(
+            ShareFailureKind::Other,
+            "The sender closed the session"
+        ));
+        assert!(failure_is_terminal(
+            ShareFailureKind::Other,
+            "Sender closed the connection"
+        ));
+        assert!(!failure_is_terminal(
+            ShareFailureKind::Timeout,
+            "connect timed out"
+        ));
+
+        assert!(!should_stop_after_consecutive_failure(
+            ShareFailureKind::Refused,
+            2,
+            2
+        ));
+        assert!(should_stop_after_consecutive_failure(
+            ShareFailureKind::Refused,
+            3,
+            3
+        ));
+        assert!(!should_stop_after_consecutive_failure(
+            ShareFailureKind::Timeout,
+            0,
+            4
+        ));
+        assert!(should_stop_after_consecutive_failure(
+            ShareFailureKind::Timeout,
+            0,
+            5
+        ));
     }
 }

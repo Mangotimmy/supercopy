@@ -10,9 +10,10 @@
 //! - Exponential backoff retry (`10..250 ms`) on `.scpart` rename & `SetFileTime` for AV lock tolerance.
 
 use crate::net_transfer::discovery::{
-    create_discovery_udp_socket, decode_discovery_beacon, encode_discovery_beacon,
-    enumerate_all_local_ipv4_addresses, enumerate_physical_ipv4_addresses, DiscoveredPeer,
-    PeerTable, DEFAULT_LAN_PORT, MULTICAST_GROUP,
+    create_discovery_udp_socket, decode_discovery_beacon, encode_discovery_beacon_with_mode,
+    enumerate_all_local_ipv4_addresses, enumerate_physical_ipv4_addresses,
+    enumerate_physical_ipv4_interfaces, join_multicast_on_interfaces,
+    send_discovery_beacon_on_interface, DiscoveredPeer, PeerTable, DEFAULT_LAN_PORT,
 };
 use crate::net_transfer::firewall::{check_inbound_firewall_status_for_port, FirewallStatus};
 use crate::net_transfer::protocol::{
@@ -641,14 +642,21 @@ impl LanTransferService {
                 let mut buf = [0u8; 1024];
 
                 while !stop_udp.load(Ordering::Relaxed) {
-                    let (multicast_on, beacon_sec) = cfg_udp
+                    let (multicast_on, beacon_sec, local_mode) = cfg_udp
                         .lock()
-                        .map(|c| (c.multicast_enable, c.beacon_interval_sec.clamp(1, 60) as u64))
-                        .unwrap_or((true, 2));
+                        .map(|c| {
+                            (
+                                c.multicast_enable,
+                                c.beacon_interval_sec.clamp(1, 60) as u64,
+                                c.transport_mode.clone(),
+                            )
+                        })
+                        .unwrap_or_else(|_| (true, 2, "auto".to_string()));
                     if last_beacon.elapsed() >= Duration::from_secs(beacon_sec) {
                         last_beacon = Instant::now();
                         let hostname = local_hostname();
-                        let fresh_ips = enumerate_physical_ipv4_addresses();
+                        let fresh_ifaces = enumerate_physical_ipv4_interfaces();
+                        let fresh_ips: Vec<Ipv4Addr> = fresh_ifaces.iter().map(|i| i.ip).collect();
                         all_local_ips = enumerate_all_local_ipv4_addresses();
                         let mut ips_changed = false;
                         if let Ok(mut g) = ips_udp.lock() {
@@ -658,6 +666,9 @@ impl LanTransferService {
                             }
                         }
                         if ips_changed {
+                            if let Some(ref udp) = udp_opt {
+                                join_multicast_on_interfaces(udp, &fresh_ips);
+                            }
                             let fw = check_inbound_firewall_status_for_port(active_port);
                             send_ui_event(
                                 &tx_udp,
@@ -685,15 +696,19 @@ impl LanTransferService {
                         }
                         if multicast_on {
                             if let Some(ref udp) = udp_opt {
-                                for ip in &fresh_ips {
-                                    let beacon = encode_discovery_beacon(
+                                for iface in &fresh_ifaces {
+                                    let beacon = encode_discovery_beacon_with_mode(
                                         &instance_id,
                                         &hostname,
-                                        *ip,
+                                        iface.ip,
                                         active_port,
+                                        &local_mode,
                                     );
-                                    let dest = SocketAddrV4::new(MULTICAST_GROUP, DEFAULT_LAN_PORT);
-                                    let _ = udp.send_to(beacon.as_bytes(), dest);
+                                    send_discovery_beacon_on_interface(
+                                        udp,
+                                        iface,
+                                        beacon.as_bytes(),
+                                    );
                                 }
                             }
                         }
@@ -1729,6 +1744,7 @@ fn run_outgoing_transfer(
         total_bytes,
         files: manifest_entries,
         payload_is_dir: paths.iter().any(|path| path.is_dir()),
+        transport_mode: cfg.transport_mode.clone(),
     };
 
     // Fast 3-second pre-connection check so unreachable/firewalled peers fail cleanly right away

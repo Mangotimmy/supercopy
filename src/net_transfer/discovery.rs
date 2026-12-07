@@ -18,8 +18,9 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
     bind, closesocket, htons, inet_addr, setsockopt, socket, WSAGetLastError, AF_INET, IN_ADDR,
-    IPPROTO_IP, IPPROTO_UDP, IP_ADD_MEMBERSHIP, IP_MREQ, SOCKADDR, SOCKADDR_IN, SOCK_DGRAM,
-    SOL_SOCKET, SO_BROADCAST, SO_REUSEADDR,
+    IPPROTO_IP, IPPROTO_UDP, IP_ADD_MEMBERSHIP, IP_MREQ, IP_MULTICAST_IF, IP_MULTICAST_LOOP,
+    IP_MULTICAST_TTL, SOCKADDR, SOCKADDR_IN, SOCKET, SOCK_DGRAM, SOL_SOCKET, SO_BROADCAST,
+    SO_REUSEADDR,
 };
 
 /// Default TCP & UDP discovery port (`53318`).
@@ -37,6 +38,29 @@ pub struct DiscoveredPeer {
     pub ip: Ipv4Addr,
     pub tcp_port: u16,
     pub last_seen_ms: u64,
+    /// Advertised transport mode (`"tcp"`, `"udp"`, `"auto"`, or `""` for legacy peers).
+    pub transport_mode: String,
+}
+
+/// Active physical IPv4 interface with its subnet prefix length and directed broadcast address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalIpv4Interface {
+    pub ip: Ipv4Addr,
+    pub prefix_len: u8,
+    pub broadcast: Ipv4Addr,
+}
+
+/// Computes the IPv4 directed subnet broadcast address for `ip` and `prefix_len`.
+pub fn compute_subnet_broadcast(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    if prefix_len == 0 {
+        return Ipv4Addr::BROADCAST;
+    }
+    if prefix_len >= 32 {
+        return ip;
+    }
+    let ip_u32 = u32::from(ip);
+    let mask = !0u32 << (32 - prefix_len);
+    Ipv4Addr::from(ip_u32 | !mask)
 }
 
 /// Attempts to bind a TCP listener starting at `start_port` (`53318`) up to `max_port` (`53350`).
@@ -146,9 +170,10 @@ unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
     String::from_utf16_lossy(slice)
 }
 
-/// Enumerates physical active Wi-Fi and Ethernet IPv4 addresses via Win32 `GetAdaptersAddresses`,
-/// strictly excluding loopback, disconnected, link-local, and virtual adapters.
-pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
+/// Enumerates active physical Wi-Fi and Ethernet IPv4 interfaces with subnet broadcast addresses
+/// via Win32 `GetAdaptersAddresses`, strictly excluding loopback, disconnected, link-local, and
+/// virtual adapters.
+pub fn enumerate_physical_ipv4_interfaces() -> Vec<PhysicalIpv4Interface> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len: u32 = 32_768;
     let mut buffer = vec![0u8; buf_len as usize];
@@ -178,7 +203,7 @@ pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
             return Vec::new();
         }
 
-        let mut results = Vec::new();
+        let mut results: Vec<PhysicalIpv4Interface> = Vec::new();
         let mut curr = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !curr.is_null() {
             let adapter = &*curr;
@@ -204,9 +229,18 @@ pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
                                 && !ip.is_unspecified()
                                 && !ip.is_link_local()
                                 && !ip.is_multicast()
-                                && !results.contains(&ip)
+                                && !results.iter().any(|r| r.ip == ip)
                             {
-                                results.push(ip);
+                                let prefix_len = if ua.OnLinkPrefixLength == 0 || ua.OnLinkPrefixLength > 32 {
+                                    24
+                                } else {
+                                    ua.OnLinkPrefixLength
+                                };
+                                results.push(PhysicalIpv4Interface {
+                                    ip,
+                                    prefix_len,
+                                    broadcast: compute_subnet_broadcast(ip, prefix_len),
+                                });
                             }
                         }
                         unicast = ua.Next;
@@ -217,6 +251,15 @@ pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
         }
         results
     }
+}
+
+/// Enumerates physical active Wi-Fi and Ethernet IPv4 addresses via Win32 `GetAdaptersAddresses`,
+/// strictly excluding loopback, disconnected, link-local, and virtual adapters.
+pub fn enumerate_physical_ipv4_addresses() -> Vec<Ipv4Addr> {
+    enumerate_physical_ipv4_interfaces()
+        .into_iter()
+        .map(|iface| iface.ip)
+        .collect()
 }
 
 /// Enumerates **all** active unicast IPv4 addresses on this machine (physical, virtual/VPN,
@@ -361,7 +404,10 @@ impl PeerTable {
         let next = self.deduplicated();
         let changed = next.len() != self.last_snapshot.len()
             || next.iter().zip(self.last_snapshot.iter()).any(|(a, b)| {
-                a.ip != b.ip || a.tcp_port != b.tcp_port || a.hostname != b.hostname
+                a.ip != b.ip
+                    || a.tcp_port != b.tcp_port
+                    || a.hostname != b.hostname
+                    || a.transport_mode != b.transport_mode
             });
         if changed {
             self.last_snapshot = next.clone();
@@ -627,25 +673,42 @@ pub fn parse_manual_peer_endpoint(input: &str, default_port: u16) -> Result<Sock
     }
 }
 
-/// Encodes a UDP discovery beacon packet (`SC_DISCOVER|instance_id|hostname|ip|port`).
+/// Encodes a UDP discovery beacon packet (`SC_DISCOVER|1|instance_id|hostname|ip|port`).
 pub fn encode_discovery_beacon(
     instance_id: &str,
     hostname: &str,
     ip: Ipv4Addr,
     tcp_port: u16,
 ) -> String {
-    let clean_host = hostname.replace('|', "_");
-    format!("SC_DISCOVER|1|{instance_id}|{clean_host}|{ip}|{tcp_port}")
+    encode_discovery_beacon_with_mode(instance_id, hostname, ip, tcp_port, "")
 }
 
-/// Decodes a UDP discovery beacon packet.
+/// Encodes a UDP discovery beacon packet with an optional transport mode field
+/// (`SC_DISCOVER|1|instance_id|hostname|ip|port|mode`). Backward-compatible with 6-field decoders.
+pub fn encode_discovery_beacon_with_mode(
+    instance_id: &str,
+    hostname: &str,
+    ip: Ipv4Addr,
+    tcp_port: u16,
+    transport_mode: &str,
+) -> String {
+    let clean_host = hostname.replace('|', "_");
+    let clean_mode = transport_mode.trim().replace('|', "_");
+    if clean_mode.is_empty() {
+        format!("SC_DISCOVER|1|{instance_id}|{clean_host}|{ip}|{tcp_port}")
+    } else {
+        format!("SC_DISCOVER|1|{instance_id}|{clean_host}|{ip}|{tcp_port}|{clean_mode}")
+    }
+}
+
+/// Decodes a UDP discovery beacon packet (both legacy 6-field and 7-field mode-aware formats).
 pub fn decode_discovery_beacon(
     payload: &str,
     sender_addr: SocketAddr,
     now_ms: u64,
 ) -> Option<DiscoveredPeer> {
     let parts: Vec<&str> = payload.trim().split('|').collect();
-    if parts.len() != 6 || parts[0] != "SC_DISCOVER" || parts[1] != "1" {
+    if !(parts.len() == 6 || parts.len() == 7) || parts[0] != "SC_DISCOVER" || parts[1] != "1" {
         return None;
     }
     let instance_id = parts[2].trim().to_string();
@@ -658,16 +721,83 @@ pub fn decode_discovery_beacon(
     if tcp_port == 0 {
         return None;
     }
+    let transport_mode = parts
+        .get(6)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     Some(DiscoveredPeer {
         instance_id,
         hostname,
         ip: advertised_ip,
         tcp_port,
         last_seen_ms: now_ms,
+        transport_mode,
     })
 }
 
-/// Creates a non-blocking or short-timeout UDP multicast listener on `0.0.0.0:53318` with `SO_REUSEADDR`.
+/// Joins `MULTICAST_GROUP` (`224.0.0.167`) on every provided physical IPv4 interface (plus
+/// `INADDR_ANY` fallback) so multi-homed Windows machines with Tailscale/VPN/virtual adapters
+/// still receive LAN multicast beacons on Ethernet/Wi-Fi.
+pub fn join_multicast_on_interfaces(udp: &UdpSocket, ips: &[Ipv4Addr]) {
+    use std::os::windows::io::AsRawSocket;
+    unsafe {
+        let raw = SOCKET(udp.as_raw_socket() as usize);
+        let group_c = b"224.0.0.167\0";
+        let group_addr = inet_addr(windows::core::PCSTR::from_raw(group_c.as_ptr()));
+        for ip in ips {
+            let mut mreq = IP_MREQ::default();
+            mreq.imr_multiaddr.S_un.S_addr = group_addr;
+            mreq.imr_interface.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+            let mreq_bytes = std::slice::from_raw_parts(
+                &mreq as *const IP_MREQ as *const u8,
+                std::mem::size_of::<IP_MREQ>(),
+            );
+            let _ = setsockopt(raw, IPPROTO_IP.0, IP_ADD_MEMBERSHIP, Some(mreq_bytes));
+        }
+        let mut any_mreq = IP_MREQ::default();
+        any_mreq.imr_multiaddr.S_un.S_addr = group_addr;
+        any_mreq.imr_interface.S_un.S_addr = 0;
+        let any_bytes = std::slice::from_raw_parts(
+            &any_mreq as *const IP_MREQ as *const u8,
+            std::mem::size_of::<IP_MREQ>(),
+        );
+        let _ = setsockopt(raw, IPPROTO_IP.0, IP_ADD_MEMBERSHIP, Some(any_bytes));
+    }
+}
+
+/// Sends a LAN discovery beacon on `iface` via:
+/// 1. Interface-pinned IPv4 multicast (`IP_MULTICAST_IF` -> `224.0.0.167:53318`),
+/// 2. Subnet directed broadcast (`<iface.broadcast>:53318`), and
+/// 3. Limited broadcast (`255.255.255.255:53318`) so multicast-filtering Wi-Fi APs still work.
+pub fn send_discovery_beacon_on_interface(
+    udp: &UdpSocket,
+    iface: &PhysicalIpv4Interface,
+    payload: &[u8],
+) {
+    use std::os::windows::io::AsRawSocket;
+    unsafe {
+        let raw = SOCKET(udp.as_raw_socket() as usize);
+        let mut iface_addr = IN_ADDR::default();
+        iface_addr.S_un.S_addr = u32::from_ne_bytes(iface.ip.octets());
+        let addr_bytes = std::slice::from_raw_parts(
+            &iface_addr as *const IN_ADDR as *const u8,
+            std::mem::size_of::<IN_ADDR>(),
+        );
+        let _ = setsockopt(raw, IPPROTO_IP.0, IP_MULTICAST_IF, Some(addr_bytes));
+    }
+    let mcast_dest = SocketAddrV4::new(MULTICAST_GROUP, DEFAULT_LAN_PORT);
+    let _ = udp.send_to(payload, mcast_dest);
+
+    if iface.broadcast != iface.ip && iface.broadcast != Ipv4Addr::BROADCAST {
+        let subnet_dest = SocketAddrV4::new(iface.broadcast, DEFAULT_LAN_PORT);
+        let _ = udp.send_to(payload, subnet_dest);
+    }
+    let limited_dest = SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT);
+    let _ = udp.send_to(payload, limited_dest);
+}
+
+/// Creates a short-timeout UDP multicast/broadcast listener on `0.0.0.0:53318` with `SO_REUSEADDR`
+/// and joins `224.0.0.167` on all active physical IPv4 interfaces.
 pub fn create_discovery_udp_socket() -> Result<UdpSocket, String> {
     use std::os::windows::io::FromRawSocket;
     unsafe {
@@ -678,6 +808,18 @@ pub fn create_discovery_udp_socket() -> Result<UdpSocket, String> {
             std::slice::from_raw_parts(&reuse as *const i32 as *const u8, std::mem::size_of::<i32>());
         let _ = setsockopt(raw, SOL_SOCKET, SO_REUSEADDR, Some(reuse_bytes));
         let _ = setsockopt(raw, SOL_SOCKET, SO_BROADCAST, Some(reuse_bytes));
+
+        let ttl: i32 = 2;
+        let ttl_bytes =
+            std::slice::from_raw_parts(&ttl as *const i32 as *const u8, std::mem::size_of::<i32>());
+        let _ = setsockopt(raw, IPPROTO_IP.0, IP_MULTICAST_TTL, Some(ttl_bytes));
+
+        let loop_off: i32 = 0;
+        let loop_bytes = std::slice::from_raw_parts(
+            &loop_off as *const i32 as *const u8,
+            std::mem::size_of::<i32>(),
+        );
+        let _ = setsockopt(raw, IPPROTO_IP.0, IP_MULTICAST_LOOP, Some(loop_bytes));
 
         let sin = SOCKADDR_IN {
             sin_family: AF_INET,
@@ -696,19 +838,9 @@ pub fn create_discovery_udp_socket() -> Result<UdpSocket, String> {
             return Err(format!("bind(UDP {}) failed: {}", DEFAULT_LAN_PORT, err));
         }
 
-        let group_c = b"224.0.0.167\0";
-        let mut mreq = IP_MREQ::default();
-        mreq.imr_multiaddr.S_un.S_addr =
-            inet_addr(windows::core::PCSTR::from_raw(group_c.as_ptr()));
-        mreq.imr_interface.S_un.S_addr = 0;
-        let mreq_bytes = std::slice::from_raw_parts(
-            &mreq as *const IP_MREQ as *const u8,
-            std::mem::size_of::<IP_MREQ>(),
-        );
-        let _ = setsockopt(raw, IPPROTO_IP.0, IP_ADD_MEMBERSHIP, Some(mreq_bytes));
-
-        let _ = IN_ADDR::default();
         let udp = UdpSocket::from_raw_socket(raw.0 as std::os::windows::io::RawSocket);
+        let physical_ips = enumerate_physical_ipv4_addresses();
+        join_multicast_on_interfaces(&udp, &physical_ips);
         let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
         Ok(udp)
     }
@@ -1000,11 +1132,44 @@ mod tests {
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 53318)),
             1000,
         )
-        .expect("decode beacon");
+        .expect("decode legacy beacon");
         assert_eq!(peer.instance_id, "inst-123");
         assert_eq!(peer.hostname, "OFFICE-PC");
         assert_eq!(peer.ip, Ipv4Addr::new(192, 168, 1, 20));
         assert_eq!(peer.tcp_port, 53318);
+        assert_eq!(peer.transport_mode, "");
+
+        let b_mode = encode_discovery_beacon_with_mode(
+            "inst-124",
+            "STUDIO-PC",
+            Ipv4Addr::new(192, 168, 5, 10),
+            53318,
+            "udp",
+        );
+        let peer_mode = decode_discovery_beacon(
+            &b_mode,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 5, 10), 53318)),
+            2000,
+        )
+        .expect("decode mode beacon");
+        assert_eq!(peer_mode.transport_mode, "udp");
+        assert_eq!(peer_mode.hostname, "STUDIO-PC");
+    }
+
+    #[test]
+    fn subnet_broadcast_calculation_handles_common_prefixes() {
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 5, 10), 24),
+            Ipv4Addr::new(192, 168, 5, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(10, 0, 12, 34), 16),
+            Ipv4Addr::new(10, 0, 255, 255)
+        );
+        assert_eq!(
+            compute_subnet_broadcast(Ipv4Addr::new(192, 168, 5, 10), 32),
+            Ipv4Addr::new(192, 168, 5, 10)
+        );
     }
 
     #[test]
@@ -1159,6 +1324,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 5, 10),
             tcp_port: 53320,
             last_seen_ms: 1_000,
+            transport_mode: "tcp".to_owned(),
         };
         assert!(table
             .record_beacon(
@@ -1177,6 +1343,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 5, 5),
             tcp_port: 53321,
             last_seen_ms: 1_000,
+            transport_mode: "udp".to_owned(),
         };
         let list = table
             .record_beacon(remote_second, Some(Ipv4Addr::new(192, 168, 5, 5)), self_id, &local_ips)
@@ -1190,6 +1357,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 5, 5),
             tcp_port: 53318,
             last_seen_ms: 2_000,
+            transport_mode: "udp".to_owned(),
         };
         let list = table
             .record_beacon(remote_primary, Some(Ipv4Addr::new(192, 168, 5, 5)), self_id, &local_ips)
@@ -1204,6 +1372,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 5, 5),
             tcp_port: 53321,
             last_seen_ms: 16_000,
+            transport_mode: "udp".to_owned(),
         };
         assert!(table
             .record_beacon(

@@ -244,6 +244,20 @@ fn main() -> ExitCode {
     install_crash_and_panic_hooks();
     let raw_args: Vec<String> = std::env::args().collect();
 
+    // Process-isolated live debug console viewer (`SuperCopy.exe --console-viewer <pipe_name>`).
+    // Runs in its own process so clicking `X` on the terminal never terminates the main app.
+    if raw_args
+        .get(1)
+        .map(|a| a.eq_ignore_ascii_case("--console-viewer"))
+        .unwrap_or(false)
+    {
+        if let Some(pipe_name) = raw_args.get(2) {
+            let code = supercopy::platform::console::run_console_viewer(pipe_name);
+            return ExitCode::from(code);
+        }
+        return ExitCode::from(1);
+    }
+
     // Unified Agent CLI subcommand mode (`SuperCopy.exe cli <subcommand> ...`) sharing the
     // exact same dispatcher as the synchronous console-subsystem `SuperCopyCLI.exe`.
     if raw_args
