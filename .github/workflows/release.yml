@@ -87,7 +87,17 @@ jobs:
       - name: Build portable & installer binaries (${{ matrix.arch_label }})
         shell: pwsh
         run: |
-          cargo build --release --target ${{ matrix.target }} --bin supercopy --bin setup --bin uninstaller --bin keygen
+          $relDir = "target\${{ matrix.target }}\release"
+          cargo build --release --target ${{ matrix.target }} --bin supercopy --bin supercopy-cli --bin uninstaller --bin keygen
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "$relDir\supercopy.exe"   "dist\SuperCopy.exe" -Force
+          Copy-Item "$relDir\uninstaller.exe" "dist\SuperCopyUninstall.exe" -Force
+          cargo build --release --target ${{ matrix.target }} --bin setup
+          $appLen = (Get-Item "$relDir\supercopy.exe").Length
+          $setupLen = (Get-Item "$relDir\setup.exe").Length
+          if ($setupLen -le $appLen) {
+            throw "setup.exe ($setupLen bytes) is not larger than supercopy.exe ($appLen bytes) — embedded payload missing!"
+          }
 
       - name: Run selftest (x64 / x86)
         if: matrix.run_selftest == true
@@ -103,12 +113,13 @@ jobs:
           $outDir = "dist\$arch"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          Copy-Item "$relDir\supercopy.exe"   "$outDir\SuperCopy-$arch.exe" -Force
-          Copy-Item "$relDir\setup.exe"       "$outDir\SuperCopy-Setup-$arch.exe" -Force
-          Copy-Item "$relDir\uninstaller.exe" "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
-          Copy-Item "$relDir\keygen.exe"      "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
+          Copy-Item "$relDir\supercopy.exe"     "$outDir\SuperCopy-$arch.exe" -Force
+          Copy-Item "$relDir\supercopy-cli.exe" "$outDir\SuperCopyCLI-$arch.exe" -Force
+          Copy-Item "$relDir\setup.exe"         "$outDir\SuperCopy-Setup-$arch.exe" -Force
+          Copy-Item "$relDir\uninstaller.exe"   "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
+          Copy-Item "$relDir\keygen.exe"        "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
 
-          Compress-Archive -Path "$outDir\SuperCopy-$arch.exe", "$outDir\SuperCopy-Setup-$arch.exe", "$outDir\SuperCopy-Uninstaller-$arch.exe" -DestinationPath "$outDir\SuperCopy-$arch.zip" -Force
+          Compress-Archive -Path "$outDir\SuperCopy-$arch.exe", "$outDir\SuperCopyCLI-$arch.exe", "$outDir\SuperCopy-Setup-$arch.exe", "$outDir\SuperCopy-Uninstaller-$arch.exe" -DestinationPath "$outDir\SuperCopy-$arch.zip" -Force
 
       - name: Upload ${{ matrix.arch_label }} artifacts
         uses: actions/upload-artifact@v4

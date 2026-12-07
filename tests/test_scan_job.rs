@@ -783,3 +783,55 @@ fn build_job_items_never_falls_silently_through_for_sftp_and_nfs_directories() {
 
     let _ = std::fs::remove_dir_all(&destination);
 }
+
+#[test]
+fn empty_selected_folder_emits_root_item_while_filtered_nonempty_folder_is_empty() {
+    let root = scratch_dir("empty-vs-filtered");
+    let empty_src = root.join("empty_folder");
+    let filtered_src = root.join("filtered_folder");
+    let destination = root.join("dest");
+    std::fs::create_dir_all(&empty_src).unwrap();
+    std::fs::create_dir_all(&filtered_src).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+    write_file(&filtered_src.join("tiny.bin"), &[1u8; 64]);
+
+    // 1. Genuinely empty selected folder emits its root directory item (`SUB-5`).
+    let empty_req = request_for(
+        vec![entry(&empty_src, true)],
+        &destination.to_string_lossy(),
+        JobKind::Copy,
+        TransferMode::DiffSizeDate,
+        FileFilter::default(),
+    );
+    let empty_outcome = scan_without_progress(&empty_req);
+    assert_eq!(empty_outcome.error, None);
+    assert!(empty_outcome.issues.is_empty());
+    assert_eq!(empty_outcome.items.len(), 1);
+    assert!(empty_outcome.items[0].is_directory);
+    assert_eq!(
+        empty_outcome.items[0].destination,
+        path_utils::combine_path(&destination.to_string_lossy(), "empty_folder")
+    );
+
+    // 2. Non-empty folder whose children are all rejected by `min_size_bytes` produces 0 items.
+    let filtered_req = request_for(
+        vec![entry(&filtered_src, true)],
+        &destination.to_string_lossy(),
+        JobKind::Copy,
+        TransferMode::DiffSizeDate,
+        FileFilter {
+            min_size_bytes: 10_240,
+            ..FileFilter::default()
+        },
+    );
+    let filtered_outcome = scan_without_progress(&filtered_req);
+    assert_eq!(filtered_outcome.error, None);
+    assert!(filtered_outcome.issues.is_empty());
+    assert!(
+        filtered_outcome.items.is_empty(),
+        "filtered-out non-empty folder must not emit a synthetic root item: {:?}",
+        filtered_outcome.items
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

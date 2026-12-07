@@ -8308,23 +8308,7 @@ pub fn build_job_items(
                         Some("The destination cannot be inside the selected source folder.".to_owned());
                     return outcome;
                 }
-                // Emit the selected root directory itself (`SUB-5`) so empty selected folders are
-                // faithfully created at the destination.
-                next_id += 1;
-                scanned.push(JobItem {
-                    id: next_id,
-                    source: entry.path.clone(),
-                    destination: destination_root.clone(),
-                    size: 0,
-                    kind: request.kind,
-                    state: ItemState::Queued,
-                    bytes_transferred: 0,
-                    error_code: 0,
-                    error_message: String::new(),
-                    is_directory: true,
-                    verified: false,
-                });
-                progress(next_id);
+                let issues_before = issues.len();
                 path_utils::scan_directory_with_policy_and_progress_large_fetch(
                     &entry.path,
                     &destination_root,
@@ -8340,6 +8324,28 @@ pub fn build_job_items(
                 if cancel.load(Ordering::Acquire) {
                     outcome.cancelled = true;
                     return outcome;
+                }
+                // Emit the selected root directory itself (`SUB-5`) only when the directory is
+                // genuinely empty on disk (no children were discovered), matching the remote arms
+                // above. Non-empty folders create `destination_root` via their children, preserve
+                // exact child IDs, and allow file/size filters that reject every child to yield an
+                // empty `ScanOutcome`.
+                if scanned.is_empty() && issues.len() == issues_before {
+                    next_id += 1;
+                    scanned.push(JobItem {
+                        id: next_id,
+                        source: entry.path.clone(),
+                        destination: destination_root,
+                        size: 0,
+                        kind: request.kind,
+                        state: ItemState::Queued,
+                        bytes_transferred: 0,
+                        error_code: 0,
+                        error_message: String::new(),
+                        is_directory: true,
+                        verified: false,
+                    });
+                    progress(next_id);
                 }
             } else if path_utils::file_exists(&entry.path) {
                 next_id += 1;

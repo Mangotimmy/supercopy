@@ -25,14 +25,18 @@ jobs:
       - name: Install Rust MSVC toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Cargo check (all targets)
+      - name: Cargo check (all targets, win-x64)
         shell: pwsh
         run: cargo check --all-targets
+
+      - name: Cargo check (win-x86 i686 bins)
+        shell: pwsh
+        run: cargo check --target i686-pc-windows-msvc --bins
 
       - name: Run unit tests
         shell: pwsh
@@ -40,7 +44,7 @@ jobs:
 
       - name: Run core integration tests
         shell: pwsh
-        run: cargo test --release --test test_i18n --test test_settings_dialog_control_ids --test test_fluent_layout
+        run: cargo test --release --test test_i18n --test test_settings_dialog_control_ids --test test_fluent_layout --test test_scan_job --test test_extreme_modes_and_cancel
 
       - name: Build release binary & selftest
         shell: pwsh
