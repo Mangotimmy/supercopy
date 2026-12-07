@@ -214,6 +214,10 @@ pub enum UiHit {
     LanDropAddFiles,
     LanDropAddFolder,
     LanDropDisconnect,
+    LanTabSend,
+    LanTabReceive,
+    LanDropZone,
+    LanDestPath,
 }
 
 /// Result of a hit test: the region plus the absolute list row under the pointer.
@@ -295,6 +299,25 @@ pub fn measure_ui_text_width(text: &str, pad_x: f32, min_w: f32) -> f32 {
         }
     }
     (w + pad_x * 2.0).max(min_w)
+}
+
+/// Estimates natural button/chip width at a specific DIP font size (e.g. 13px standard buttons or
+/// 12px compact controls) with exact horizontal padding (`pad_x` per side) so labels never clip.
+pub fn measure_text_width_at_px(text: &str, font_px: f32, pad_x: f32, min_w: f32) -> f32 {
+    let scale = (font_px / 14.0).clamp(0.75, 1.5);
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch as u32 >= 0x2E80 {
+            w += 14.5 * scale;
+        } else if ch.is_ascii_uppercase() || ch == 'W' || ch == 'M' {
+            w += 9.0 * scale;
+        } else if ch == 'i' || ch == 'l' || ch == 'I' || ch == '.' || ch == ' ' {
+            w += 4.8 * scale;
+        } else {
+            w += 7.6 * scale;
+        }
+    }
+    (w + pad_x * 2.0).ceil().max(min_w)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -640,6 +663,11 @@ pub struct Layout {
     pub lan_peer_rows: [D2D_RECT_F; 8],
     pub lan_manual_ip_field: D2D_RECT_F,
     pub lan_send_card: D2D_RECT_F,
+    pub lan_tab_strip: D2D_RECT_F,
+    pub lan_tab_send: D2D_RECT_F,
+    pub lan_tab_receive: D2D_RECT_F,
+    pub lan_drop_area: D2D_RECT_F,
+    pub lan_dest_path_rect: D2D_RECT_F,
     pub lan_btn_add_files: D2D_RECT_F,
     pub lan_btn_add_folder: D2D_RECT_F,
     pub lan_btn_clear_files: D2D_RECT_F,
@@ -905,6 +933,11 @@ impl Default for Layout {
             lan_peer_rows: [theme::EMPTY_RECT; 8],
             lan_manual_ip_field: theme::EMPTY_RECT,
             lan_send_card: theme::EMPTY_RECT,
+            lan_tab_strip: theme::EMPTY_RECT,
+            lan_tab_send: theme::EMPTY_RECT,
+            lan_tab_receive: theme::EMPTY_RECT,
+            lan_drop_area: theme::EMPTY_RECT,
+            lan_dest_path_rect: theme::EMPTY_RECT,
             lan_btn_add_files: theme::EMPTY_RECT,
             lan_btn_add_folder: theme::EMPTY_RECT,
             lan_btn_clear_files: theme::EMPTY_RECT,
@@ -2605,9 +2638,9 @@ impl Layout {
         .min((content_w * 0.44).max(180.0));
         layout.lan_btn_mode_toggle = theme::rect(
             (content_r - 12.0 - mode_btn_w).max(content_l + 120.0),
-            lan_body_top + 15.0,
+            lan_body_top + 14.0,
             content_r - 12.0,
-            lan_body_top + 47.0,
+            lan_body_top + 48.0,
         );
         layout.lan_btn_offer_trust = theme::rect(
             content_r - 148.0,
@@ -2648,85 +2681,147 @@ impl Layout {
             }
         }
 
-        let send_l = (layout.lan_peers_card.right + 14.0).min(content_r - 200.0);
+        let send_l = (layout.lan_peers_card.right + 14.0).min(content_r - 220.0);
         layout.lan_send_card = theme::rect(send_l, lan_cols_top, content_r, page_bottom);
         let send_in_l = send_l + 16.0;
-        let send_in_r = (content_r - 16.0).max(send_in_l + 160.0);
-        let sbtn_y = lan_cols_top + 38.0;
+        let send_in_r = (content_r - 16.0).max(send_in_l + 180.0);
+        let send_w = (send_in_r - send_in_l).max(180.0);
         let tf = crate::ui::i18n::tf;
+        let t = crate::ui::i18n::t;
         let lgap = 8.0f32;
-        let send_w = (send_in_r - send_in_l).max(160.0);
-        let r1_raw = [
-            measure_ui_text_width(&format!("+ {}", tf("fluent.add_files")), 14.0, 102.0),
-            measure_ui_text_width(&format!("+ {}", tf("fluent.add_folder")), 14.0, 112.0),
-            measure_ui_text_width(tf("fluent.clear"), 14.0, 74.0),
-        ];
-        let r1_avail = (send_w - lgap * 2.0).max(120.0);
-        let r1_sum: f32 = r1_raw.iter().sum();
-        let r1_scale = if r1_sum > r1_avail { r1_avail / r1_sum } else { 1.0 };
-        let r1_w = [
-            (r1_raw[0] * r1_scale).floor(),
-            (r1_raw[1] * r1_scale).floor(),
-            (r1_raw[2] * r1_scale).floor(),
-        ];
-        let mut r1_x = send_in_l;
-        layout.lan_btn_add_files = theme::rect(r1_x, sbtn_y, r1_x + r1_w[0], sbtn_y + 30.0);
-        r1_x += r1_w[0] + lgap;
-        layout.lan_btn_add_folder = theme::rect(r1_x, sbtn_y, r1_x + r1_w[1], sbtn_y + 30.0);
-        r1_x += r1_w[1] + lgap;
-        layout.lan_btn_clear_files = theme::rect(r1_x, sbtn_y, (r1_x + r1_w[2]).min(send_in_r), sbtn_y + 30.0);
+        let btn_h = 34.0f32;
 
-        let share_y = sbtn_y + 38.0;
-        let send_btn_w = measure_ui_text_width(tf("lan.send_btn"), 14.0, 118.0);
-        let share_w = measure_ui_text_width(tf("fluent.share_code_wan"), 14.0, 128.0);
-        // The button label flips to "Stop receiving" while a persistent receive session runs.
-        let enter_w = measure_ui_text_width(tf("fluent.enter_share_code"), 14.0, 134.0).max(
-            measure_ui_text_width(crate::ui::i18n::t("share.stop_receive"), 14.0, 134.0),
+        // 1. Top Segmented Tabs: "Send Files" | "Receive by Share Code"
+        let tab_y = lan_cols_top + 14.0;
+        let tab_h = 36.0f32;
+        layout.lan_tab_strip = theme::rect(send_in_l, tab_y, send_in_r, tab_y + tab_h);
+        let tab_inner_l = send_in_l + 3.0;
+        let tab_inner_r = send_in_r - 3.0;
+        let tab_inner_w = (tab_inner_r - tab_inner_l - 4.0).max(120.0);
+        let w_tab_send = measure_text_width_at_px(t("lan.tab.send"), 13.0, 14.0, 84.0);
+        let w_tab_recv = measure_text_width_at_px(t("lan.tab.receive"), 13.0, 14.0, 108.0);
+        let send_tab_w = if tab_inner_w >= w_tab_send + w_tab_recv {
+            let half = (tab_inner_w * 0.5).floor();
+            half.max(w_tab_send).min(tab_inner_w - w_tab_recv)
+        } else {
+            (tab_inner_w * (w_tab_send / (w_tab_send + w_tab_recv))).floor()
+        };
+        layout.lan_tab_send = theme::rect(
+            tab_inner_l,
+            tab_y + 3.0,
+            tab_inner_l + send_tab_w,
+            tab_y + tab_h - 3.0,
         );
-        let r2_avail = (send_w - lgap * 2.0).max(120.0);
-        let r2_sum = send_btn_w + share_w + enter_w;
-        let r2_scale = if r2_sum > r2_avail { r2_avail / r2_sum } else { 1.0 };
-        let w_send = (send_btn_w * r2_scale).floor();
-        let w_share = (share_w * r2_scale).floor();
-        let w_enter = (enter_w * r2_scale).floor();
-        let mut r2_x = send_in_l;
-        layout.lan_btn_send = theme::rect(r2_x, share_y, r2_x + w_send, share_y + 30.0);
-        r2_x += w_send + lgap;
-        layout.lan_btn_share_code = theme::rect(r2_x, share_y, r2_x + w_share, share_y + 30.0);
-        r2_x += w_share + lgap;
-        layout.lan_btn_enter_code = theme::rect(
-            r2_x,
-            share_y,
-            (r2_x + w_enter).min(send_in_r),
-            share_y + 30.0,
+        layout.lan_tab_receive = theme::rect(
+            layout.lan_tab_send.right + 4.0,
+            tab_y + 3.0,
+            tab_inner_r,
+            tab_y + tab_h - 3.0,
         );
 
-        let dest_btn_y = (page_bottom - 44.0).max(share_y + 72.0);
-        let pick_w = measure_ui_text_width(tf("fluent.browse"), 12.0, 76.0);
-        let open_w = measure_ui_text_width(crate::ui::i18n::t("lan.open_folder"), 12.0, 96.0);
+        // 2. Top Toolbar (Send tab) — true flex-wrap with 13px font + 14px horizontal padding (zero clipping).
+        let toolbar_y = layout.lan_tab_strip.bottom + 12.0;
+        let w_add_files = measure_text_width_at_px(tf("fluent.empty.add_files"), 13.0, 14.0, 92.0)
+            .min(send_w);
+        let w_add_folder =
+            measure_text_width_at_px(tf("fluent.empty.add_folder"), 13.0, 14.0, 104.0).min(send_w);
+        let w_clear = measure_text_width_at_px(t("ui.clear"), 13.0, 14.0, 56.0).min(send_w);
+
+        layout.lan_btn_add_files = theme::rect(
+            send_in_l,
+            toolbar_y,
+            send_in_l + w_add_files,
+            toolbar_y + btn_h,
+        );
+        let (af_x, af_y) = if layout.lan_btn_add_files.right + lgap + w_add_folder <= send_in_r {
+            (layout.lan_btn_add_files.right + lgap, toolbar_y)
+        } else {
+            (send_in_l, toolbar_y + btn_h + lgap)
+        };
+        layout.lan_btn_add_folder = theme::rect(af_x, af_y, af_x + w_add_folder, af_y + btn_h);
+        let (cl_x, cl_y) = if layout.lan_btn_add_folder.right + lgap + w_clear <= send_in_r {
+            // Right-aligned Ghost button on the same row.
+            (send_in_r - w_clear, af_y)
+        } else {
+            (send_in_l, af_y + btn_h + lgap)
+        };
+        layout.lan_btn_clear_files = theme::rect(cl_x, cl_y, cl_x + w_clear, cl_y + btn_h);
+        let toolbar_bottom = layout.lan_btn_clear_files.bottom;
+
+        // 3. Compact Bottom Destination Bar (`flex: 1` path + smaller 28px Open/Browse buttons).
+        let dest_h = 28.0f32;
+        let dest_btn_y = (page_bottom - 12.0 - dest_h).max(toolbar_bottom + 110.0);
+        let pick_w = measure_text_width_at_px(tf("fluent.browse"), 12.0, 10.0, 56.0);
+        let open_w = measure_text_width_at_px(t("lan.open_folder"), 12.0, 10.0, 74.0);
         layout.lan_btn_pick_dest =
-            theme::rect(send_in_r - pick_w, dest_btn_y, send_in_r, dest_btn_y + 30.0);
+            theme::rect(send_in_r - pick_w, dest_btn_y, send_in_r, dest_btn_y + dest_h);
         layout.lan_btn_open_dest = theme::rect(
-            (layout.lan_btn_pick_dest.left - lgap - open_w).max(send_in_l + 60.0),
+            (layout.lan_btn_pick_dest.left - 6.0 - open_w).max(send_in_l + 60.0),
             dest_btn_y,
-            (layout.lan_btn_pick_dest.left - lgap).max(send_in_l + 60.0),
-            dest_btn_y + 30.0,
+            (layout.lan_btn_pick_dest.left - 6.0).max(send_in_l + 60.0),
+            dest_btn_y + dest_h,
         );
+        layout.lan_dest_path_rect = theme::rect(
+            send_in_l,
+            dest_btn_y,
+            (layout.lan_btn_open_dest.left - 10.0).max(send_in_l + 40.0),
+            dest_btn_y + dest_h,
+        );
+
+        // 4. Progress bar strip above the destination row.
         layout.lan_progress_bar = theme::rect(
             send_in_l,
-            (dest_btn_y - 26.0).max(share_y + 40.0),
+            (dest_btn_y - 14.0).max(toolbar_bottom + 94.0),
             send_in_r,
-            (dest_btn_y - 18.0).max(share_y + 48.0),
+            (dest_btn_y - 8.0).max(toolbar_bottom + 100.0),
         );
 
-        // Footer status strip.
-        layout.footer_status = theme::rect(content_l, footer_top, content_r, height - 6.0);
+        // 5. Primary CTA row (Send tab): `Send via LAN` (Primary) + `Generate Share Code (WAN)` (Secondary)
+        //    using true flex-wrap so neither button ever shrinks or clips text.
+        let cta_h = 34.0f32;
+        let w_send = measure_text_width_at_px(t("lan.send_btn"), 13.0, 14.0, 104.0).min(send_w);
+        let w_share = measure_text_width_at_px(t("lan.generate_share_code"), 13.0, 14.0, 132.0)
+            .max(measure_text_width_at_px(t("lan.stop_share"), 13.0, 14.0, 112.0))
+            .min(send_w);
+        let cta_wraps = w_send + lgap + w_share > send_w;
+        let cta_block_h = if cta_wraps { cta_h * 2.0 + lgap } else { cta_h };
+        let cta_top = (layout.lan_progress_bar.top - 30.0 - cta_block_h)
+            .max(toolbar_bottom + 76.0);
+        layout.lan_btn_send = theme::rect(send_in_l, cta_top, send_in_l + w_send, cta_top + cta_h);
+        if cta_wraps {
+            let y2 = cta_top + cta_h + lgap;
+            layout.lan_btn_share_code = theme::rect(send_in_l, y2, send_in_l + w_share, y2 + cta_h);
+        } else {
+            let sx = layout.lan_btn_send.right + lgap;
+            layout.lan_btn_share_code = theme::rect(sx, cta_top, sx + w_share, cta_top + cta_h);
+        }
+
+        // 6. Central Dropzone / Queue Area (between top toolbar and primary action row).
+        let drop_top = toolbar_bottom + 12.0;
+        let drop_bottom = (cta_top - 12.0).max(drop_top + 60.0);
+        layout.lan_drop_area = theme::rect(send_in_l, drop_top, send_in_r, drop_bottom);
+
+        // 7. Receive Tab Primary CTA (`Enter Share Code` / `Stop receiving`), centered in receive card.
+        let recv_area_top = layout.lan_tab_strip.bottom + 14.0;
+        let recv_area_bottom = (layout.lan_progress_bar.top - 30.0).max(recv_area_top + 96.0);
+        let w_enter = measure_text_width_at_px(tf("fluent.enter_share_code"), 13.0, 18.0, 142.0)
+            .max(measure_text_width_at_px(t("share.stop_receive"), 13.0, 18.0, 142.0))
+            .min(send_w);
+        let enter_h = 36.0f32;
+        let enter_x = (send_in_l + (send_w - w_enter) * 0.5).max(send_in_l);
+        let enter_y = (recv_area_bottom - enter_h - 18.0).max(recv_area_top + 54.0);
+        layout.lan_btn_enter_code = theme::rect(enter_x, enter_y, enter_x + w_enter, enter_y + enter_h);
+
+        // Footer status strip (`footer_speed_pill` unified at 34px height to match `lan_btn_mode_toggle`).
+        layout.footer_status = theme::rect(content_l, footer_top, content_r, height - 4.0);
         let pill_w = 136.0f32.min((content_w * 0.34).max(96.0));
+        let pill_top = footer_top + 2.0;
+        let pill_bottom = (pill_top + 34.0).min(height - 4.0).max(pill_top + 22.0);
         layout.footer_speed_pill = theme::rect(
             (content_r - pill_w).max(content_l),
-            footer_top + 2.0,
+            pill_top,
             content_r,
-            (height - 8.0).max(footer_top + 22.0),
+            pill_bottom,
         );
         layout.footer_right = layout.footer_speed_pill;
         let mini_bar_r = (content_l + 116.0).min(layout.footer_speed_pill.left - 190.0);

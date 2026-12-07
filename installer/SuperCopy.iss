@@ -2,7 +2,7 @@
 ; Builds a native, self-contained, 64-bit installer for Windows 7 SP1 through Windows 11.
 
 #define MyAppName "SuperCopy"
-#define MyAppVersion "1.0.26"
+#define MyAppVersion "1.0.27"
 #define MyAppPublisher "SuperCopy Authors"
 #define MyAppURL "https://github.com/supercopy/supercopy"
 #define MyAppExeName "SuperCopy.exe"

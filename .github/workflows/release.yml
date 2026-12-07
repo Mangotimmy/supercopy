@@ -161,11 +161,17 @@ jobs:
           }
           if (Test-Path "installer\SuperCopy.iss") {
             iscc "installer\SuperCopy.iss"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+            }
             New-Item -ItemType Directory -Force -Path "dist\inno" | Out-Null
-            Get-ChildItem -Path "dist", "installer" -Filter "*Setup*.exe" -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -notmatch "win-x64|win-x86|win-arm64" } |
-              Select-Object -First 1 |
-              ForEach-Object { Copy-Item $_.FullName "dist\inno\SuperCopy-InnoSetup-win-x64.exe" -Force }
+            $innoExe = Get-ChildItem -Path "dist", "installer" -Filter "*Setup*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch "win-x64|win-x86|win-arm64|\\inno\\" } |
+              Select-Object -First 1
+            if (-not $innoExe) {
+              throw "Inno Setup finished but no compiled *Setup*.exe was found."
+            }
+            Copy-Item $innoExe.FullName "dist\inno\SuperCopy-InnoSetup-win-x64.exe" -Force
           }
 
       - name: Upload Inno Setup artifact

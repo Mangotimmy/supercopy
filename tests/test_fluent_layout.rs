@@ -339,3 +339,67 @@ fn sidebar_mounts_stay_inside_sidebar() {
         }
     }
 }
+
+#[test]
+fn lan_page_zero_clipping_flex_wrap_tabs_and_consistent_dropdown_heights() {
+    use supercopy::ui::i18n::{current_language, set_current_language, t, tf, Language};
+    use supercopy::ui::layout::measure_text_width_at_px;
+
+    let saved = current_language();
+    for lang in [Language::TraditionalChineseTw, Language::English] {
+        set_current_language(lang);
+        for (width, height) in [(880.0, 620.0), (1024.0, 700.0), (1440.0, 900.0)] {
+            let layout = Layout::compute_with_sidebar(width, height, 96, true);
+            let card = layout.lan_send_card;
+            assert!(!theme::is_empty(card), "lan_send_card empty at {width}x{height}");
+
+            // Segmented tabs stay inside the card and do not overlap each other.
+            assert!(layout.lan_tab_send.left >= card.left);
+            assert!(layout.lan_tab_receive.right <= card.right + 0.01);
+            assert!(layout.lan_tab_send.right <= layout.lan_tab_receive.left + 0.01);
+
+            // Every button keeps its full natural 13px + 14px-padding width (Zero Clipping).
+            let send_inner_w = (card.right - card.left - 32.0).max(180.0);
+            let checks = [
+                ("add_files", layout.lan_btn_add_files, tf("fluent.empty.add_files"), 92.0),
+                ("add_folder", layout.lan_btn_add_folder, tf("fluent.empty.add_folder"), 104.0),
+                ("clear", layout.lan_btn_clear_files, t("ui.clear"), 56.0),
+                ("send", layout.lan_btn_send, t("lan.send_btn"), 104.0),
+                ("share", layout.lan_btn_share_code, t("lan.generate_share_code"), 132.0),
+            ];
+            for (name, rc, label, min_w) in checks {
+                let expected_w = measure_text_width_at_px(label, 13.0, 14.0, min_w).min(send_inner_w);
+                assert!(
+                    theme::width(rc) + 0.5 >= expected_w,
+                    "LAN button '{name}' clipped ({} < {expected_w}) at {width}x{height} ({lang:?})",
+                    theme::width(rc)
+                );
+                assert!(
+                    rc.left >= card.left + 15.0 && rc.right <= card.right - 15.0,
+                    "LAN button '{name}' escapes card horizontally at {width}x{height}"
+                );
+            }
+
+            // Dropzone sits strictly between top toolbar and primary action bar.
+            assert!(layout.lan_drop_area.top >= layout.lan_btn_clear_files.bottom + 8.0);
+            assert!(layout.lan_drop_area.bottom <= layout.lan_btn_send.top - 8.0);
+
+            // Bottom path container never collides with Open Folder / Browse.
+            assert!(layout.lan_dest_path_rect.right <= layout.lan_btn_open_dest.left + 0.01);
+            assert!(layout.lan_btn_open_dest.right <= layout.lan_btn_pick_dest.left + 0.01);
+
+            // Consistent 34px height across top mode dropdown and bottom speed limit dropdown.
+            assert!(
+                (theme::height(layout.lan_btn_mode_toggle) - 34.0).abs() <= 0.5,
+                "mode dropdown height = {}",
+                theme::height(layout.lan_btn_mode_toggle)
+            );
+            assert!(
+                (theme::height(layout.footer_speed_pill) - 34.0).abs() <= 0.5,
+                "speed dropdown height = {}",
+                theme::height(layout.footer_speed_pill)
+            );
+        }
+    }
+    set_current_language(saved);
+}

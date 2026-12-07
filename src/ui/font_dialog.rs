@@ -119,6 +119,87 @@ pub fn get_installed_fonts() -> Vec<String> {
     fonts
 }
 
+/// Curated list of installed UI-legible fonts for the Settings Appearance picker:
+/// 1. Filters out non-text symbol/icon/vertical (`@`) fonts (`Wingdings`, `Webdings`, `Marlett`,
+///    `Symbol`, `Segoe MDL2 Assets`, `Segoe Fluent Icons`, `HoloLens MDL2 Assets`, etc.).
+/// 2. Places modern screen-UI and CJK-complete fonts installed on this machine at the top so
+///    users see crisp, harmonious English+CJK families first instead of vintage print serifs.
+pub fn get_ui_curated_fonts() -> Vec<String> {
+    let installed = get_installed_fonts();
+    curate_ui_font_list(&installed)
+}
+
+/// Pure sorting/filtering helper for [`get_ui_curated_fonts`] (directly unit-testable).
+pub fn curate_ui_font_list(installed: &[String]) -> Vec<String> {
+    const RECOMMENDED_ORDER: &[&str] = &[
+        "Segoe UI Variable",
+        "Segoe UI Variable Text",
+        "Segoe UI",
+        "Microsoft JhengHei UI",
+        "Microsoft JhengHei",
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Noto Sans TC",
+        "Noto Sans CJK TC",
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+        "PingFang TC",
+        "Sarasa Gothic TC",
+        "Sarasa UI TC",
+        "Meiryo UI",
+        "Yu Gothic UI",
+        "Inter",
+        "Roboto",
+        "Calibri",
+        "Cascadia Mono",
+        "Consolas",
+        "Tahoma",
+        "Verdana",
+        "Arial",
+    ];
+    fn is_non_ui_symbol_font(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        lower.is_empty()
+            || lower.starts_with('@')
+            || lower.starts_with("wingdings")
+            || lower == "webdings"
+            || lower == "symbol"
+            || lower == "marlett"
+            || lower == "mt extra"
+            || lower.starts_with("bookshelf symbol")
+            || lower.starts_with("segoe mdl2")
+            || lower.starts_with("segoe fluent")
+            || lower.starts_with("hololens mdl2")
+            || lower.starts_with("ms reference specialty")
+            || lower.starts_with("ms outlook")
+    }
+
+    let mut out = Vec::with_capacity(installed.len());
+    // 1. Recommended modern UI + CJK families first (preserving exact installed casing).
+    for &rec in RECOMMENDED_ORDER {
+        if let Some(found) = installed
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(rec))
+        {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(found)) {
+                out.push(found.clone());
+            }
+        }
+    }
+    // 2. Remaining legible installed text fonts in alphabetical order.
+    let mut rest: Vec<String> = installed
+        .iter()
+        .filter(|f| {
+            !is_non_ui_symbol_font(f)
+                && !out.iter().any(|x| x.eq_ignore_ascii_case(f))
+        })
+        .cloned()
+        .collect();
+    rest.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    out.extend(rest);
+    out
+}
+
 pub struct FontSelectionResult {
     pub family: String,
     pub size: u32,

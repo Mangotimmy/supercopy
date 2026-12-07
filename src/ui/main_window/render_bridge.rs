@@ -997,6 +997,8 @@ impl MainWindow {
             has_resume_scpart: self.lan_ws.has_resume_scpart,
             transport_mode: self.settings.lan_transport_mode.clone(),
             transport_mode_label: mode_label,
+            active_right_tab: self.lan_ws.active_right_tab,
+            drag_over: self.lan_ws.drag_over,
             share_recv_active: self.lan_ws.share_recv_active,
             share_send_active: self.wan_share_sender.is_some(),
             phase: self.lan_ws.phase,

@@ -414,6 +414,7 @@ pub enum SettingsAction {
     BrowseLogPath,
     OpenLogDir,
     TestWebhook,
+    ConfirmRestoreDefaults,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -642,7 +643,7 @@ impl SettingsViewState {
         self.cf_installed_path = crate::net_transfer::tunnel::find_cloudflared_binary()
             .map(|p| p.display().to_string());
         if self.installed_fonts.is_empty() {
-            let mut fams = crate::ui::font_dialog::get_installed_fonts();
+            let mut fams = crate::ui::font_dialog::get_ui_curated_fonts();
             if fams.is_empty() {
                 fams = vec![
                     "Segoe UI Variable".to_owned(),
@@ -671,7 +672,7 @@ impl SettingsViewState {
         self.cf_installed_path = crate::net_transfer::tunnel::find_cloudflared_binary()
             .map(|p| p.display().to_string());
         if self.installed_fonts.is_empty() {
-            let mut fams = crate::ui::font_dialog::get_installed_fonts();
+            let mut fams = crate::ui::font_dialog::get_ui_curated_fonts();
             if fams.is_empty() {
                 fams = vec![
                     "Segoe UI Variable".to_owned(),
@@ -1983,17 +1984,27 @@ impl SettingsViewState {
                     },
                     None,
                 ));
-                let families = vec![
+                let mut families = vec![
+                    t("settings.font.default_family").to_owned(),
                     "Segoe UI Variable".to_owned(),
                     "Segoe UI".to_owned(),
                     "Microsoft JhengHei UI".to_owned(),
                     "Microsoft YaHei UI".to_owned(),
                     "Meiryo UI".to_owned(),
                 ];
-                let fam_idx = families
-                    .iter()
-                    .position(|f| f.eq_ignore_ascii_case(&s.custom_font_name))
-                    .unwrap_or(0);
+                let fam_idx = if s.custom_font_name.is_empty() {
+                    0
+                } else {
+                    families
+                        .iter()
+                        .skip(1)
+                        .position(|f| f.eq_ignore_ascii_case(&s.custom_font_name))
+                        .map(|i| i + 1)
+                        .unwrap_or_else(|| {
+                            families.push(s.custom_font_name.clone());
+                            families.len() - 1
+                        })
+                };
                 rows.push(dropdown_row(
                     SettingId::FontFamily,
                     t("settings.font.family"),
@@ -2019,7 +2030,7 @@ impl SettingsViewState {
                 ));
                 rows.push(SettingRowKind::FontPreview {
                     family: if s.custom_font_name.is_empty() {
-                        "Segoe UI".to_owned()
+                        t("settings.font.default_family").to_owned()
                     } else {
                         s.custom_font_name.clone()
                     },
@@ -2031,9 +2042,9 @@ impl SettingsViewState {
                 });
                 rows.push(SettingRowKind::ActionButton {
                     id: SettingId::FontReset,
-                    label: t("settings.font.reset_btn").to_owned(),
-                    desc: String::new(),
-                    button_text: t("settings.font.reset_btn").to_owned(),
+                    label: t("settings.font.reset_label").to_owned(),
+                    desc: t("settings.font.reset_desc").to_owned(),
+                    button_text: t("settings.font.reset_btn_short").to_owned(),
                     accent: false,
                     disabled_reason: None,
                 });
@@ -2282,20 +2293,34 @@ impl SettingsViewState {
     ) -> SettingsViewSnapshot {
         let top_bar_h = theme::K_FLUENT_TITLE_BAR_HEIGHT;
         let nav_w = 224.0f32.min((theme::width(client) * 0.28).max(176.0));
-        let footer_h = 52.0f32;
+        let footer_h = 56.0f32;
 
         let back_rect = theme::rect(12.0, top_bar_h + 10.0, 108.0, top_bar_h + 38.0);
-        let nav_panel_rect = theme::rect(0.0, top_bar_h, nav_w, client.bottom - footer_h);
-        let footer_rect = theme::rect(0.0, client.bottom - footer_h, client.right, client.bottom);
-        let restore_rect =
-            theme::rect(16.0, footer_rect.top + 10.0, 152.0, footer_rect.bottom - 10.0);
+        let nav_panel_rect = theme::rect(0.0, top_bar_h, nav_w, (client.bottom - footer_h).max(top_bar_h + 120.0));
+        let footer_rect = theme::rect(0.0, nav_panel_rect.bottom, client.right, client.bottom);
+        let restore_w = crate::ui::layout::measure_text_width_at_px(
+            t("settings.btn.restore"),
+            13.0,
+            14.0,
+            132.0,
+        )
+        .min((theme::width(client) * 0.42).max(132.0));
+        let restore_h = 32.0f32;
+        let restore_y = (footer_rect.top + (theme::height(footer_rect) - restore_h) * 0.5)
+            .min(client.bottom - restore_h - 10.0)
+            .max(footer_rect.top + 6.0);
+        let restore_rect = theme::rect(16.0, restore_y, 16.0 + restore_w, restore_y + restore_h);
 
         let nav_titles = Self::nav_titles();
-        let nav_start_y = top_bar_h + 114.0;
+        // Reserve 2 lines for the wrapped subtitle below "Settings" in the left rail.
+        let nav_start_y = top_bar_h + 126.0;
+        let nav_avail_h = (nav_panel_rect.bottom - nav_start_y - 8.0).max(180.0);
+        let nav_step = (nav_avail_h / nav_titles.len().max(1) as f32).clamp(28.0, 38.0);
+        let nav_item_h = (nav_step - 4.0).clamp(24.0, 34.0);
         let mut nav_item_rects = Vec::with_capacity(nav_titles.len());
         for i in 0..nav_titles.len() {
-            let y = nav_start_y + (i as f32) * 38.0;
-            nav_item_rects.push(theme::rect(10.0, y, nav_w - 10.0, y + 34.0));
+            let y = nav_start_y + (i as f32) * nav_step;
+            nav_item_rects.push(theme::rect(10.0, y, nav_w - 10.0, y + nav_item_h));
         }
         if self.nav_pill_y < 0.0 {
             if let Some(r) = nav_item_rects.get(self.active_page) {
@@ -2397,11 +2422,19 @@ impl SettingsViewState {
                     selected,
                     ..
                 } if !self.installed_fonts.is_empty() => {
-                    *options = self.installed_fonts.clone();
-                    *selected = options
-                        .iter()
-                        .position(|f| f.eq_ignore_ascii_case(&settings.custom_font_name))
-                        .unwrap_or(0);
+                    let mut opts = Vec::with_capacity(self.installed_fonts.len() + 1);
+                    opts.push(t("settings.font.default_family").to_owned());
+                    opts.extend(self.installed_fonts.iter().cloned());
+                    *selected = if settings.custom_font_name.is_empty() {
+                        0
+                    } else {
+                        opts.iter()
+                            .skip(1)
+                            .position(|f| f.eq_ignore_ascii_case(&settings.custom_font_name))
+                            .map(|i| i + 1)
+                            .unwrap_or(0)
+                    };
+                    *options = opts;
                 }
                 SettingRowKind::ActionButton {
                     id: SettingId::LanCloudflaredAction,
@@ -2467,6 +2500,7 @@ impl SettingsViewState {
             let mut drive_row_rects = Vec::new();
             let mut drive_btn_rects = [theme::EMPTY_RECT; 3];
 
+            let unified_ctrl_w = 228.0f32.min((content_r - content_l) * 0.40);
             match &kind {
                 SettingRowKind::Toggle { .. } => {
                     let ctrl_w = 104.0f32;
@@ -2480,7 +2514,7 @@ impl SettingsViewState {
                     );
                 }
                 SettingRowKind::Dropdown { .. } => {
-                    let ctrl_w = 210.0f32.min((content_r - content_l) * 0.36);
+                    let ctrl_w = unified_ctrl_w;
                     let ctrl_h = 32.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -2491,7 +2525,7 @@ impl SettingsViewState {
                     );
                 }
                 SettingRowKind::TextInput { .. } => {
-                    let ctrl_w = 190.0f32.min((content_r - content_l) * 0.34);
+                    let ctrl_w = unified_ctrl_w;
                     let ctrl_h = 32.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -2502,7 +2536,7 @@ impl SettingsViewState {
                     );
                 }
                 SettingRowKind::ComboInput { .. } => {
-                    let ctrl_w = 190.0f32.min((content_r - content_l) * 0.34);
+                    let ctrl_w = unified_ctrl_w;
                     let ctrl_h = 32.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -2519,7 +2553,7 @@ impl SettingsViewState {
                     );
                 }
                 SettingRowKind::DatePickerButton { .. } => {
-                    let ctrl_w = 204.0f32.min((content_r - content_l) * 0.35);
+                    let ctrl_w = unified_ctrl_w;
                     let ctrl_h = 32.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -2569,8 +2603,14 @@ impl SettingsViewState {
                         drive_btn_rects[i] = theme::rect(l, btn_top, l + bw, btn_bot);
                     }
                 }
-                SettingRowKind::ActionButton { .. } => {
-                    let ctrl_w = 168.0f32;
+                SettingRowKind::ActionButton { button_text, .. } => {
+                    let ctrl_w = crate::ui::layout::measure_text_width_at_px(
+                        button_text,
+                        13.0,
+                        16.0,
+                        108.0,
+                    )
+                    .min((content_r - content_l) * 0.42);
                     let ctrl_h = 32.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -2640,7 +2680,7 @@ impl SettingsViewState {
             y += row_h + 8.0;
         }
 
-        let total_content_h = (y - content_viewport.top + 16.0).max(0.0);
+        let total_content_h = (y - content_viewport.top + 28.0).max(0.0);
         let vp_h = theme::height(content_viewport).max(1.0);
         self.scroll_max = (total_content_h - vp_h).max(0.0);
         self.scroll_target = self.scroll_target.clamp(0.0, self.scroll_max);
@@ -4040,7 +4080,10 @@ impl SettingsViewState {
                 }
             }
             SettingId::FontFamily => {
-                if let Some(f) = self.installed_fonts.get(choice) {
+                if choice == 0 {
+                    settings.custom_font_name.clear();
+                    theme_changed = true;
+                } else if let Some(f) = self.installed_fonts.get(choice - 1) {
                     settings.custom_font_name = f.clone();
                     theme_changed = true;
                 } else {
@@ -4051,7 +4094,7 @@ impl SettingsViewState {
                         "Microsoft YaHei UI",
                         "Meiryo UI",
                     ];
-                    if let Some(f) = families.get(choice) {
+                    if let Some(f) = families.get(choice - 1) {
                         settings.custom_font_name = (*f).to_owned();
                         theme_changed = true;
                     }
@@ -4269,13 +4312,7 @@ impl SettingsViewState {
         match id {
             SettingId::BackButton => return SettingsAction::Back,
             SettingId::RestoreDefaults => {
-                *settings = Settings::defaults();
-                self.saved_flash_t = 1.0;
-                return SettingsAction::Changed {
-                    render_mode_changed: false,
-                    language_changed: true,
-                    theme_changed: true,
-                };
+                return SettingsAction::ConfirmRestoreDefaults;
             }
             SettingId::ReopenWelcome => return SettingsAction::ReopenWelcomeWizard,
             SettingId::DefaultDestBrowse => return SettingsAction::BrowseDefaultDest,
@@ -4677,5 +4714,82 @@ mod tests {
         if let SettingRowKind::InfoBanner { text, .. } = &banner.kind {
             assert!(text.contains(t("settings.shell.elevated_status")));
         }
+    }
+
+    #[test]
+    fn appearance_page_controls_align_safe_footer_and_restore_requires_confirm() {
+        let mut view = SettingsViewState::default();
+        view.active_page = 7; // Appearance & Font
+        let mut s = Settings::defaults();
+        s.custom_font_name = "Microsoft JhengHei UI".to_owned();
+        s.custom_font_size = 16;
+
+        let client = theme::rect(0.0, 0.0, 960.0, 580.0);
+        let snap = view.build_snapshot(client, &s);
+
+        let find_ctrl = |target: SettingId| {
+            snap.rows
+                .iter()
+                .find(|r| match &r.kind {
+                    SettingRowKind::Dropdown { id, .. }
+                    | SettingRowKind::ComboInput { id, .. }
+                    | SettingRowKind::ActionButton { id, .. } => *id == target,
+                    _ => false,
+                })
+                .expect("appearance row exists")
+                .control_rect
+        };
+        let theme_rc = find_ctrl(SettingId::ThemeMode);
+        let font_rc = find_ctrl(SettingId::FontFamily);
+        let size_rc = find_ctrl(SettingId::FontSizePt);
+        assert!(
+            (theme_rc.left - font_rc.left).abs() < 0.01 && (font_rc.left - size_rc.left).abs() < 0.01,
+            "all three appearance selectors must share an exact left edge: theme={:?}, font={:?}, size={:?}",
+            theme_rc,
+            font_rc,
+            size_rc
+        );
+        assert!(
+            (theme_rc.right - size_rc.right).abs() < 0.01,
+            "all three appearance selectors must share an exact right edge"
+        );
+
+        // Font reset row uses distinct concise button text rather than duplicating the label.
+        let reset_row = snap
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, SettingRowKind::ActionButton { id: SettingId::FontReset, .. }))
+            .expect("FontReset row exists");
+        if let SettingRowKind::ActionButton { label, button_text, .. } = &reset_row.kind {
+            assert_ne!(label, button_text);
+        }
+
+        // Bottom-left RestoreDefaults stays safely above the bottom client border.
+        assert!(
+            snap.restore_rect.bottom <= client.bottom - 10.0,
+            "restore button clips bottom edge: {:?} vs {}",
+            snap.restore_rect,
+            client.bottom
+        );
+        // Pressing RestoreDefaults returns a confirmation action without mutating settings yet.
+        assert_eq!(
+            view.activate_id(SettingId::RestoreDefaults, &mut s),
+            SettingsAction::ConfirmRestoreDefaults
+        );
+        assert_eq!(s.custom_font_name, "Microsoft JhengHei UI");
+        assert_eq!(s.custom_font_size, 16);
+
+        // Curated font list prioritizes modern UI/CJK fonts and excludes symbol/vertical fonts.
+        let curated = crate::ui::font_dialog::curate_ui_font_list(&[
+            "@SimSun".to_owned(),
+            "Wingdings".to_owned(),
+            "Baskerville Old Face".to_owned(),
+            "Microsoft JhengHei UI".to_owned(),
+            "Segoe UI".to_owned(),
+            "Webdings".to_owned(),
+        ]);
+        assert_eq!(curated[0], "Segoe UI");
+        assert_eq!(curated[1], "Microsoft JhengHei UI");
+        assert!(!curated.iter().any(|f| f.contains("Wingdings") || f.contains("Webdings") || f.starts_with('@')));
     }
 }

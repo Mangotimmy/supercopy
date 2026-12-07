@@ -934,6 +934,10 @@ struct LanWorkspaceState {
     transfer_status_text: String,
     sha256_verified: bool,
     has_resume_scpart: bool,
+    /// Active right-card tab (`Send` vs `Receive`).
+    active_right_tab: crate::ui::renderer::LanRightTab,
+    /// True while files are dragged over the LAN dropzone.
+    drag_over: bool,
     /// A persistent share-code receive session is running (the enter button becomes "stop").
     share_recv_active: bool,
     /// P2P page state machine; Completed must never fall back to WaitingForCode.
@@ -988,6 +992,8 @@ impl LanWorkspaceState {
             transfer_status_text: String::new(),
             sha256_verified: false,
             has_resume_scpart: false,
+            active_right_tab: crate::ui::renderer::LanRightTab::Send,
+            drag_over: false,
             share_recv_active: false,
             phase: crate::ui::renderer::P2pPhase::Idle,
             file_rows: Vec::new(),
@@ -3149,11 +3155,26 @@ impl MainWindow {
                     }
                     let dip = self.renderer.pixel_to_dip(client);
                     let hit = hit_test_layout(self, &self.layout.clone(), dip.x, dip.y);
+                    let is_disabled_lan = self.fluent_sidebar_tab == TAB_LAN_TRANSFER
+                        && match hit.hit {
+                            UiHit::LanSend | UiHit::LanClearFiles => {
+                                self.lan_ws.transfer_active || self.lan_ws.queued_paths.is_empty()
+                            }
+                            UiHit::LanAddFiles
+                            | UiHit::LanAddFolder
+                            | UiHit::LanToggleMode
+                            | UiHit::LanRefreshNetwork => self.lan_ws.transfer_active,
+                            _ => false,
+                        };
                     // SAFETY: LoadCursorW returns a shared system cursor.
                     let cursor_id = if self.browser_splitter_dragging
                         || hit.hit == UiHit::BrowserSplitter
                     {
                         IDC_SIZEWE
+                    } else if is_disabled_lan {
+                        IDC_NO
+                    } else if hit.hit == UiHit::LanDestPath {
+                        IDC_ARROW
                     } else if hit.hit != UiHit::None {
                         IDC_HAND
                     } else {
@@ -7409,6 +7430,32 @@ impl MainWindow {
                 }
                 self.invalidate();
             }
+            SettingsAction::ConfirmRestoreDefaults => {
+                let spec = crate::ui::fluent_dialog::FluentDialogSpec::new(
+                    crate::ui::i18n::t("settings.restore_confirm.title"),
+                    crate::ui::i18n::t("settings.restore_confirm.body"),
+                )
+                .button(crate::ui::i18n::t("settings.btn.cancel"), false)
+                .button(crate::ui::i18n::t("settings.btn.restore"), true);
+                let confirmed = crate::ui::fluent_dialog::show_fluent_message(
+                    self.hwnd,
+                    &spec,
+                    self.is_dark(),
+                    self.dpi,
+                ) == Some(1);
+                if confirmed {
+                    self.settings = Settings::defaults();
+                    let _ = self.settings.save();
+                    let lang = crate::ui::i18n::Language::from_code(&self.settings.language);
+                    crate::ui::i18n::set_current_language(lang);
+                    self.theme_mode = ThemeMode::System;
+                    self.renderer.set_custom_font("", 0);
+                    self.d2d_settings.saved_flash_t = 1.0;
+                    self.d2d_settings
+                        .build_snapshot(self.layout.client, &self.settings);
+                    self.invalidate();
+                }
+            }
             SettingsAction::TestWebhook => {
                 let url = self.settings.webhook_url.trim().to_owned();
                 if url.is_empty() {
@@ -9768,6 +9815,8 @@ impl MainWindow {
         }
         let paths = dialogs::take_dropped_paths(drop);
         if self.fluent_sidebar_tab == TAB_LAN_TRANSFER {
+            self.lan_ws.drag_over = false;
+            self.lan_ws.active_right_tab = crate::ui::renderer::LanRightTab::Send;
             let mut added = Vec::new();
             for p in paths {
                 let pb = std::path::PathBuf::from(p);
@@ -19235,7 +19284,23 @@ impl MainWindow {
                 self.invalidate();
                 return;
             }
-            UiHit::LanAddFiles => {
+            UiHit::LanTabSend => {
+                self.lan_ws.active_right_tab = crate::ui::renderer::LanRightTab::Send;
+                self.invalidate();
+                return;
+            }
+            UiHit::LanTabReceive => {
+                self.lan_ws.active_right_tab = crate::ui::renderer::LanRightTab::Receive;
+                self.invalidate();
+                return;
+            }
+            UiHit::LanDestPath => {
+                return;
+            }
+            UiHit::LanAddFiles | UiHit::LanDropZone => {
+                if self.lan_ws.transfer_active {
+                    return;
+                }
                 let picked = dialogs::browse_for_files(self.hwnd);
                 for p in picked {
                     let pb = std::path::PathBuf::from(p);
@@ -19247,6 +19312,9 @@ impl MainWindow {
                 return;
             }
             UiHit::LanAddFolder => {
+                if self.lan_ws.transfer_active {
+                    return;
+                }
                 let picked = dialogs::browse_for_folders(self.hwnd);
                 for p in picked {
                     let pb = std::path::PathBuf::from(p);
@@ -19258,6 +19326,9 @@ impl MainWindow {
                 return;
             }
             UiHit::LanClearFiles => {
+                if self.lan_ws.transfer_active || self.lan_ws.queued_paths.is_empty() {
+                    return;
+                }
                 self.lan_ws.queued_paths.clear();
                 self.lan_ws.queued_excluded.clear();
                 self.invalidate();
@@ -19311,6 +19382,9 @@ impl MainWindow {
                 return;
             }
             UiHit::LanSend => {
+                if self.lan_ws.transfer_active || self.lan_ws.queued_paths.is_empty() {
+                    return;
+                }
                 self.start_lan_send();
                 return;
             }
@@ -20701,6 +20775,13 @@ impl MainWindow {
         self.transfer_anim_phase = phase;
         if anim_advances {
             keep_alive = true;
+        } else if self.fluent_sidebar_tab == TAB_LAN_TRANSFER
+            && !self.reduced_motion
+            && !self.is_minimized()
+        {
+            // Keep the subtle LAN discovery pulse breathing smoothly while the LAN page is visible.
+            self.transfer_anim_phase = (self.transfer_anim_phase + dt * 0.9) % 1000.0;
+            keep_alive = true;
         }
         let transfer_live = (self.running || self.lan_ws.transfer_active)
             && !self.reduced_motion;
@@ -21205,7 +21286,16 @@ impl MainWindow {
         let mut caption = false;
         let mut has_target = false;
 
-        if self.hovered == UiHit::List
+        if self.hovered == UiHit::LanDestPath && self.fluent_sidebar_tab == TAB_LAN_TRANSFER {
+            let full_dir = self.lan_ws.receive_dir.to_string_lossy().into_owned();
+            if !full_dir.is_empty() {
+                measure_text = full_dir.clone();
+                display_text = full_dir;
+                available = 1.0;
+                caption = true;
+                has_target = true;
+            }
+        } else if self.hovered == UiHit::List
             && self.hovered_row >= 0
             && (self.hovered_row as usize) < self.entries.len()
             && !theme::is_empty(self.layout.list_header_name)
@@ -21679,7 +21769,15 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 return result;
             }
         }
-        if !window.lan_ws.transfer_active {
+        if contains(layout.lan_tab_send) {
+            result.hit = UiHit::LanTabSend;
+            return result;
+        }
+        if contains(layout.lan_tab_receive) {
+            result.hit = UiHit::LanTabReceive;
+            return result;
+        }
+        if window.lan_ws.active_right_tab == crate::ui::renderer::LanRightTab::Send {
             if contains(layout.lan_btn_add_files) {
                 result.hit = UiHit::LanAddFiles;
                 return result;
@@ -21688,11 +21786,11 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 result.hit = UiHit::LanAddFolder;
                 return result;
             }
-            if !window.lan_ws.queued_paths.is_empty() && contains(layout.lan_btn_clear_files) {
+            if contains(layout.lan_btn_clear_files) {
                 result.hit = UiHit::LanClearFiles;
                 return result;
             }
-            if !window.lan_ws.queued_paths.is_empty() && contains(layout.lan_btn_send) {
+            if contains(layout.lan_btn_send) {
                 result.hit = UiHit::LanSend;
                 return result;
             }
@@ -21700,35 +21798,30 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 result.hit = UiHit::LanShareCode;
                 return result;
             }
-            if contains(layout.lan_btn_enter_code) {
-                result.hit = UiHit::LanEnterCode;
-                return result;
-            }
-            if !window.lan_ws.queued_paths.is_empty() {
-                let list_top = layout.lan_btn_share_code.bottom + 8.0;
-                let list_bottom = (layout.lan_progress_bar.top - 32.0).max(list_top + 28.0);
-                let list_box = theme::rect(
-                    layout.lan_send_card.left + 16.0,
-                    list_top,
-                    layout.lan_send_card.right - 16.0,
-                    list_bottom,
-                );
-                if contains(list_box) {
-                    let max_rows = ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
-                    let rel_y = dip_y - (list_box.top + 4.0);
-                    if rel_y >= 0.0 {
-                        let idx = (rel_y / 24.0).floor() as usize;
-                        if idx < window.lan_ws.queued_paths.len().min(max_rows) {
-                            if dip_x >= list_box.right - 28.0 {
-                                result.hit = UiHit::LanQueuedRemove(idx);
-                            } else {
-                                result.hit = UiHit::LanQueuedToggle(idx);
-                            }
-                            return result;
+            if !window.lan_ws.transfer_active && contains(layout.lan_drop_area) {
+                if window.lan_ws.queued_paths.is_empty() {
+                    result.hit = UiHit::LanDropZone;
+                    return result;
+                }
+                let list_box = layout.lan_drop_area;
+                let max_rows =
+                    ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
+                let rel_y = dip_y - (list_box.top + 4.0);
+                if rel_y >= 0.0 {
+                    let idx = (rel_y / 24.0).floor() as usize;
+                    if idx < window.lan_ws.queued_paths.len().min(max_rows) {
+                        if dip_x >= list_box.right - 28.0 {
+                            result.hit = UiHit::LanQueuedRemove(idx);
+                        } else {
+                            result.hit = UiHit::LanQueuedToggle(idx);
                         }
+                        return result;
                     }
                 }
             }
+        } else if contains(layout.lan_btn_enter_code) {
+            result.hit = UiHit::LanEnterCode;
+            return result;
         }
         if !window.lan_ws.transfer_active && contains(layout.lan_btn_mode_toggle) && window.lan_ws.incoming_offer.is_none() {
             result.hit = UiHit::LanToggleMode;
@@ -21740,6 +21833,10 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
         }
         if contains(layout.lan_btn_pick_dest) {
             result.hit = UiHit::LanPickDest;
+            return result;
+        }
+        if !theme::is_empty(layout.lan_dest_path_rect) && contains(layout.lan_dest_path_rect) {
+            result.hit = UiHit::LanDestPath;
             return result;
         }
         return result;

@@ -20,16 +20,18 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D_S
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject,
     IDWriteTextFormat, IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
     DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
@@ -606,6 +608,14 @@ pub struct LanOfferViewModel {
     pub pin: String,
 }
 
+/// Active mode tab inside the right-hand card of the LAN Transfer page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LanRightTab {
+    #[default]
+    Send,
+    Receive,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LanTransferViewModel {
     pub local_ips_text: String,
@@ -628,6 +638,10 @@ pub struct LanTransferViewModel {
     pub has_resume_scpart: bool,
     pub transport_mode: String,
     pub transport_mode_label: String,
+    /// Active segmented tab on the right panel (`Send` vs `Receive`).
+    pub active_right_tab: LanRightTab,
+    /// True while OS files are being dragged over the LAN dropzone.
+    pub drag_over: bool,
     /// A persistent share-code receive session is running ("enter code" becomes "stop").
     pub share_recv_active: bool,
     /// A persistent share-code send session is running ("share code" becomes "stop sharing").
@@ -1130,6 +1144,46 @@ struct ButtonVisual {
     text: ColorToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanBtnVariant {
+    Primary,
+    Secondary,
+    GhostDanger,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LanPalette {
+    card_bg: theme::Color,
+    card_sunken: theme::Color,
+    border: theme::Color,
+    border_subtle: theme::Color,
+    text_primary: theme::Color,
+    text_secondary: theme::Color,
+    text_muted: theme::Color,
+    primary_bg: theme::Color,
+    primary_hover: theme::Color,
+    primary_pressed: theme::Color,
+    primary_text: theme::Color,
+    secondary_bg: theme::Color,
+    secondary_border: theme::Color,
+    secondary_hover: theme::Color,
+    secondary_hover_border: theme::Color,
+    secondary_text: theme::Color,
+    ghost_text: theme::Color,
+    ghost_hover_bg: theme::Color,
+    ghost_hover_text: theme::Color,
+    danger_bg: theme::Color,
+    danger_hover: theme::Color,
+    danger_text: theme::Color,
+    accent: theme::Color,
+    pulse_color: theme::Color,
+    tab_strip_bg: theme::Color,
+    tab_active_bg: theme::Color,
+    tab_active_border: theme::Color,
+    drop_hover_bg: theme::Color,
+}
+
 fn visual_for(kind: ButtonKind, state: UiState) -> ButtonVisual {
     match kind {
         ButtonKind::Primary => match state {
@@ -1359,6 +1413,7 @@ pub struct Renderer {
     /// Active render target viewed as its base interface (common drawing pipeline across Tiers 1-3 & CPU).
     target: Option<ID2D1RenderTarget>,
     round_stroke: Option<ID2D1StrokeStyle>,
+    dashed_stroke: Option<ID2D1StrokeStyle>,
     tabular_figures: Option<IDWriteTypography>,
     ellipsis_body: Option<IDWriteInlineObject>,
     ellipsis_caption: Option<IDWriteInlineObject>,
@@ -1417,6 +1472,7 @@ impl Renderer {
             cpu_bmp_h: 0,
             target: None,
             round_stroke: None,
+            dashed_stroke: None,
             tabular_figures: None,
             ellipsis_body: None,
             ellipsis_caption: None,
@@ -1541,6 +1597,23 @@ impl Renderer {
                     self.last_error = error.code();
                     return false;
                 }
+            }
+        }
+
+        if self.dashed_stroke.is_none() {
+            if let Some(factory) = self.factory.as_ref() {
+                let properties = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    dashOffset: 0.0,
+                };
+                let dashes = [5.0f32, 3.5f32];
+                // SAFETY: the factory is alive and `dashes` is a valid slice.
+                self.dashed_stroke = unsafe { factory.CreateStrokeStyle(&properties, Some(&dashes)).ok() };
             }
         }
 
@@ -2109,6 +2182,14 @@ impl Renderer {
             for slot in row {
                 *slot = None;
             }
+        }
+        // Clear cached DirectWrite text layouts & trimming signs so every label across the entire
+        // UI (sidebar, titlebar, settings cards, headers, dropdowns) updates immediately.
+        self.text_layouts.borrow_mut().clear();
+        self.ellipsis_body = None;
+        self.ellipsis_caption = None;
+        if self.write_factory.is_some() {
+            let _ = self.ensure_text_formats();
         }
     }
 
@@ -5162,23 +5243,24 @@ impl Renderer {
             true,
             false,
         );
-        self.draw_string(
+        let sub_color = self.palette_colors[self.active_palette].colors
+            [theme::token_index(ColorToken::TextSecondary)];
+        self.draw_string_wrapped_color(
             crate::ui::i18n::tf("settings.nav.subtitle"),
             FontRole::Caption,
             TextAlign::Leading,
             theme::rect(
                 18.0,
                 sv.back_rect.bottom + 40.0,
-                sv.nav_panel_rect.right - 10.0,
-                sv.back_rect.bottom + 62.0,
+                sv.nav_panel_rect.right - 12.0,
+                sv.back_rect.bottom + 82.0,
             ),
-            ColorToken::TextSecondary,
-            true,
+            sub_color,
+            1.4,
             false,
         );
 
-        // 9 Navigation items with Fluent icons + smooth sliding accent indicator
-        let nav_glyphs = ["⚙", "⇄", "⧨", "🗀", "🔔", "❖", "◎", "Aa", "⚯"];
+        // 9 Navigation items with uniform monochrome Direct2D vector icons + smooth sliding pill
         for (idx, (rect, title)) in sv
             .nav_item_rects
             .iter()
@@ -5201,19 +5283,18 @@ impl Renderer {
             {
                 self.draw_focus_ring(theme::inset(*rect, 1.0), theme::RADIUS_SM);
             }
-            let glyph = nav_glyphs.get(idx).copied().unwrap_or("•");
-            self.draw_string(
-                glyph,
-                FontRole::CaptionStrong,
-                TextAlign::Center,
-                theme::rect(rect.left + 10.0, rect.top, rect.left + 32.0, rect.bottom),
+            let icon_color = self.palette_colors[self.active_palette].colors[theme::token_index(
                 if active {
                     ColorToken::Accent
                 } else {
                     ColorToken::TextSecondary
                 },
-                false,
-                false,
+            )];
+            self.draw_settings_nav_icon(
+                idx,
+                rect.left + 21.0,
+                (rect.top + rect.bottom) * 0.5,
+                icon_color,
             );
             self.draw_string(
                 title,
@@ -6140,7 +6221,7 @@ impl Renderer {
                             ColorToken::BorderSubtle,
                             1.0,
                         );
-                        let meta = format!("{family}  {size_pt} pt");
+                        let meta = format!("{family} · {size_pt} px");
                         self.draw_string(
                             &meta,
                             FontRole::Caption,
@@ -6164,11 +6245,22 @@ impl Renderer {
                         );
                         let mut drew_custom = false;
                         if let Some(dw) = self.write_factory.as_ref() {
+                            let actual_family = if family == t("settings.font.default_family")
+                                || family.is_empty()
+                            {
+                                if self.font_family.is_empty() {
+                                    theme::FONT_FAMILY_FALLBACK
+                                } else {
+                                    self.font_family.as_str()
+                                }
+                            } else {
+                                family.as_str()
+                            };
                             let fam_w: Vec<u16> =
-                                family.encode_utf16().chain(std::iter::once(0)).collect();
+                                actual_family.encode_utf16().chain(std::iter::once(0)).collect();
                             let locale_w: Vec<u16> =
                                 "en-us".encode_utf16().chain(std::iter::once(0)).collect();
-                            let dip_px = ((*size_pt).clamp(11, 24) as f32) * (96.0 / 72.0);
+                            let dip_px = (*size_pt).clamp(11, 24) as f32;
                             if let Ok(fmt) = unsafe {
                                 dw.CreateTextFormat(
                                     windows::core::PCWSTR::from_raw(fam_w.as_ptr()),
@@ -6513,7 +6605,7 @@ impl Renderer {
             },
             sv.focus_visible && sv.focused_id == Some(SettingId::RestoreDefaults),
             true,
-            false,
+            true,
         );
         let status_lbl = if !sv.status_text.is_empty() {
             sv.status_text.as_str()
@@ -10535,23 +10627,37 @@ impl Renderer {
             true,
         );
 
-        // Top Network & Firewall Banner
-        self.fill_round_rect(layout.lan_status_banner, theme::RADIUS_MD, ColorToken::Surface);
-        self.stroke_round_rect(
+        // Top Network & Firewall Banner (WCAG AA dark palette `#18181B` + `#3F3F46`)
+        let pal = self.lan_palette();
+        let colon = if matches!(
+            crate::ui::i18n::current_language(),
+            crate::ui::i18n::Language::TraditionalChineseTw
+                | crate::ui::i18n::Language::TraditionalChineseHk
+                | crate::ui::i18n::Language::SimplifiedChinese
+                | crate::ui::i18n::Language::Japanese
+        ) {
+            "："
+        } else {
+            ": "
+        };
+        self.fill_round_rect_color(layout.lan_status_banner, theme::RADIUS_MD, pal.card_bg);
+        self.stroke_round_rect_color(
             layout.lan_status_banner,
             theme::RADIUS_MD,
-            ColorToken::BorderSubtle,
+            pal.border_subtle,
             theme::STROKE_CONTROL,
+            false,
         );
         let ip_summary = format!(
-            "{}: {}  ·  {} {}",
+            "{}{}{}  ·  {} {}",
             t("lan.local_info"),
+            colon,
             lan.local_ips_text,
             t("lan.port_label"),
             lan.active_port
         );
         let banner_right = layout.lan_btn_refresh_network.left - 12.0;
-        self.draw_string(
+        self.draw_string_color(
             &ip_summary,
             FontRole::BodyStrong,
             TextAlign::Leading,
@@ -10561,7 +10667,7 @@ impl Renderer {
                 banner_right,
                 layout.lan_status_banner.top + 25.0,
             ),
-            ColorToken::TextPrimary,
+            pal.text_primary,
             true,
             true,
         );
@@ -10591,46 +10697,47 @@ impl Renderer {
             true,
         );
         if !lan.firewall_ok {
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_fix_firewall,
                 t("lan.fw.fix"),
-                ButtonKind::Secondary,
+                LanBtnVariant::Secondary,
                 self.state_for(UiHit::LanFixFirewall, true, model),
                 self.is_focused(UiHit::LanFixFirewall, model),
                 true,
                 false,
+                &pal,
             );
         }
-        self.draw_button(
+        self.draw_lan_button(
             layout.lan_btn_refresh_network,
             t("lan.refresh_ip"),
-            ButtonKind::Secondary,
+            LanBtnVariant::Secondary,
             self.state_for(UiHit::LanRefreshNetwork, !lan.transfer_active, model),
             self.is_focused(UiHit::LanRefreshNetwork, model),
             !lan.transfer_active,
             false,
+            &pal,
         );
 
         // Incoming Offer Banner / Receiver Status Bar
-        self.fill_round_rect(
-            layout.lan_offer_banner,
-            theme::RADIUS_MD,
-            if lan.incoming_offer.active {
-                ColorToken::AccentSubtle
-            } else {
-                ColorToken::Surface
-            },
-        );
-        self.stroke_round_rect(
-            layout.lan_offer_banner,
-            theme::RADIUS_MD,
-            if lan.incoming_offer.active {
-                ColorToken::Accent
-            } else {
-                ColorToken::BorderSubtle
-            },
-            theme::STROKE_CONTROL,
-        );
+        if lan.incoming_offer.active {
+            self.fill_round_rect(layout.lan_offer_banner, theme::RADIUS_MD, ColorToken::AccentSubtle);
+            self.stroke_round_rect(
+                layout.lan_offer_banner,
+                theme::RADIUS_MD,
+                ColorToken::Accent,
+                theme::STROKE_CONTROL,
+            );
+        } else {
+            self.fill_round_rect_color(layout.lan_offer_banner, theme::RADIUS_MD, pal.card_bg);
+            self.stroke_round_rect_color(
+                layout.lan_offer_banner,
+                theme::RADIUS_MD,
+                pal.border_subtle,
+                theme::STROKE_CONTROL,
+                false,
+            );
+        }
         if lan.incoming_offer.active {
             let count_s = lan.incoming_offer.file_count.to_string();
             let offer_title = crate::ui::i18n::fill_template(
@@ -10674,32 +10781,35 @@ impl Renderer {
                 true,
                 true,
             );
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_offer_accept,
                 tf("lan.offer.accept"),
-                ButtonKind::Primary,
+                LanBtnVariant::Primary,
                 self.state_for(UiHit::LanOfferAccept, true, model),
                 self.is_focused(UiHit::LanOfferAccept, model),
                 true,
                 false,
+                &pal,
             );
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_offer_decline,
                 tf("lan.offer.decline"),
-                ButtonKind::Secondary,
+                LanBtnVariant::GhostDanger,
                 self.state_for(UiHit::LanOfferDecline, true, model),
                 self.is_focused(UiHit::LanOfferDecline, model),
                 true,
-                true,
+                false,
+                &pal,
             );
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_offer_trust,
                 tf("lan.offer.trust"),
-                ButtonKind::Secondary,
+                LanBtnVariant::Secondary,
                 self.state_for(UiHit::LanOfferTrust, true, model),
                 self.is_focused(UiHit::LanOfferTrust, model),
                 true,
                 false,
+                &pal,
             );
         } else {
             let mode_key = match lan.transport_mode.as_str() {
@@ -10714,7 +10824,7 @@ impl Renderer {
             };
             let banner_text_r = (layout.lan_btn_mode_toggle.left - 12.0)
                 .max(layout.lan_offer_banner.left + 80.0);
-            self.draw_string(
+            self.draw_string_color(
                 &mode_text,
                 FontRole::BodyStrong,
                 TextAlign::Leading,
@@ -10724,74 +10834,91 @@ impl Renderer {
                     banner_text_r,
                     layout.lan_offer_banner.bottom - 8.0,
                 ),
-                ColorToken::TextPrimary,
+                pal.text_primary,
                 true,
                 true,
             );
             let toggle_label = t("lan.mode_btn").replace("{}", t(mode_key));
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_mode_toggle,
                 &toggle_label,
-                ButtonKind::Secondary,
+                LanBtnVariant::Secondary,
                 self.state_for(UiHit::LanToggleMode, !lan.transfer_active, model),
                 self.is_focused(UiHit::LanToggleMode, model),
                 !lan.transfer_active,
                 false,
+                &pal,
             );
         }
 
-        // Left Card: Discovered Peers + Manual IP:Port Fallback
-        self.fill_round_rect(layout.lan_peers_card, theme::RADIUS_LG, ColorToken::Surface);
-        self.stroke_round_rect(
+        // Left Card: Discovered Peers + Live Discovery Pulse + Wrapped Multi-Line Hints + Manual IP
+        self.fill_round_rect_color(layout.lan_peers_card, theme::RADIUS_LG, pal.card_bg);
+        self.stroke_round_rect_color(
             layout.lan_peers_card,
             theme::RADIUS_LG,
-            ColorToken::BorderSubtle,
+            pal.border_subtle,
             theme::STROKE_CONTROL,
+            false,
         );
-        self.draw_string(
+        self.draw_string_color(
             t("lan.peers.title"),
             FontRole::BodyStrong,
             TextAlign::Leading,
             theme::rect(
                 layout.lan_peers_card.left + 14.0,
-                layout.lan_peers_card.top + 10.0,
-                layout.lan_peers_card.right - 14.0,
-                layout.lan_peers_card.top + 32.0,
+                layout.lan_peers_card.top + 12.0,
+                layout.lan_peers_card.right - 34.0,
+                layout.lan_peers_card.top + 34.0,
             ),
-            ColorToken::TextPrimary,
+            pal.text_primary,
             true,
             false,
         );
+        // Subtle live scanning pulse indicator in the header corner.
+        self.draw_lan_discovery_pulse(
+            layout.lan_peers_card.right - 20.0,
+            layout.lan_peers_card.top + 23.0,
+            model.transfer_anim_phase,
+            pal.pulse_color,
+            model.reduced_motion,
+        );
         if lan.peers.is_empty() {
-            self.draw_string(
+            let hint_l = layout.lan_peers_card.left + 14.0;
+            let hint_r = layout.lan_peers_card.right - 14.0;
+            let hint_limit_y = (layout.lan_manual_ip_field.top - 26.0)
+                .max(layout.lan_peers_card.top + 110.0);
+            // Live breathing pulse beside the listening status text.
+            let listen_top = layout.lan_peers_card.top + 44.0;
+            self.draw_lan_discovery_pulse(
+                hint_l + 6.0,
+                listen_top + 10.0,
+                model.transfer_anim_phase,
+                pal.accent,
+                model.reduced_motion,
+            );
+            let listen_h = ((hint_limit_y - listen_top) * 0.52).clamp(38.0, 74.0);
+            self.draw_string_wrapped_color(
                 t("lan.peers.empty"),
                 FontRole::Caption,
                 TextAlign::Leading,
-                theme::rect(
-                    layout.lan_peers_card.left + 14.0,
-                    layout.lan_peers_card.top + 44.0,
-                    layout.lan_peers_card.right - 14.0,
-                    layout.lan_peers_card.top + 76.0,
-                ),
-                ColorToken::TextSecondary,
-                true,
+                theme::rect(hint_l + 18.0, listen_top, hint_r, listen_top + listen_h),
+                pal.text_secondary,
+                1.5,
                 false,
             );
-            // Discovery is LAN-only: internet peers are reached with a WAN share code, not multicast.
-            self.draw_string(
-                t("lan.peers.wan_hint"),
-                FontRole::Caption,
-                TextAlign::Leading,
-                theme::rect(
-                    layout.lan_peers_card.left + 14.0,
-                    layout.lan_peers_card.top + 82.0,
-                    layout.lan_peers_card.right - 14.0,
-                    layout.lan_peers_card.top + 150.0,
-                ),
-                ColorToken::TextTertiary,
-                true,
-                false,
-            );
+            // WAN discovery guidance — natural multi-line wrap (1.5x line height, zero ellipsis).
+            let wan_top = listen_top + listen_h + 6.0;
+            if hint_limit_y > wan_top + 20.0 {
+                self.draw_string_wrapped_color(
+                    t("lan.peers.wan_hint"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(hint_l, wan_top, hint_r, hint_limit_y),
+                    pal.text_muted,
+                    1.5,
+                    false,
+                );
+            }
         } else {
             for (idx, row_rc) in layout.lan_peer_rows.iter().enumerate() {
                 if theme::is_empty(*row_rc) {
@@ -10802,16 +10929,16 @@ impl Renderer {
                 };
                 let hit = UiHit::LanSelectPeer(idx);
                 if peer.selected {
-                    self.fill_round_rect(*row_rc, theme::RADIUS_SM, ColorToken::SurfaceHover);
+                    self.fill_round_rect_color(*row_rc, theme::RADIUS_SM, pal.secondary_hover);
                     let pill = theme::rect(
                         row_rc.left + 2.0,
                         row_rc.top + 7.0,
                         row_rc.left + 5.0,
                         row_rc.bottom - 7.0,
                     );
-                    self.fill_round_rect(pill, 1.5, ColorToken::Accent);
+                    self.fill_round_rect_color(pill, 1.5, pal.accent);
                 } else if model.hovered == hit {
-                    self.fill_round_rect(*row_rc, theme::RADIUS_SM, ColorToken::SurfaceRaised);
+                    self.fill_round_rect_color(*row_rc, theme::RADIUS_SM, pal.secondary_bg);
                 }
                 let check_rc = theme::rect(
                     row_rc.left + 6.0,
@@ -10820,11 +10947,11 @@ impl Renderer {
                     (row_rc.top + row_rc.bottom) * 0.5 + 6.0,
                 );
                 if peer.checked {
-                    self.fill_round_rect(check_rc, 3.0, ColorToken::Accent);
+                    self.fill_round_rect_color(check_rc, 3.0, pal.primary_bg);
                 } else {
-                    self.stroke_round_rect(check_rc, 3.0, ColorToken::BorderControl, 1.2);
+                    self.stroke_round_rect_color(check_rc, 3.0, pal.border, 1.2, false);
                 }
-                self.draw_string(
+                self.draw_string_color(
                     &peer.hostname,
                     FontRole::BodyStrong,
                     TextAlign::Leading,
@@ -10834,7 +10961,7 @@ impl Renderer {
                         row_rc.right - 10.0,
                         row_rc.top + 19.0,
                     ),
-                    ColorToken::TextPrimary,
+                    pal.text_primary,
                     true,
                     true,
                 );
@@ -10847,7 +10974,7 @@ impl Renderer {
                 } else {
                     format!("{}:{}", peer.ip, peer.port)
                 };
-                self.draw_string(
+                self.draw_string_color(
                     &sub,
                     FontRole::Micro,
                     TextAlign::Leading,
@@ -10857,7 +10984,7 @@ impl Renderer {
                         row_rc.right - 10.0,
                         row_rc.bottom - 2.0,
                     ),
-                    ColorToken::TextSecondary,
+                    pal.text_secondary,
                     true,
                     true,
                 );
@@ -10868,311 +10995,505 @@ impl Renderer {
         }
         self.draw_fluent_edit_box(layout.lan_manual_ip_field, t("lan.manual_label"));
 
-        // Right Card: Send Files / Active P2P Stream Progress
-        self.fill_round_rect(layout.lan_send_card, theme::RADIUS_LG, ColorToken::Surface);
-        self.stroke_round_rect(
+        // Right Card: Segmented Tabs ("Send Files" | "Receive by Share Code")
+        self.fill_round_rect_color(layout.lan_send_card, theme::RADIUS_LG, pal.card_bg);
+        self.stroke_round_rect_color(
             layout.lan_send_card,
             theme::RADIUS_LG,
-            ColorToken::BorderSubtle,
+            pal.border_subtle,
             theme::STROKE_CONTROL,
+            false,
         );
-        self.draw_string(
-            t("lan.title"),
-            FontRole::BodyStrong,
-            TextAlign::Leading,
-            theme::rect(
-                layout.lan_send_card.left + 16.0,
-                layout.lan_send_card.top + 10.0,
-                layout.lan_send_card.right - 16.0,
-                layout.lan_send_card.top + 32.0,
+        // Segmented tab track
+        self.fill_round_rect_color(layout.lan_tab_strip, theme::RADIUS_MD, pal.tab_strip_bg);
+        self.stroke_round_rect_color(
+            layout.lan_tab_strip,
+            theme::RADIUS_MD,
+            pal.border_subtle,
+            1.0,
+            false,
+        );
+        let send_tab_active = lan.active_right_tab == LanRightTab::Send;
+        for (tab_rc, tab_hit, tab_label, is_active) in [
+            (layout.lan_tab_send, UiHit::LanTabSend, t("lan.tab.send"), send_tab_active),
+            (
+                layout.lan_tab_receive,
+                UiHit::LanTabReceive,
+                t("lan.tab.receive"),
+                !send_tab_active,
             ),
-            ColorToken::TextPrimary,
-            true,
-            false,
-        );
-        self.draw_button(
-            layout.lan_btn_add_files,
-            tf("fluent.empty.add_files"),
-            ButtonKind::Secondary,
-            self.state_for(UiHit::LanAddFiles, !lan.transfer_active, model),
-            self.is_focused(UiHit::LanAddFiles, model),
-            !lan.transfer_active,
-            false,
-        );
-        self.draw_button(
-            layout.lan_btn_add_folder,
-            tf("fluent.empty.add_folder"),
-            ButtonKind::Secondary,
-            self.state_for(UiHit::LanAddFolder, !lan.transfer_active, model),
-            self.is_focused(UiHit::LanAddFolder, model),
-            !lan.transfer_active,
-            false,
-        );
-        let can_clear = !lan.transfer_active && !lan.queued_files.is_empty();
-        self.draw_button(
-            layout.lan_btn_clear_files,
-            t("ui.clear"),
-            ButtonKind::Secondary,
-            self.state_for(UiHit::LanClearFiles, can_clear, model),
-            self.is_focused(UiHit::LanClearFiles, model),
-            can_clear,
-            false,
-        );
-        let can_send = !lan.transfer_active && !lan.queued_files.is_empty();
-        self.draw_button(
-            layout.lan_btn_send,
-            t("lan.send_btn"),
-            ButtonKind::Primary,
-            self.state_for(UiHit::LanSend, can_send, model),
-            self.is_focused(UiHit::LanSend, model),
-            can_send,
-            false,
-        );
-        self.draw_button(
-            layout.lan_btn_share_code,
-            if lan.share_send_active {
-                t("lan.stop_share")
-            } else {
-                crate::ui::i18n::tf("fluent.share_code_wan")
-            },
-            if lan.share_send_active {
-                ButtonKind::Danger
-            } else {
-                ButtonKind::Secondary
-            },
-            self.state_for(UiHit::LanShareCode, true, model),
-            self.is_focused(UiHit::LanShareCode, model),
-            true,
-            false,
-        );
-        self.draw_button(
-            layout.lan_btn_enter_code,
-            if lan.share_recv_active {
-                t("share.stop_receive")
-            } else {
-                crate::ui::i18n::tf("fluent.enter_share_code")
-            },
-            ButtonKind::Secondary,
-            self.state_for(UiHit::LanEnterCode, true, model),
-            self.is_focused(UiHit::LanEnterCode, model),
-            true,
-            false,
-        );
-
-        let list_top = layout.lan_btn_share_code.bottom + 8.0;
-        let list_bottom = (layout.lan_progress_bar.top - 32.0).max(list_top + 28.0);
-        let list_box = theme::rect(
-            layout.lan_send_card.left + 16.0,
-            list_top,
-            layout.lan_send_card.right - 16.0,
-            list_bottom,
-        );
-        self.fill_round_rect(list_box, theme::RADIUS_SM, ColorToken::SurfaceSunken);
-        self.stroke_round_rect(list_box, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
-        let show_file_rows = !lan.file_rows.is_empty()
-            && matches!(
-                lan.phase,
-                P2pPhase::Transferring | P2pPhase::Completed | P2pPhase::Error
-            );
-        let show_target_rows = !lan.target_rows.is_empty()
-            && matches!(
-                lan.phase,
-                P2pPhase::Transferring | P2pPhase::Completed | P2pPhase::Error
-            );
-        let show_p2p_live = lan.p2p_live
-            && matches!(lan.phase, P2pPhase::Transferring)
-            && theme::width(list_box) >= 120.0
-            && theme::height(list_box) >= 72.0;
-        if show_p2p_live {
-            self.draw_fluent_p2p_live_panel(list_box, lan, model.transfer_anim_phase);
-        } else if show_target_rows {
-            let max_rows = ((theme::height(list_box) - 8.0) / 30.0).floor().max(1.0) as usize;
-            for (i, row) in lan.target_rows.iter().take(max_rows).enumerate() {
-                let ry = list_box.top + 4.0 + i as f32 * 30.0;
-                self.draw_string(
-                    &row.label,
-                    FontRole::Body,
-                    TextAlign::Leading,
-                    theme::rect(list_box.left + 10.0, ry, list_box.right - 190.0, ry + 18.0),
-                    ColorToken::TextPrimary,
-                    true,
-                    true,
-                );
-                let status = if row.failed {
-                    t("lan.file.failed").to_string()
-                } else if row.progress01 >= 1.0 && row.files_total > 0 {
-                    format!("{}/{}", row.files_done.min(row.files_total), row.files_total)
-                } else {
-                    let speed = if row.bytes_per_sec > 0.0 {
-                        format!("{:.1} MB/s", row.bytes_per_sec / (1024.0 * 1024.0))
-                    } else {
-                        "--".to_string()
-                    };
-                    let eta = if row.eta_seconds > 0 {
-                        format!("{}s", row.eta_seconds)
-                    } else {
-                        "--".to_string()
-                    };
-                    format!(
-                        "{:.0}% · {} · ETA {}",
-                        row.progress01.clamp(0.0, 1.0) * 100.0,
-                        speed,
-                        eta
-                    )
-                };
-                let color = if row.failed {
-                    ColorToken::Danger
-                } else if row.progress01 >= 1.0 {
-                    ColorToken::Success
-                } else {
-                    ColorToken::Accent
-                };
-                self.draw_string(
-                    &status,
-                    FontRole::Caption,
-                    TextAlign::Trailing,
-                    theme::rect(list_box.right - 186.0, ry, list_box.right - 10.0, ry + 18.0),
-                    color,
-                    true,
+        ] {
+            let tab_hov = model.hovered == tab_hit;
+            if is_active {
+                self.fill_round_rect_color(tab_rc, theme::RADIUS_SM, pal.tab_active_bg);
+                self.stroke_round_rect_color(
+                    tab_rc,
+                    theme::RADIUS_SM,
+                    pal.tab_active_border,
+                    1.0,
                     false,
                 );
-                let bar = theme::rect(
-                    list_box.left + 10.0,
-                    ry + 20.0,
-                    list_box.right - 10.0,
-                    ry + 23.0,
-                );
-                self.fill_round_rect(bar, 1.5, ColorToken::ProgressTrack);
-                if row.progress01 > 0.0 {
-                    let fill_w = (theme::width(bar) * row.progress01.clamp(0.0, 1.0)).max(2.0);
-                    self.fill_round_rect(
-                        theme::rect(bar.left, bar.top, (bar.left + fill_w).min(bar.right), bar.bottom),
-                        1.5,
-                        color,
-                    );
-                }
+            } else if tab_hov {
+                self.fill_round_rect_color(tab_rc, theme::RADIUS_SM, pal.secondary_bg);
             }
-        } else if show_file_rows {
-            let max_rows = ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
-            for (i, row) in lan.file_rows.iter().take(max_rows).enumerate() {
-                let ry = list_box.top + 4.0 + i as f32 * 24.0;
-                self.draw_string(
-                    &row.name,
-                    FontRole::Body,
-                    TextAlign::Leading,
-                    theme::rect(list_box.left + 10.0, ry, list_box.right - 96.0, ry + 20.0),
-                    ColorToken::TextPrimary,
-                    true,
-                    true,
-                );
-                let status = match row.state {
-                    LanFileState::Waiting => t("lan.file.waiting").to_string(),
-                    LanFileState::Transferring => {
-                        format!("{:.0}%", row.progress01.clamp(0.0, 1.0) * 100.0)
-                    }
-                    LanFileState::Done => t("lan.file.done").to_string(),
-                    LanFileState::Failed => t("lan.file.failed").to_string(),
-                };
-                let status_color = match row.state {
-                    LanFileState::Done => ColorToken::Success,
-                    LanFileState::Failed => ColorToken::Danger,
-                    LanFileState::Transferring => ColorToken::Accent,
-                    LanFileState::Waiting => ColorToken::TextSecondary,
-                };
-                self.draw_string(
-                    &status,
-                    FontRole::Caption,
-                    TextAlign::Trailing,
-                    theme::rect(list_box.right - 92.0, ry, list_box.right - 10.0, ry + 20.0),
-                    status_color,
-                    true,
-                    false,
-                );
-                let bar = theme::rect(list_box.left + 10.0, ry + 20.0, list_box.right - 10.0, ry + 22.0);
-                self.fill_round_rect(bar, 1.0, ColorToken::ProgressTrack);
-                if row.progress01 > 0.0 {
-                    let fill_w = (theme::width(bar) * row.progress01.clamp(0.0, 1.0)).max(2.0);
-                    self.fill_round_rect(
-                        theme::rect(bar.left, bar.top, (bar.left + fill_w).min(bar.right), bar.bottom),
-                        1.0,
-                        if row.state == LanFileState::Failed {
-                            ColorToken::Danger
-                        } else if row.state == LanFileState::Done {
-                            ColorToken::Success
-                        } else {
-                            ColorToken::Accent
-                        },
-                    );
-                }
-            }
-        } else if lan.queued_files.is_empty() {
-            self.draw_string(
-                &lan.queued_summary,
-                FontRole::Caption,
+            self.draw_string_color(
+                tab_label,
+                if is_active {
+                    FontRole::BodyStrong
+                } else {
+                    FontRole::Body
+                },
                 TextAlign::Center,
-                list_box,
-                ColorToken::TextSecondary,
+                tab_rc,
+                if is_active {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                },
                 false,
                 false,
             );
-        } else {
-            let max_rows = ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
-            for (i, (name, size_txt, checked)) in lan.queued_files.iter().take(max_rows).enumerate() {
-                let ry = list_box.top + 4.0 + i as f32 * 24.0;
-                // Selection checkbox
-                let cb_rc = theme::rect(list_box.left + 8.0, ry + 3.0, list_box.left + 22.0, ry + 17.0);
-                if *checked {
-                    self.fill_round_rect(cb_rc, 3.0, ColorToken::Accent);
-                    self.draw_string(
-                        "✓",
-                        FontRole::CaptionStrong,
-                        TextAlign::Center,
-                        cb_rc,
-                        ColorToken::TextOnAccent,
-                        true,
-                        false,
-                    );
-                } else {
-                    self.stroke_round_rect(cb_rc, 3.0, ColorToken::BorderControl, 1.0);
-                }
-                self.draw_string(
-                    name,
-                    FontRole::Body,
-                    TextAlign::Leading,
-                    theme::rect(list_box.left + 28.0, ry, list_box.right - 114.0, ry + 22.0),
-                    if *checked { ColorToken::TextPrimary } else { ColorToken::TextDisabled },
-                    true,
-                    true,
-                );
-                self.draw_string(
-                    size_txt,
-                    FontRole::Caption,
-                    TextAlign::Trailing,
-                    theme::rect(list_box.right - 110.0, ry, list_box.right - 30.0, ry + 22.0),
-                    ColorToken::TextSecondary,
-                    true,
-                    false,
-                );
-                // Per-item remove "×" button
-                let rm_rc = theme::rect(list_box.right - 26.0, ry + 2.0, list_box.right - 6.0, ry + 20.0);
-                let rm_hov = model.hovered == UiHit::LanQueuedRemove(i);
-                if rm_hov {
-                    self.fill_round_rect(rm_rc, 3.0, ColorToken::SurfaceHover);
-                }
-                self.draw_string(
-                    "×",
-                    FontRole::BodyStrong,
-                    TextAlign::Center,
-                    rm_rc,
-                    if rm_hov { ColorToken::Danger } else { ColorToken::TextSecondary },
-                    true,
-                    false,
-                );
+            if self.is_focused(tab_hit, model) {
+                self.draw_focus_ring(tab_rc, theme::RADIUS_SM);
             }
         }
 
+        if send_tab_active {
+            // 1. Top Toolbar: Left (`+ Add Files`, `+ Add Folder`), Right (`Clear` Ghost)
+            self.draw_lan_button(
+                layout.lan_btn_add_files,
+                tf("fluent.empty.add_files"),
+                LanBtnVariant::Secondary,
+                self.state_for(UiHit::LanAddFiles, !lan.transfer_active, model),
+                self.is_focused(UiHit::LanAddFiles, model),
+                !lan.transfer_active,
+                false,
+                &pal,
+            );
+            self.draw_lan_button(
+                layout.lan_btn_add_folder,
+                tf("fluent.empty.add_folder"),
+                LanBtnVariant::Secondary,
+                self.state_for(UiHit::LanAddFolder, !lan.transfer_active, model),
+                self.is_focused(UiHit::LanAddFolder, model),
+                !lan.transfer_active,
+                false,
+                &pal,
+            );
+            let can_clear = !lan.transfer_active && !lan.queued_files.is_empty();
+            self.draw_lan_button(
+                layout.lan_btn_clear_files,
+                t("ui.clear"),
+                LanBtnVariant::GhostDanger,
+                self.state_for(UiHit::LanClearFiles, can_clear, model),
+                self.is_focused(UiHit::LanClearFiles, model),
+                can_clear,
+                false,
+                &pal,
+            );
+
+            // 2. Central Dropzone / Queued List / Live P2P Panel
+            let list_box = layout.lan_drop_area;
+            let show_file_rows = !lan.file_rows.is_empty()
+                && matches!(
+                    lan.phase,
+                    P2pPhase::Transferring | P2pPhase::Completed | P2pPhase::Error
+                );
+            let show_target_rows = !lan.target_rows.is_empty()
+                && matches!(
+                    lan.phase,
+                    P2pPhase::Transferring | P2pPhase::Completed | P2pPhase::Error
+                );
+            let show_p2p_live = lan.p2p_live
+                && matches!(lan.phase, P2pPhase::Transferring)
+                && theme::width(list_box) >= 120.0
+                && theme::height(list_box) >= 72.0;
+            let is_empty_dropzone =
+                !show_p2p_live && !show_target_rows && !show_file_rows && lan.queued_files.is_empty();
+
+            if is_empty_dropzone {
+                let drop_hot =
+                    lan.drag_over || (model.hovered == UiHit::LanDropZone && !lan.transfer_active);
+                let drop_fill = if drop_hot {
+                    pal.drop_hover_bg
+                } else {
+                    pal.card_sunken
+                };
+                let drop_border = if drop_hot { pal.accent } else { pal.border };
+                self.fill_round_rect_color(list_box, theme::RADIUS_MD, drop_fill);
+                self.stroke_round_rect_color(list_box, theme::RADIUS_MD, drop_border, 1.5, true);
+
+                let box_h = theme::height(list_box);
+                let cx = (list_box.left + list_box.right) * 0.5;
+                let cy = (list_box.top + list_box.bottom) * 0.5;
+                let pad_x = 24.0f32.min(theme::width(list_box) * 0.14);
+                if box_h >= 84.0 {
+                    self.draw_lan_upload_icon(
+                        cx,
+                        cy - 18.0,
+                        if drop_hot {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        },
+                    );
+                    self.draw_string_wrapped_color(
+                        t("lan.dropzone.hint"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::rect(
+                            list_box.left + pad_x,
+                            cy + 4.0,
+                            list_box.right - pad_x,
+                            list_box.bottom - 10.0,
+                        ),
+                        if drop_hot {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        },
+                        1.5,
+                        true,
+                    );
+                } else {
+                    self.draw_string_wrapped_color(
+                        t("lan.dropzone.hint"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::rect(
+                            list_box.left + pad_x,
+                            list_box.top + 8.0,
+                            list_box.right - pad_x,
+                            list_box.bottom - 8.0,
+                        ),
+                        if drop_hot {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        },
+                        1.5,
+                        true,
+                    );
+                }
+            } else {
+                self.fill_round_rect_color(list_box, theme::RADIUS_MD, pal.card_sunken);
+                self.stroke_round_rect_color(
+                    list_box,
+                    theme::RADIUS_MD,
+                    if lan.drag_over { pal.accent } else { pal.border_subtle },
+                    if lan.drag_over { 1.5 } else { 1.0 },
+                    lan.drag_over,
+                );
+                if show_p2p_live {
+                    self.draw_fluent_p2p_live_panel(list_box, lan, model.transfer_anim_phase);
+                } else if show_target_rows {
+                    let max_rows =
+                        ((theme::height(list_box) - 8.0) / 30.0).floor().max(1.0) as usize;
+                    for (i, row) in lan.target_rows.iter().take(max_rows).enumerate() {
+                        let ry = list_box.top + 4.0 + i as f32 * 30.0;
+                        self.draw_string_color(
+                            &row.label,
+                            FontRole::Body,
+                            TextAlign::Leading,
+                            theme::rect(list_box.left + 10.0, ry, list_box.right - 190.0, ry + 18.0),
+                            pal.text_primary,
+                            true,
+                            true,
+                        );
+                        let status = if row.failed {
+                            t("lan.file.failed").to_string()
+                        } else if row.progress01 >= 1.0 && row.files_total > 0 {
+                            format!("{}/{}", row.files_done.min(row.files_total), row.files_total)
+                        } else {
+                            let speed = if row.bytes_per_sec > 0.0 {
+                                format!("{:.1} MB/s", row.bytes_per_sec / (1024.0 * 1024.0))
+                            } else {
+                                "--".to_string()
+                            };
+                            let eta = if row.eta_seconds > 0 {
+                                format!("{}s", row.eta_seconds)
+                            } else {
+                                "--".to_string()
+                            };
+                            format!(
+                                "{:.0}% · {} · ETA {}",
+                                row.progress01.clamp(0.0, 1.0) * 100.0,
+                                speed,
+                                eta
+                            )
+                        };
+                        let color = if row.failed {
+                            ColorToken::Danger
+                        } else if row.progress01 >= 1.0 {
+                            ColorToken::Success
+                        } else {
+                            ColorToken::Accent
+                        };
+                        self.draw_string(
+                            &status,
+                            FontRole::Caption,
+                            TextAlign::Trailing,
+                            theme::rect(list_box.right - 186.0, ry, list_box.right - 10.0, ry + 18.0),
+                            color,
+                            true,
+                            false,
+                        );
+                        let bar = theme::rect(
+                            list_box.left + 10.0,
+                            ry + 20.0,
+                            list_box.right - 10.0,
+                            ry + 23.0,
+                        );
+                        self.fill_round_rect(bar, 1.5, ColorToken::ProgressTrack);
+                        if row.progress01 > 0.0 {
+                            let fill_w =
+                                (theme::width(bar) * row.progress01.clamp(0.0, 1.0)).max(2.0);
+                            self.fill_round_rect(
+                                theme::rect(
+                                    bar.left,
+                                    bar.top,
+                                    (bar.left + fill_w).min(bar.right),
+                                    bar.bottom,
+                                ),
+                                1.5,
+                                color,
+                            );
+                        }
+                    }
+                } else if show_file_rows {
+                    let max_rows =
+                        ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
+                    for (i, row) in lan.file_rows.iter().take(max_rows).enumerate() {
+                        let ry = list_box.top + 4.0 + i as f32 * 24.0;
+                        self.draw_string_color(
+                            &row.name,
+                            FontRole::Body,
+                            TextAlign::Leading,
+                            theme::rect(list_box.left + 10.0, ry, list_box.right - 96.0, ry + 20.0),
+                            pal.text_primary,
+                            true,
+                            true,
+                        );
+                        let status = match row.state {
+                            LanFileState::Waiting => t("lan.file.waiting").to_string(),
+                            LanFileState::Transferring => {
+                                format!("{:.0}%", row.progress01.clamp(0.0, 1.0) * 100.0)
+                            }
+                            LanFileState::Done => t("lan.file.done").to_string(),
+                            LanFileState::Failed => t("lan.file.failed").to_string(),
+                        };
+                        let status_color = match row.state {
+                            LanFileState::Done => ColorToken::Success,
+                            LanFileState::Failed => ColorToken::Danger,
+                            LanFileState::Transferring => ColorToken::Accent,
+                            LanFileState::Waiting => ColorToken::TextSecondary,
+                        };
+                        self.draw_string(
+                            &status,
+                            FontRole::Caption,
+                            TextAlign::Trailing,
+                            theme::rect(list_box.right - 92.0, ry, list_box.right - 10.0, ry + 20.0),
+                            status_color,
+                            true,
+                            false,
+                        );
+                        let bar = theme::rect(
+                            list_box.left + 10.0,
+                            ry + 20.0,
+                            list_box.right - 10.0,
+                            ry + 22.0,
+                        );
+                        self.fill_round_rect(bar, 1.0, ColorToken::ProgressTrack);
+                        if row.progress01 > 0.0 {
+                            let fill_w =
+                                (theme::width(bar) * row.progress01.clamp(0.0, 1.0)).max(2.0);
+                            self.fill_round_rect(
+                                theme::rect(
+                                    bar.left,
+                                    bar.top,
+                                    (bar.left + fill_w).min(bar.right),
+                                    bar.bottom,
+                                ),
+                                1.0,
+                                if row.state == LanFileState::Failed {
+                                    ColorToken::Danger
+                                } else if row.state == LanFileState::Done {
+                                    ColorToken::Success
+                                } else {
+                                    ColorToken::Accent
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    let max_rows =
+                        ((theme::height(list_box) - 8.0) / 24.0).floor().max(1.0) as usize;
+                    for (i, (name, size_txt, checked)) in
+                        lan.queued_files.iter().take(max_rows).enumerate()
+                    {
+                        let ry = list_box.top + 4.0 + i as f32 * 24.0;
+                        let cb_rc = theme::rect(
+                            list_box.left + 8.0,
+                            ry + 3.0,
+                            list_box.left + 22.0,
+                            ry + 17.0,
+                        );
+                        if *checked {
+                            self.fill_round_rect_color(cb_rc, 3.0, pal.primary_bg);
+                            self.draw_string_color(
+                                "✓",
+                                FontRole::CaptionStrong,
+                                TextAlign::Center,
+                                cb_rc,
+                                pal.primary_text,
+                                true,
+                                false,
+                            );
+                        } else {
+                            self.stroke_round_rect_color(cb_rc, 3.0, pal.border, 1.0, false);
+                        }
+                        self.draw_string_color(
+                            name,
+                            FontRole::Body,
+                            TextAlign::Leading,
+                            theme::rect(list_box.left + 28.0, ry, list_box.right - 114.0, ry + 22.0),
+                            if *checked {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            },
+                            true,
+                            true,
+                        );
+                        self.draw_string_color(
+                            size_txt,
+                            FontRole::Caption,
+                            TextAlign::Trailing,
+                            theme::rect(list_box.right - 110.0, ry, list_box.right - 30.0, ry + 22.0),
+                            pal.text_secondary,
+                            true,
+                            false,
+                        );
+                        let rm_rc = theme::rect(
+                            list_box.right - 26.0,
+                            ry + 2.0,
+                            list_box.right - 6.0,
+                            ry + 20.0,
+                        );
+                        let rm_hov = model.hovered == UiHit::LanQueuedRemove(i);
+                        if rm_hov {
+                            self.fill_round_rect_color(rm_rc, 3.0, pal.ghost_hover_bg);
+                        }
+                        self.draw_string_color(
+                            "×",
+                            FontRole::BodyStrong,
+                            TextAlign::Center,
+                            rm_rc,
+                            if rm_hov {
+                                pal.ghost_hover_text
+                            } else {
+                                pal.text_secondary
+                            },
+                            true,
+                            false,
+                        );
+                    }
+                }
+            }
+
+            // 3. Bottom Primary Action Row (`Send via LAN` Primary + `Generate Share Code (WAN)` Secondary)
+            let can_send = !lan.transfer_active && !lan.queued_files.is_empty();
+            self.draw_lan_button(
+                layout.lan_btn_send,
+                t("lan.send_btn"),
+                LanBtnVariant::Primary,
+                self.state_for(UiHit::LanSend, can_send, model),
+                self.is_focused(UiHit::LanSend, model),
+                can_send,
+                false,
+                &pal,
+            );
+            self.draw_lan_button(
+                layout.lan_btn_share_code,
+                if lan.share_send_active {
+                    t("lan.stop_share")
+                } else {
+                    t("lan.generate_share_code")
+                },
+                if lan.share_send_active {
+                    LanBtnVariant::Danger
+                } else {
+                    LanBtnVariant::Secondary
+                },
+                self.state_for(UiHit::LanShareCode, true, model),
+                self.is_focused(UiHit::LanShareCode, model),
+                true,
+                false,
+                &pal,
+            );
+        } else {
+            // Receive Tab ("Enter Share Code to Receive") — focused WAN/P2P receive panel
+            let recv_panel = theme::rect(
+                layout.lan_send_card.left + 16.0,
+                layout.lan_tab_strip.bottom + 14.0,
+                layout.lan_send_card.right - 16.0,
+                (layout.lan_progress_bar.top - 30.0).max(layout.lan_tab_strip.bottom + 110.0),
+            );
+            self.fill_round_rect_color(recv_panel, theme::RADIUS_MD, pal.card_sunken);
+            self.stroke_round_rect_color(
+                recv_panel,
+                theme::RADIUS_MD,
+                if lan.share_recv_active {
+                    pal.accent
+                } else {
+                    pal.border
+                },
+                1.2,
+                !lan.share_recv_active,
+            );
+            if lan.p2p_live && matches!(lan.phase, P2pPhase::Transferring) {
+                self.draw_fluent_p2p_live_panel(recv_panel, lan, model.transfer_anim_phase);
+            } else {
+                let pad_x = 24.0f32.min(theme::width(recv_panel) * 0.14);
+                let hint_top = recv_panel.top + 18.0;
+                let hint_bottom = (layout.lan_btn_enter_code.top - 12.0).max(hint_top + 36.0);
+                self.draw_string_wrapped_color(
+                    t("lan.receive.hint"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    theme::rect(
+                        recv_panel.left + pad_x,
+                        hint_top,
+                        recv_panel.right - pad_x,
+                        hint_bottom,
+                    ),
+                    pal.text_secondary,
+                    1.5,
+                    true,
+                );
+            }
+            self.draw_lan_button(
+                layout.lan_btn_enter_code,
+                if lan.share_recv_active {
+                    t("share.stop_receive")
+                } else {
+                    tf("fluent.enter_share_code")
+                },
+                if lan.share_recv_active {
+                    LanBtnVariant::Danger
+                } else {
+                    LanBtnVariant::Primary
+                },
+                self.state_for(UiHit::LanEnterCode, true, model),
+                self.is_focused(UiHit::LanEnterCode, model),
+                true,
+                false,
+                &pal,
+            );
+        }
+
         // Progress Bar + Speed + SHA-256 Badge
-        let status_y = layout.lan_progress_bar.top - 24.0;
+        let status_y = layout.lan_progress_bar.top - 22.0;
         let completion_summary = if lan.phase == P2pPhase::Completed {
             lan.completed_summary.as_ref()
         } else {
@@ -11190,9 +11511,9 @@ impl Renderer {
         } else {
             (layout.lan_progress_bar.right - 180.0).max(layout.lan_progress_bar.left + 80.0)
         };
-        self.draw_string(
+        self.draw_string_color(
             status_head,
-            FontRole::BodyStrong,
+            FontRole::CaptionStrong,
             TextAlign::Leading,
             theme::rect(
                 layout.lan_progress_bar.left,
@@ -11200,7 +11521,7 @@ impl Renderer {
                 status_right,
                 layout.lan_progress_bar.top - 2.0,
             ),
-            ColorToken::TextPrimary,
+            pal.text_primary,
             true,
             true,
         );
@@ -11210,7 +11531,7 @@ impl Renderer {
             } else {
                 format!("{} · {}", lan.transfer_speed_text, lan.transfer_eta_text)
             };
-            self.draw_string(
+            self.draw_string_color(
                 &perf,
                 FontRole::CaptionStrong,
                 TextAlign::Trailing,
@@ -11220,7 +11541,7 @@ impl Renderer {
                     layout.lan_progress_bar.right,
                     layout.lan_progress_bar.top - 2.0,
                 ),
-                ColorToken::Accent,
+                pal.accent,
                 true,
                 false,
             );
@@ -11244,121 +11565,725 @@ impl Renderer {
                     layout.lan_progress_bar.left,
                     layout.lan_progress_bar.top - 4.0,
                     layout.lan_progress_bar.right,
-                    layout.lan_progress_bar.top + 18.0,
+                    layout.lan_progress_bar.top + 14.0,
                 ),
                 ColorToken::Success,
                 true,
                 false,
             );
         } else {
-        self.fill_round_rect(
-            layout.lan_progress_bar,
-            3.0,
-            ColorToken::ProgressTrack,
-        );
-        if lan.transfer_progress01 > 0.0 {
-            let fill_w =
-                (theme::width(layout.lan_progress_bar) * lan.transfer_progress01.clamp(0.0, 1.0))
-                    .max(6.0);
-            self.fill_round_rect(
-                theme::rect(
-                    layout.lan_progress_bar.left,
-                    layout.lan_progress_bar.top,
-                    (layout.lan_progress_bar.left + fill_w).min(layout.lan_progress_bar.right),
-                    layout.lan_progress_bar.bottom,
-                ),
-                3.0,
-                ColorToken::Accent,
-            );
-            if lan.transfer_active && !model.reduced_motion {
-                self.draw_progress_shimmer(
-                    layout.lan_progress_bar,
-                    lan.transfer_progress01,
-                    model.transfer_anim_phase,
+            self.fill_round_rect(layout.lan_progress_bar, 3.0, ColorToken::ProgressTrack);
+            if lan.transfer_progress01 > 0.0 {
+                let fill_w = (theme::width(layout.lan_progress_bar)
+                    * lan.transfer_progress01.clamp(0.0, 1.0))
+                .max(6.0);
+                self.fill_round_rect_color(
+                    theme::rect(
+                        layout.lan_progress_bar.left,
+                        layout.lan_progress_bar.top,
+                        (layout.lan_progress_bar.left + fill_w)
+                            .min(layout.lan_progress_bar.right),
+                        layout.lan_progress_bar.bottom,
+                    ),
+                    3.0,
+                    pal.primary_bg,
                 );
+                if lan.transfer_active && !model.reduced_motion {
+                    self.draw_progress_shimmer(
+                        layout.lan_progress_bar,
+                        lan.transfer_progress01,
+                        model.transfer_anim_phase,
+                    );
+                }
             }
-        }
-        if lan.transfer_active && !model.reduced_motion && !lan.p2p_live {
-            let fly_rc = theme::rect(
-                (layout.lan_progress_bar.right - 140.0).max(layout.lan_progress_bar.left + 16.0),
-                status_y - 6.0,
-                layout.lan_progress_bar.right,
-                layout.lan_progress_bar.top - 2.0,
-            );
-            if theme::width(fly_rc) >= 90.0 {
-                self.draw_fluent_flying_file_animation(fly_rc, model.transfer_anim_phase, false);
+            if lan.transfer_active && !model.reduced_motion && !lan.p2p_live {
+                let fly_rc = theme::rect(
+                    (layout.lan_progress_bar.right - 140.0)
+                        .max(layout.lan_progress_bar.left + 16.0),
+                    status_y - 6.0,
+                    layout.lan_progress_bar.right,
+                    layout.lan_progress_bar.top - 2.0,
+                );
+                if theme::width(fly_rc) >= 90.0 {
+                    self.draw_fluent_flying_file_animation(
+                        fly_rc,
+                        model.transfer_anim_phase,
+                        false,
+                    );
+                }
             }
-        }
         }
 
+        // Bottom Save Path Row (`flex: 1` head+tail truncated path + compact Open/Browse buttons)
+        let mut path_left = layout.lan_dest_path_rect.left;
         if lan.sha256_verified {
+            let badge_w = 108.0f32.min(theme::width(layout.lan_dest_path_rect) * 0.45);
             let badge = theme::rect(
-                layout.lan_send_card.left + 16.0,
-                layout.lan_btn_pick_dest.top + 4.0,
-                layout.lan_send_card.left + 132.0,
-                layout.lan_btn_pick_dest.bottom - 4.0,
+                path_left,
+                layout.lan_dest_path_rect.top + 3.0,
+                path_left + badge_w,
+                layout.lan_dest_path_rect.bottom - 3.0,
             );
             self.fill_round_rect(badge, theme::RADIUS_SM, ColorToken::AccentSubtle);
             self.stroke_round_rect(badge, theme::RADIUS_SM, ColorToken::Accent, 1.0);
             self.draw_string(
                 t("lan.status.verified"),
-                FontRole::CaptionStrong,
+                FontRole::Micro,
                 TextAlign::Center,
                 badge,
                 ColorToken::Accent,
                 true,
                 false,
             );
+            path_left = badge.right + 8.0;
         }
-        let detail_left = if lan.sha256_verified {
-            layout.lan_send_card.left + 140.0
-        } else {
-            layout.lan_send_card.left + 16.0
-        };
-        let footer_note = if lan.transfer_status_text != *status_head {
+        let path_rect = theme::rect(
+            path_left,
+            layout.lan_dest_path_rect.top,
+            layout.lan_dest_path_rect.right.max(path_left + 20.0),
+            layout.lan_dest_path_rect.bottom,
+        );
+        let avail_chars = ((theme::width(path_rect) / 7.2).floor() as usize).max(16);
+        let prefix = tf("lan.recv_folder");
+        let prefix_chars = prefix.chars().count() + 1;
+        let max_dir_chars = avail_chars.saturating_sub(prefix_chars).max(12);
+        let display_dir = middle_truncate_preserving_ext(&lan.receive_dir, max_dir_chars);
+        let footer_note = if lan.transfer_status_text != *status_head
+            && !lan.transfer_status_text.is_empty()
+        {
             lan.transfer_status_text.clone()
         } else {
-            format!("{} {}", tf("lan.recv_folder"), lan.receive_dir)
+            format!("{prefix} {display_dir}")
         };
-        let note_right = if !theme::is_empty(layout.lan_btn_open_dest) {
-            (layout.lan_btn_open_dest.left - 10.0).max(detail_left + 20.0)
-        } else {
-            (layout.lan_btn_pick_dest.left - 10.0).max(detail_left + 20.0)
-        };
-        self.draw_string(
+        self.draw_string_color(
             &footer_note,
             FontRole::Caption,
             TextAlign::Leading,
-            theme::rect(
-                detail_left,
-                layout.lan_btn_pick_dest.top,
-                note_right,
-                layout.lan_btn_pick_dest.bottom,
-            ),
-            ColorToken::TextSecondary,
+            path_rect,
+            pal.text_secondary,
             true,
             true,
         );
         if !theme::is_empty(layout.lan_btn_open_dest) {
-            self.draw_button(
+            self.draw_lan_button(
                 layout.lan_btn_open_dest,
                 t("lan.open_folder"),
-                ButtonKind::Secondary,
+                LanBtnVariant::Secondary,
                 self.state_for(UiHit::LanOpenDest, true, model),
                 self.is_focused(UiHit::LanOpenDest, model),
                 true,
-                false,
+                true,
+                &pal,
             );
         }
-        self.draw_button(
+        self.draw_lan_button(
             layout.lan_btn_pick_dest,
             t("ui.browse"),
-            ButtonKind::Secondary,
+            LanBtnVariant::Secondary,
             self.state_for(UiHit::LanPickDest, true, model),
             self.is_focused(UiHit::LanPickDest, model),
             true,
-            false,
+            true,
+            &pal,
         );
+    }
+
+    fn lan_palette(&self) -> LanPalette {
+        if self.high_contrast {
+            let p = &self.palette_colors[2];
+            let c = |tok: ColorToken| p.colors[theme::token_index(tok)];
+            return LanPalette {
+                card_bg: c(ColorToken::Surface),
+                card_sunken: c(ColorToken::Canvas),
+                border: c(ColorToken::BorderControl),
+                border_subtle: c(ColorToken::BorderSubtle),
+                text_primary: c(ColorToken::TextPrimary),
+                text_secondary: c(ColorToken::TextSecondary),
+                text_muted: c(ColorToken::TextSecondary),
+                primary_bg: c(ColorToken::Accent),
+                primary_hover: c(ColorToken::AccentHover),
+                primary_pressed: c(ColorToken::AccentPressed),
+                primary_text: c(ColorToken::TextOnAccent),
+                secondary_bg: c(ColorToken::Surface),
+                secondary_border: c(ColorToken::BorderControl),
+                secondary_hover: c(ColorToken::SurfaceHover),
+                secondary_hover_border: c(ColorToken::Accent),
+                secondary_text: c(ColorToken::TextPrimary),
+                ghost_text: c(ColorToken::TextSecondary),
+                ghost_hover_bg: c(ColorToken::SurfaceHover),
+                ghost_hover_text: c(ColorToken::Danger),
+                danger_bg: c(ColorToken::Danger),
+                danger_hover: c(ColorToken::DangerHover),
+                danger_text: c(ColorToken::TextOnAccent),
+                accent: c(ColorToken::Accent),
+                pulse_color: c(ColorToken::Success),
+                tab_strip_bg: c(ColorToken::Canvas),
+                tab_active_bg: c(ColorToken::SurfaceHover),
+                tab_active_border: c(ColorToken::BorderControl),
+                drop_hover_bg: c(ColorToken::AccentSubtle),
+            };
+        }
+        if self.active_palette == 1 {
+            // Dark tech palette (`#121214` sunken, `#18181B` cards, `#27272A` controls,
+            // `#3F3F46` borders, `#0284C7` / `#0EA5E9` brand Primary CTA, `#A1A1AA` WCAG AA text).
+            LanPalette {
+                card_bg: theme::rgb(0x18181B, 1.0),
+                card_sunken: theme::rgb(0x121214, 1.0),
+                border: theme::rgb(0x3F3F46, 1.0),
+                border_subtle: theme::rgb(0x2E2E34, 1.0),
+                text_primary: theme::rgb(0xF4F4F5, 1.0),
+                text_secondary: theme::rgb(0xA1A1AA, 1.0),
+                text_muted: theme::rgb(0xA1A1AA, 1.0),
+                primary_bg: theme::rgb(0x0284C7, 1.0),
+                primary_hover: theme::rgb(0x0EA5E9, 1.0),
+                primary_pressed: theme::rgb(0x0369A1, 1.0),
+                primary_text: theme::rgb(0xFFFFFF, 1.0),
+                secondary_bg: theme::rgb(0x27272A, 1.0),
+                secondary_border: theme::rgb(0x3F3F46, 1.0),
+                secondary_hover: theme::rgb(0x323236, 1.0),
+                secondary_hover_border: theme::rgb(0x52525B, 1.0),
+                secondary_text: theme::rgb(0xF4F4F5, 1.0),
+                ghost_text: theme::rgb(0xA1A1AA, 1.0),
+                ghost_hover_bg: theme::rgb(0xEF4444, 0.15),
+                ghost_hover_text: theme::rgb(0xF87171, 1.0),
+                danger_bg: theme::rgb(0xDC2626, 1.0),
+                danger_hover: theme::rgb(0xEF4444, 1.0),
+                danger_text: theme::rgb(0xFFFFFF, 1.0),
+                accent: theme::rgb(0x0EA5E9, 1.0),
+                pulse_color: theme::rgb(0x22C55E, 1.0),
+                tab_strip_bg: theme::rgb(0x121214, 1.0),
+                tab_active_bg: theme::rgb(0x27272A, 1.0),
+                tab_active_border: theme::rgb(0x3F3F46, 1.0),
+                drop_hover_bg: theme::rgb(0x0284C7, 0.12),
+            }
+        } else {
+            // Fluent Light palette with matching WCAG AA contrast and `#0284C7` Primary CTA.
+            LanPalette {
+                card_bg: theme::rgb(0xFFFFFF, 1.0),
+                card_sunken: theme::rgb(0xF4F4F5, 1.0),
+                border: theme::rgb(0xD4D4D8, 1.0),
+                border_subtle: theme::rgb(0xE4E4E7, 1.0),
+                text_primary: theme::rgb(0x18181B, 1.0),
+                text_secondary: theme::rgb(0x52525B, 1.0),
+                text_muted: theme::rgb(0x52525B, 1.0),
+                primary_bg: theme::rgb(0x0284C7, 1.0),
+                primary_hover: theme::rgb(0x0EA5E9, 1.0),
+                primary_pressed: theme::rgb(0x0369A1, 1.0),
+                primary_text: theme::rgb(0xFFFFFF, 1.0),
+                secondary_bg: theme::rgb(0xF4F4F5, 1.0),
+                secondary_border: theme::rgb(0xD4D4D8, 1.0),
+                secondary_hover: theme::rgb(0xE4E4E7, 1.0),
+                secondary_hover_border: theme::rgb(0xA1A1AA, 1.0),
+                secondary_text: theme::rgb(0x18181B, 1.0),
+                ghost_text: theme::rgb(0x52525B, 1.0),
+                ghost_hover_bg: theme::rgb(0xDC2626, 0.10),
+                ghost_hover_text: theme::rgb(0xDC2626, 1.0),
+                danger_bg: theme::rgb(0xDC2626, 1.0),
+                danger_hover: theme::rgb(0xB91C1C, 1.0),
+                danger_text: theme::rgb(0xFFFFFF, 1.0),
+                accent: theme::rgb(0x0284C7, 1.0),
+                pulse_color: theme::rgb(0x16A34A, 1.0),
+                tab_strip_bg: theme::rgb(0xF4F4F5, 1.0),
+                tab_active_bg: theme::rgb(0xFFFFFF, 1.0),
+                tab_active_border: theme::rgb(0xD4D4D8, 1.0),
+                drop_hover_bg: theme::rgb(0x0284C7, 0.08),
+            }
+        }
+    }
+
+    fn fill_round_rect_color(&self, rect: D2D_RECT_F, radius: f32, color: theme::Color) {
+        if theme::is_empty(rect) || color.alpha <= 0.001 {
+            return;
+        }
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            target.FillRoundedRectangle(&rr, brush);
+        }
+    }
+
+    fn stroke_round_rect_color(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        color: theme::Color,
+        stroke_width: f32,
+        dashed: bool,
+    ) {
+        if theme::is_empty(rect) || color.alpha <= 0.001 {
+            return;
+        }
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        let half = stroke_width * 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: theme::inset(rect, half),
+            radiusX: (radius - half).max(0.0),
+            radiusY: (radius - half).max(0.0),
+        };
+        let style = if dashed {
+            self.dashed_stroke.as_ref()
+        } else {
+            None
+        };
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            target.DrawRoundedRectangle(&rr, brush, stroke_width, style);
+        }
+    }
+
+    fn draw_string_color(
+        &self,
+        text: &str,
+        role: FontRole,
+        align: TextAlign,
+        rect: D2D_RECT_F,
+        color: theme::Color,
+        ellipsis: bool,
+        tabular: bool,
+    ) {
+        if text.is_empty() || theme::is_empty(rect) || color.alpha <= 0.001 {
+            return;
+        }
+        let (Some(target), Some(format), Some(brush)) = (
+            self.target.as_ref(),
+            self.format(role, align),
+            self.dynamic_brush.as_ref(),
+        ) else {
+            return;
+        };
+        let wide = to_wide(text);
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+        }
+        if !ellipsis && !tabular {
+            unsafe {
+                target.DrawText(
+                    &wide,
+                    format,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return;
+        }
+        let max_w = theme::width(rect);
+        let max_h = theme::height(rect);
+        let cache_key = crate::ui::d2d_backend::TextLayoutKey {
+            text: text.to_owned(),
+            role: role as u8,
+            align: align as u8,
+            ellipsis,
+            tabular,
+            max_w_q: (max_w * 2.0).round() as i32,
+            max_h_q: (max_h * 2.0).round() as i32,
+        };
+        let cached = self.text_layouts.borrow().get(&cache_key);
+        let layout = if let Some(hit) = cached {
+            Some(hit)
+        } else {
+            let built = self.write_factory.as_ref().and_then(|factory| unsafe {
+                factory.CreateTextLayout(&wide, format, max_w, max_h).ok()
+            });
+            if let Some(ref built_layout) = built {
+                if ellipsis {
+                    if let Some(sign) = self.trimming_sign(role) {
+                        let trimming = DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        };
+                        let _ = unsafe { built_layout.SetTrimming(&trimming, sign) };
+                    }
+                }
+                if tabular {
+                    if let Some(typography) = self.tabular_figures.as_ref() {
+                        let range = DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len() as u32,
+                        };
+                        let _ = unsafe { built_layout.SetTypography(typography, range) };
+                    }
+                }
+                self.text_layouts
+                    .borrow_mut()
+                    .insert(cache_key, built_layout.clone());
+            }
+            built
+        };
+        if let Some(layout) = layout {
+            unsafe {
+                target.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        } else {
+            unsafe {
+                target.DrawText(
+                    &wide,
+                    format,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Multi-line naturally wrapped DirectWrite text with explicit line-height multiplier
+    /// (e.g. `1.5`), zero single-line ellipsis truncation, and custom WCAG AA color.
+    fn draw_string_wrapped_color(
+        &self,
+        text: &str,
+        role: FontRole,
+        align: TextAlign,
+        rect: D2D_RECT_F,
+        color: theme::Color,
+        line_height_mult: f32,
+        vert_center: bool,
+    ) {
+        if text.is_empty() || theme::is_empty(rect) || color.alpha <= 0.001 {
+            return;
+        }
+        let (Some(target), Some(factory), Some(format), Some(brush)) = (
+            self.target.as_ref(),
+            self.write_factory.as_ref(),
+            self.format(role, align),
+            self.dynamic_brush.as_ref(),
+        ) else {
+            return;
+        };
+        let wide = to_wide(text);
+        let max_w = theme::width(rect).max(1.0);
+        let max_h = theme::height(rect).max(1.0);
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            if let Ok(layout) = factory.CreateTextLayout(&wide, format, max_w, max_h) {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = layout.SetParagraphAlignment(if vert_center {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                });
+                let base_size = TEXT_STYLES[role as usize].size;
+                let line_spacing = (base_size * line_height_mult).max(base_size + 2.0);
+                let _ = layout.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    line_spacing,
+                    line_spacing * 0.78,
+                );
+                target.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+
+    fn draw_lan_button(
+        &self,
+        rect: D2D_RECT_F,
+        label: &str,
+        variant: LanBtnVariant,
+        mut state: UiState,
+        focused: bool,
+        enabled: bool,
+        compact: bool,
+        pal: &LanPalette,
+    ) {
+        if theme::is_empty(rect) {
+            return;
+        }
+        if !enabled {
+            state = UiState::Disabled;
+        }
+        let (mut fill, mut border, mut text) = match variant {
+            LanBtnVariant::Primary => match state {
+                UiState::Hover => (pal.primary_hover, pal.primary_hover, pal.primary_text),
+                UiState::Pressed => (pal.primary_pressed, pal.primary_pressed, pal.primary_text),
+                _ => (pal.primary_bg, pal.primary_bg, pal.primary_text),
+            },
+            LanBtnVariant::Secondary => match state {
+                UiState::Hover | UiState::Pressed => (
+                    pal.secondary_hover,
+                    pal.secondary_hover_border,
+                    pal.secondary_text,
+                ),
+                _ => (pal.secondary_bg, pal.secondary_border, pal.secondary_text),
+            },
+            LanBtnVariant::GhostDanger => match state {
+                UiState::Hover | UiState::Pressed => (
+                    pal.ghost_hover_bg,
+                    theme::rgb(0x000000, 0.0),
+                    pal.ghost_hover_text,
+                ),
+                _ => (
+                    theme::rgb(0x000000, 0.0),
+                    theme::rgb(0x000000, 0.0),
+                    pal.ghost_text,
+                ),
+            },
+            LanBtnVariant::Danger => match state {
+                UiState::Hover | UiState::Pressed => {
+                    (pal.danger_hover, pal.danger_hover, pal.danger_text)
+                }
+                _ => (pal.danger_bg, pal.danger_bg, pal.danger_text),
+            },
+        };
+        if !enabled {
+            // High-visibility `opacity: 0.38` disabled treatment.
+            fill.alpha *= 0.38;
+            border.alpha *= 0.38;
+            text.alpha *= 0.38;
+        }
+        self.fill_round_rect_color(rect, theme::RADIUS_MD, fill);
+        if border.alpha > 0.001 {
+            self.stroke_round_rect_color(rect, theme::RADIUS_MD, border, 1.0, false);
+        }
+        if !label.is_empty() {
+            let role = if compact {
+                FontRole::Caption
+            } else {
+                FontRole::BodyStrong
+            };
+            let pad_x = if compact { 6.0 } else { 8.0 };
+            self.draw_string_color(
+                label,
+                role,
+                TextAlign::Center,
+                theme::rect(rect.left + pad_x, rect.top, rect.right - pad_x, rect.bottom),
+                text,
+                false,
+                false,
+            );
+        }
+        if focused && enabled {
+            self.draw_focus_ring(rect, theme::RADIUS_MD);
+        }
+    }
+
+    fn draw_lan_discovery_pulse(
+        &self,
+        cx: f32,
+        cy: f32,
+        phase: f32,
+        color: theme::Color,
+        reduced_motion: bool,
+    ) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        unsafe {
+            if !reduced_motion {
+                let p = (phase * 0.55).fract();
+                let halo_r = 3.5 + p * 7.0;
+                let mut halo = color;
+                halo.alpha = (1.0 - p) * 0.42;
+                brush.SetColor(&theme::to_d2d1(halo));
+                let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: halo_r,
+                    radiusY: halo_r,
+                };
+                target.FillEllipse(&ellipse, brush);
+            }
+            brush.SetColor(&theme::to_d2d1(color));
+            let core = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 3.2,
+                radiusY: 3.2,
+            };
+            target.FillEllipse(&core, brush);
+        }
+    }
+
+    /// Draws one of the 9 monochrome uniform-stroke Direct2D Settings nav icons (`14x14` DIP
+    /// optical box, `1.4` DIP stroke) so Filters uses a true funnel, Appearance uses a clean
+    /// swatch/palette icon, and Storage/Notifications avoid mixed colored system emojis.
+    fn draw_settings_nav_icon(&self, idx: usize, cx: f32, cy: f32, color: theme::Color) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        let style = self.round_stroke.as_ref();
+        let sw = 1.4f32;
+        let pt = |x: f32, y: f32| D2D_POINT_2F { x: cx + x, y: cy + y };
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            match idx {
+                0 => {
+                    // General: clean gear ring + 6 radial teeth
+                    let outer = D2D1_ELLIPSE { point: pt(0.0, 0.0), radiusX: 4.0, radiusY: 4.0 };
+                    let inner = D2D1_ELLIPSE { point: pt(0.0, 0.0), radiusX: 1.5, radiusY: 1.5 };
+                    target.DrawEllipse(&outer, brush, sw, style);
+                    target.FillEllipse(&inner, brush);
+                    for k in 0..6 {
+                        let a = (k as f32) * std::f32::consts::FRAC_PI_3;
+                        let (s, c) = a.sin_cos();
+                        target.DrawLine(pt(c * 4.2, s * 4.2), pt(c * 6.2, s * 6.2), brush, sw, style);
+                    }
+                }
+                1 => {
+                    // Transfer: opposite horizontal arrows
+                    target.DrawLine(pt(-5.5, -2.5), pt(5.5, -2.5), brush, sw, style);
+                    target.DrawLine(pt(2.8, -5.0), pt(5.5, -2.5), brush, sw, style);
+                    target.DrawLine(pt(2.8, 0.0), pt(5.5, -2.5), brush, sw, style);
+                    target.DrawLine(pt(5.5, 2.5), pt(-5.5, 2.5), brush, sw, style);
+                    target.DrawLine(pt(-2.8, 0.0), pt(-5.5, 2.5), brush, sw, style);
+                    target.DrawLine(pt(-2.8, 5.0), pt(-5.5, 2.5), brush, sw, style);
+                }
+                2 => {
+                    // Filters: true funnel silhouette (wide rim -> tapered neck -> spout)
+                    target.DrawLine(pt(-6.0, -5.0), pt(6.0, -5.0), brush, sw, style);
+                    target.DrawLine(pt(-6.0, -5.0), pt(-1.6, 0.4), brush, sw, style);
+                    target.DrawLine(pt(6.0, -5.0), pt(1.6, 0.4), brush, sw, style);
+                    target.DrawLine(pt(-1.6, 0.4), pt(-1.6, 5.6), brush, sw, style);
+                    target.DrawLine(pt(1.6, 0.4), pt(1.6, 4.2), brush, sw, style);
+                    target.DrawLine(pt(-1.6, 5.6), pt(1.6, 4.2), brush, sw, style);
+                }
+                3 => {
+                    // Storage & Drives: hard drive enclosure + activity LED dot
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: theme::rect(cx - 6.0, cy - 4.5, cx + 6.0, cy + 4.5),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    };
+                    target.DrawRoundedRectangle(&rr, brush, sw, style);
+                    target.DrawLine(pt(-5.5, 1.2), pt(5.5, 1.2), brush, 1.1, style);
+                    let led = D2D1_ELLIPSE { point: pt(3.2, 2.8), radiusX: 1.0, radiusY: 1.0 };
+                    target.FillEllipse(&led, brush);
+                }
+                4 => {
+                    // Notifications: clean monochrome bell outline + clapper
+                    let dome = D2D1_ROUNDED_RECT {
+                        rect: theme::rect(cx - 4.2, cy - 5.2, cx + 4.2, cy + 2.8),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    target.DrawRoundedRectangle(&dome, brush, sw, style);
+                    target.DrawLine(pt(-5.8, 2.8), pt(5.8, 2.8), brush, sw, style);
+                    let clapper = D2D1_ELLIPSE { point: pt(0.0, 5.0), radiusX: 1.3, radiusY: 1.3 };
+                    target.FillEllipse(&clapper, brush);
+                }
+                5 => {
+                    // Integration: 2x2 Fluent app window tiles
+                    for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: theme::rect(cx + dx, cy + dy, cx + dx + 4.5, cy + dy + 4.5),
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        };
+                        target.DrawRoundedRectangle(&rr, brush, 1.25, style);
+                    }
+                }
+                6 => {
+                    // Advanced & Performance: two horizontal tuning sliders
+                    target.DrawLine(pt(-6.0, -2.8), pt(6.0, -2.8), brush, sw, style);
+                    target.DrawLine(pt(-6.0, 2.8), pt(6.0, 2.8), brush, sw, style);
+                    let k1 = D2D1_ELLIPSE { point: pt(-2.0, -2.8), radiusX: 2.0, radiusY: 2.0 };
+                    let k2 = D2D1_ELLIPSE { point: pt(2.2, 2.8), radiusX: 2.0, radiusY: 2.0 };
+                    target.FillEllipse(&k1, brush);
+                    target.FillEllipse(&k2, brush);
+                }
+                7 => {
+                    // Appearance & Font: uniform monochrome swatch/palette ring + 3 dots
+                    let ring = D2D1_ELLIPSE { point: pt(0.0, 0.0), radiusX: 5.6, radiusY: 5.6 };
+                    target.DrawEllipse(&ring, brush, sw, style);
+                    for (dx, dy) in [(-2.0, -1.6), (2.0, -1.6), (0.0, 2.0)] {
+                        let dot = D2D1_ELLIPSE { point: pt(dx, dy), radiusX: 1.15, radiusY: 1.15 };
+                        target.FillEllipse(&dot, brush);
+                    }
+                }
+                _ => {
+                    // LAN P2P: linked peer nodes
+                    let n1 = D2D1_ELLIPSE { point: pt(-3.8, 0.0), radiusX: 2.2, radiusY: 2.2 };
+                    let n2 = D2D1_ELLIPSE { point: pt(3.8, 0.0), radiusX: 2.2, radiusY: 2.2 };
+                    target.DrawEllipse(&n1, brush, sw, style);
+                    target.DrawEllipse(&n2, brush, sw, style);
+                    target.DrawLine(pt(-1.6, 0.0), pt(1.6, 0.0), brush, sw, style);
+                }
+            }
+        }
+    }
+
+    fn draw_lan_upload_icon(&self, cx: f32, cy: f32, color: theme::Color) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        let style = self.round_stroke.as_ref();
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            // Upward arrow shaft + head
+            target.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy + 5.0 },
+                D2D_POINT_2F { x: cx, y: cy - 8.0 },
+                brush,
+                1.8,
+                style,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: cx - 5.0, y: cy - 3.0 },
+                D2D_POINT_2F { x: cx, y: cy - 8.0 },
+                brush,
+                1.8,
+                style,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: cx + 5.0, y: cy - 3.0 },
+                D2D_POINT_2F { x: cx, y: cy - 8.0 },
+                brush,
+                1.8,
+                style,
+            );
+            // Bottom tray bracket
+            target.DrawLine(
+                D2D_POINT_2F { x: cx - 10.0, y: cy + 5.0 },
+                D2D_POINT_2F { x: cx - 10.0, y: cy + 10.0 },
+                brush,
+                1.8,
+                style,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: cx - 10.0, y: cy + 10.0 },
+                D2D_POINT_2F { x: cx + 10.0, y: cy + 10.0 },
+                brush,
+                1.8,
+                style,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: cx + 10.0, y: cy + 10.0 },
+                D2D_POINT_2F { x: cx + 10.0, y: cy + 5.0 },
+                brush,
+                1.8,
+                style,
+            );
+        }
     }
 
     /// Draws a 3D-layered Fluent folder picture (back plate, tab, peeking sheet, and bright front flap).
@@ -13668,10 +14593,10 @@ impl Renderer {
             } else {
                 ColorToken::Surface
             };
-            self.fill_round_rect(pill, theme::RADIUS_SM, bg);
+            self.fill_round_rect(pill, theme::RADIUS_MD, bg);
             self.stroke_round_rect(
                 pill,
-                theme::RADIUS_SM,
+                theme::RADIUS_MD,
                 if limited {
                     ColorToken::Accent
                 } else {
@@ -13681,7 +14606,7 @@ impl Renderer {
             );
             self.draw_string(
                 &limit_text,
-                FontRole::Caption,
+                FontRole::Body,
                 TextAlign::Center,
                 pill,
                 if limited {
@@ -13693,7 +14618,7 @@ impl Renderer {
                 true,
             );
             if self.is_focused(UiHit::FooterSpeedLimit, model) {
-                self.draw_focus_ring(pill, theme::RADIUS_SM);
+                self.draw_focus_ring(pill, theme::RADIUS_MD);
             }
         } else {
             self.draw_string(
