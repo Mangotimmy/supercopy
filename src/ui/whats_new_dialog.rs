@@ -183,6 +183,9 @@ pub fn show_whats_new_dialog(parent: HWND, is_dark: bool, dpi: u32) {
                     Some(LRESULT(theme.surface_brush.0 as isize))
                 }
                 WM_DRAWITEM => {
+                    if lparam.0 == 0 {
+                        return None;
+                    }
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     if dis.CtlID as i32 == ID_BTN_CLOSE {
                         let pressed = (dis.itemState.0 & 0x0001) != 0;
@@ -360,6 +363,9 @@ pub fn show_shortcuts_dialog(parent: HWND, is_dark: bool, dpi: u32, settings: &S
                     Some(LRESULT(0))
                 }
                 WM_DRAWITEM => {
+                    if lparam.0 == 0 {
+                        return None;
+                    }
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     if dis.CtlID as i32 == ID_BTN_CLOSE {
                         let pressed = (dis.itemState.0 & 0x0001) != 0;
@@ -722,6 +728,9 @@ pub fn show_phone_remote_dialog(
                     Some(LRESULT(0))
                 }
                 WM_DRAWITEM => {
+                    if lparam.0 == 0 {
+                        return None;
+                    }
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     let id = dis.CtlID as i32;
                     let pressed = (dis.itemState.0 & 0x0001) != 0;
@@ -1297,6 +1306,9 @@ pub fn show_p2p_received_dialog(
                     Some(LRESULT(0))
                 }
                 WM_MEASUREITEM => {
+                    if lparam.0 == 0 {
+                        return None;
+                    }
                     let mis =
                         &mut *(lparam.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT);
                     mis.itemHeight = theme.px(38) as u32;
@@ -1309,6 +1321,9 @@ pub fn show_p2p_received_dialog(
                     Some(LRESULT(theme.surface_brush.0 as isize))
                 }
                 WM_DRAWITEM => {
+                    if lparam.0 == 0 {
+                        return None;
+                    }
                     let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                     if dis.CtlID == ID_LIST_RECV_ITEMS as u32 {
                         let hdc = dis.hDC;

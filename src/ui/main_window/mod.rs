@@ -94,6 +94,9 @@ const MSG_LAN_EVENT: u32 = WM_APP + 32;
 /// WAN share session finished its NAT/tunnel discovery on a worker thread.
 const MSG_WAN_SESSION_READY: u32 = WM_APP + 34;
 const MSG_SITE_TEST_RESULT: u32 = WM_APP + 33;
+/// Deferred trigger to show the P2P received-files summary modal outside `on_lan_events`
+/// so we never spin up a nested Win32 modal loop while draining LAN events.
+const MSG_SHOW_P2P_RECEIVED: u32 = WM_APP + 39;
 /// Taskbar Jump List single-instance tab activation (`wparam` = `TAB_*` constant).
 const MSG_ACTIVATE_TAB: u32 = WM_APP + 38;
 /// `WM_COPYDATA` tag for enqueuing a waiting transfer batch into a running instance (`--enqueue`).
@@ -968,6 +971,10 @@ struct LanWorkspaceState {
     session_transport_mode: Option<String>,
     /// Active WAN relay mode / Cloudflare fallback warning banner text.
     relay_warning_text: String,
+    /// Deferred payload for the P2P received-files dialog (shown on `MSG_SHOW_P2P_RECEIVED`).
+    pending_received_dialog: Option<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)>,
+    /// Re-entrancy guard preventing stacked P2P received-files modals.
+    received_dialog_open: bool,
 }
 
 impl LanWorkspaceState {
@@ -1016,6 +1023,8 @@ impl LanWorkspaceState {
             received_items: Vec::new(),
             session_transport_mode: None,
             relay_warning_text: String::new(),
+            pending_received_dialog: None,
+            received_dialog_open: false,
         }
     }
 
@@ -3725,6 +3734,24 @@ impl MainWindow {
             }
             MSG_WAN_SESSION_READY => {
                 self.on_wan_session_ready(lparam);
+                LRESULT(0)
+            }
+            MSG_SHOW_P2P_RECEIVED => {
+                if !self.lan_ws.received_dialog_open {
+                    if let Some((recv_dir, items, verified)) =
+                        self.lan_ws.pending_received_dialog.take()
+                    {
+                        self.lan_ws.received_dialog_open = true;
+                        let is_dark = self.is_dark();
+                        let dpi = self.dpi;
+                        let hwnd = self.hwnd;
+                        crate::ui::whats_new_dialog::show_p2p_received_dialog(
+                            hwnd, &recv_dir, &items, verified, is_dark, dpi,
+                        );
+                        self.lan_ws.received_dialog_open = false;
+                        self.invalidate();
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -14281,14 +14308,16 @@ impl MainWindow {
                             if items.is_empty() && !item_name.is_empty() {
                                 items.push(recv_dir.join(&item_name));
                             }
-                            crate::ui::whats_new_dialog::show_p2p_received_dialog(
-                                self.hwnd,
-                                &recv_dir,
-                                &items,
-                                sha256_verified,
-                                self.is_dark(),
-                                self.dpi,
-                            );
+                            self.lan_ws.pending_received_dialog =
+                                Some((recv_dir, items, sha256_verified));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    self.hwnd,
+                                    MSG_SHOW_P2P_RECEIVED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
                 }
@@ -14532,14 +14561,16 @@ impl MainWindow {
                                 if items.is_empty() && !item.is_empty() {
                                     items.push(recv_dir.join(&item));
                                 }
-                                crate::ui::whats_new_dialog::show_p2p_received_dialog(
-                                    self.hwnd,
-                                    &recv_dir,
-                                    &items,
-                                    true,
-                                    self.is_dark(),
-                                    self.dpi,
-                                );
+                                self.lan_ws.pending_received_dialog =
+                                    Some((recv_dir, items, true));
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        self.hwnd,
+                                        MSG_SHOW_P2P_RECEIVED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
                             }
                         }
                         Ev::SenderBatchDone { bytes } => {

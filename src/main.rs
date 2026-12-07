@@ -228,8 +228,37 @@ fn install_crash_and_panic_hooks() {
             (0, 0)
         };
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let module_info = if addr != 0 {
+            use windows::Win32::Foundation::HMODULE;
+            use windows::Win32::System::LibraryLoader::{
+                GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            };
+            let mut hmod = HMODULE::default();
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    PCWSTR::from_raw(addr as *const u16),
+                    &mut hmod,
+                )
+            };
+            if ok.is_ok() && !hmod.is_invalid() {
+                let mut buf = [0u16; 260];
+                let n = unsafe { GetModuleFileNameW(hmod, &mut buf) } as usize;
+                let base = hmod.0 as usize;
+                let off = addr.saturating_sub(base);
+                let path = String::from_utf16_lossy(&buf[..n]);
+                let name = path.rsplit('\\').next().unwrap_or(&path);
+                format!(" [{name}+0x{off:X}]")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let report = format!(
-            "Unhandled Win32 SEH exception 0x{code:08X} at 0x{addr:016X} (thread 0x{tid:x})"
+            "Unhandled Win32 SEH exception 0x{code:08X} at 0x{addr:016X}{module_info} (thread 0x{tid:x})"
         );
         supercopy::platform::console::log_error("CRASH", &report);
         let _ = supercopy::platform::diagnostics::write_log("SuperCopy", "seh-crash", &report);

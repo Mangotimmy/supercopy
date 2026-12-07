@@ -1158,6 +1158,12 @@ pub fn run_fluent_modal_ex<FInit, FMsg>(
             }
             return LRESULT(0);
         }
+        if msg == WM_NCDESTROY {
+            unsafe {
+                crate::ui::ffi_safety::set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ModalDispatch<'_>;
         if !ptr.is_null() {
             let dispatch = unsafe { &mut *ptr };
@@ -1299,9 +1305,9 @@ pub fn run_fluent_modal_ex<FInit, FMsg>(
         }
     }
     unsafe {
-        if AnimateWindow(dlg, 130, AW_BLEND).is_err() {
-            let _ = ShowWindow(dlg, SW_SHOW);
-        }
+        // Avoid `AnimateWindow(..., AW_BLEND)` on Win11 WS_CLIPCHILDREN + owner-drawn LISTBOX
+        // modals (which can fault inside user32/uxtheme during WM_PRINTCLIENT); use direct ShowWindow.
+        let _ = ShowWindow(dlg, SW_SHOW);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(dlg, None, true);
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(dlg);
         let _ = SetForegroundWindow(dlg);
