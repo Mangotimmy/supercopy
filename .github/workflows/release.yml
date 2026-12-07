@@ -29,14 +29,13 @@ jobs:
     steps:
       - name: Check latest successful build
         id: commit-check
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             if (context.eventName !== 'schedule') {
               core.setOutput('should_build', 'true');
               return;
             }
-
             const { data } = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -48,9 +47,7 @@ jobs:
             const latestSuccessfulRun = data.workflow_runs[0];
             const shouldBuild = !latestSuccessfulRun || latestSuccessfulRun.head_sha !== context.sha;
             core.setOutput('should_build', String(shouldBuild));
-            core.info(shouldBuild
-              ? `No successful build found for ${context.sha}; starting artifact build.`
-              : `Commit ${context.sha} already has a successful build; skipping.`);
+            core.info(shouldBuild ? `No successful build found for ${context.sha}; starting artifact build.` : `Commit ${context.sha} already has a successful build; skipping.`);
 
   build-matrix:
     name: Build ${{ matrix.arch_label }} (${{ matrix.target }})
@@ -72,7 +69,7 @@ jobs:
             run_selftest: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust target (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -90,14 +87,12 @@ jobs:
           $relDir = "target\${{ matrix.target }}\release"
           cargo build --release --target ${{ matrix.target }} --bin supercopy --bin supercopy-cli --bin uninstaller --bin keygen
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "$relDir\supercopy.exe"   "dist\SuperCopy.exe" -Force
+          Copy-Item "$relDir\supercopy.exe" "dist\SuperCopy.exe" -Force
           Copy-Item "$relDir\uninstaller.exe" "dist\SuperCopyUninstall.exe" -Force
           cargo build --release --target ${{ matrix.target }} --bin setup
           $appLen = (Get-Item "$relDir\supercopy.exe").Length
           $setupLen = (Get-Item "$relDir\setup.exe").Length
-          if ($setupLen -le $appLen) {
-            throw "setup.exe ($setupLen bytes) is not larger than supercopy.exe ($appLen bytes) — embedded payload missing!"
-          }
+          if ($setupLen -le $appLen) { throw "setup.exe ($setupLen bytes) is not larger than supercopy.exe ($appLen bytes) — embedded payload missing!" }
 
       - name: Run selftest (x64 / x86)
         if: matrix.run_selftest == true
@@ -112,17 +107,15 @@ jobs:
           $relDir = "target\${{ matrix.target }}\release"
           $outDir = "dist\$arch"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-
-          Copy-Item "$relDir\supercopy.exe"     "$outDir\SuperCopy-$arch.exe" -Force
+          Copy-Item "$relDir\supercopy.exe" "$outDir\SuperCopy-$arch.exe" -Force
           Copy-Item "$relDir\supercopy-cli.exe" "$outDir\SuperCopyCLI-$arch.exe" -Force
-          Copy-Item "$relDir\setup.exe"         "$outDir\SuperCopy-Setup-$arch.exe" -Force
-          Copy-Item "$relDir\uninstaller.exe"   "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
-          Copy-Item "$relDir\keygen.exe"        "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
-
+          Copy-Item "$relDir\setup.exe" "$outDir\SuperCopy-Setup-$arch.exe" -Force
+          Copy-Item "$relDir\uninstaller.exe" "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
+          Copy-Item "$relDir\keygen.exe" "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
           Compress-Archive -Path "$outDir\SuperCopy-$arch.exe", "$outDir\SuperCopyCLI-$arch.exe", "$outDir\SuperCopy-Setup-$arch.exe", "$outDir\SuperCopy-Uninstaller-$arch.exe" -DestinationPath "$outDir\SuperCopy-$arch.zip" -Force
 
       - name: Upload ${{ matrix.arch_label }} artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: supercopy-${{ matrix.arch_label }}
           path: dist/${{ matrix.arch_label }}/
@@ -133,10 +126,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download win-x64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: supercopy-win-x64
           path: dist/win-x64
@@ -175,7 +168,7 @@ jobs:
           }
 
       - name: Upload Inno Setup artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: supercopy-inno-x64
           path: dist/inno/
@@ -187,7 +180,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-files
 
@@ -205,14 +198,14 @@ jobs:
           Get-Content "publish\SHA256SUMS.txt"
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: supercopy-release-all
           path: publish/
 
       - name: Create GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: publish/*
