@@ -454,6 +454,10 @@ fn main() -> ExitCode {
     supercopy::platform::toast::set_app_user_model_id();
     let exit_code = main_window::run(options);
 
+    // Release per-thread COM caches before the apartment goes away: the Rust TLS destructors run
+    // after `main` returns and would otherwise `Release` COM/graphics objects after
+    // `CoUninitialize`, which can fault during process teardown.
+    supercopy::ui::accessibility::release_thread_accessibility_services();
     if com_result.is_ok() {
         // SAFETY: CoInitializeEx succeeded on this thread.
         unsafe { CoUninitialize() };

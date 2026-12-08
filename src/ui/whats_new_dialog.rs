@@ -943,6 +943,12 @@ pub fn show_p2p_received_dialog(
     is_dark: bool,
     dpi: u32,
 ) {
+    // A destroyed owner must never host a modal: `CreateWindowExW` would create an unowned
+    // top-level popup that survives the caller's window, and its `WM_COMMAND` handlers would
+    // then operate on a dead window tree.
+    if parent.is_invalid() || unsafe { !IsWindow(parent).as_bool() } {
+        return;
+    }
     let title = t("lan.received_dialog.title").to_string();
     let subtitle = fill_template(
         t("lan.received_dialog.subtitle"),

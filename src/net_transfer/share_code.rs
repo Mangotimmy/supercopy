@@ -125,6 +125,13 @@ pub enum ShareCodeEvent {
     },
     /// A friend is connected but no batch is queued on this side yet.
     SenderWaitingForFiles,
+    /// The connected friend stopped receiving / closed the session.
+    ///
+    /// Emitted by the host session when the remote side goes away (EOF, reset, or a broken frame)
+    /// while the session itself was not cancelled locally. The hosted session and its share code
+    /// stay alive so the same friend can reconnect; the UI must leave the "connected/live transfer"
+    /// state and show the translated waiting status instead.
+    SenderPeerDisconnected,
     /// Result of the gateway port-mapping attempt for the session port (`mapped`/`verified` are
     /// independent: a router may accept a mapping that cannot be read back).
     SenderMapping {
@@ -245,6 +252,59 @@ fn describe_endpoints(endpoints: &[SocketAddrV4]) -> String {
 fn set_session_state(state: &Arc<Mutex<ShareSessionState>>, next: ShareSessionState) {
     if let Ok(mut guard) = state.lock() {
         *guard = next;
+    }
+}
+
+/// Emits [`ShareCodeEvent::SenderPeerDisconnected`] when a host session ends because the remote
+/// peer went away.
+///
+/// Host session loops have many early `return`s (EOF, reset, broken frame, watchdog). Putting the
+/// notification in `Drop` keeps every one of them honest: the UI learns that the friend left
+/// instead of keeping the "connected / live transfer" panel up forever. Locally initiated ends
+/// (user stop, "Disconnect & reset") and a normally completed batch must not emit it.
+pub(crate) struct PeerDisconnectGuard<'a> {
+    on_status: &'a (dyn Fn(ShareCodeEvent) + Send + Sync),
+    cancel: &'a AtomicBool,
+    peer_reset: &'a AtomicBool,
+    batch_finished: std::cell::Cell<bool>,
+    local_stop: std::cell::Cell<bool>,
+}
+
+impl<'a> PeerDisconnectGuard<'a> {
+    pub(crate) fn new(
+        on_status: &'a (dyn Fn(ShareCodeEvent) + Send + Sync),
+        cancel: &'a AtomicBool,
+        peer_reset: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            on_status,
+            cancel,
+            peer_reset,
+            batch_finished: std::cell::Cell::new(false),
+            local_stop: std::cell::Cell::new(false),
+        }
+    }
+
+    /// The user stopped hosting or asked to disconnect the peer: not a remote disconnect.
+    pub(crate) fn mark_local_stop(&self) {
+        self.local_stop.set(true);
+    }
+
+    /// The batch completed normally: the connection closing afterwards is expected.
+    pub(crate) fn mark_batch_finished(&self) {
+        self.batch_finished.set(true);
+    }
+}
+
+impl Drop for PeerDisconnectGuard<'_> {
+    fn drop(&mut self) {
+        if self.batch_finished.get() || self.local_stop.get() {
+            return;
+        }
+        if self.cancel.load(Ordering::SeqCst) || self.peer_reset.load(Ordering::SeqCst) {
+            return;
+        }
+        (self.on_status)(ShareCodeEvent::SenderPeerDisconnected);
     }
 }
 
@@ -3615,6 +3675,8 @@ fn serve_persistent_tcp_peer(
         peer_name: String::new(),
         peer_mode: "tcp".to_string(),
     });
+    // Report a vanished peer once, so the sender UI leaves the connected/live state.
+    let peer_end = PeerDisconnectGuard::new(on_status, cancel, peer_reset);
 
     while let Ok(paths) = batch_rx.try_recv() {
         if !paths.is_empty() {
@@ -3626,6 +3688,7 @@ fn serve_persistent_tcp_peer(
     let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
     loop {
         if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
+            peer_end.mark_local_stop();
             let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
             let _ = write_control_frame(stream, MsgType::SessionClose, 0, &[]);
             let _ = stream.shutdown(Shutdown::Both);
@@ -3633,6 +3696,7 @@ fn serve_persistent_tcp_peer(
         }
         if pending.is_none() {
             if watchdog.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
+                peer_end.mark_local_stop();
                 let _ = write_control_frame(stream, MsgType::SessionClose, 0, &[]);
                 let _ = stream.shutdown(Shutdown::Both);
                 cancel.store(true, Ordering::SeqCst);
@@ -3806,7 +3870,13 @@ fn serve_persistent_tcp_peer(
         watchdog.set_transfer_active(false);
         let _ = stream.shutdown(Shutdown::Both);
         match failure {
-            None => on_status(ShareCodeEvent::SenderBatchDone { bytes }),
+            None => {
+                // One batch per connection is by design; closing afterwards is not a disconnect.
+                peer_end.mark_batch_finished();
+                on_status(ShareCodeEvent::SenderBatchDone { bytes })
+            }
+            // Keep the guard armed for failures so a peer that vanished mid-batch is reported as
+            // disconnected after the failure event.
             Some(detail) => on_status(ShareCodeEvent::SenderBatchFailed { detail }),
         }
         set_session_state(state, ShareSessionState::WaitingForPeer);

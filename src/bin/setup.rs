@@ -1588,6 +1588,9 @@ fn invoked_as_uninstaller() -> bool {
 }
 
 fn main() {
+    // Same teardown fault as the main app: release the thread-local D2D control cache before the
+    // process exits, otherwise DXGI faults inside the TLS destructor after any owner-drawn paint.
+    let _d2d_state_guard = supercopy::ui::dark_controls::ThreadD2dStateGuard;
     supercopy::ui::ffi_safety::install_standalone_panic_hook("setup");
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| {

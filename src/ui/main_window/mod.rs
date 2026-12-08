@@ -94,9 +94,6 @@ const MSG_LAN_EVENT: u32 = WM_APP + 32;
 /// WAN share session finished its NAT/tunnel discovery on a worker thread.
 const MSG_WAN_SESSION_READY: u32 = WM_APP + 34;
 const MSG_SITE_TEST_RESULT: u32 = WM_APP + 33;
-/// Deferred trigger to show the P2P received-files summary modal outside `on_lan_events`
-/// so we never spin up a nested Win32 modal loop while draining LAN events.
-const MSG_SHOW_P2P_RECEIVED: u32 = WM_APP + 39;
 /// Taskbar Jump List single-instance tab activation (`wparam` = `TAB_*` constant).
 const MSG_ACTIVATE_TAB: u32 = WM_APP + 38;
 /// `WM_COPYDATA` tag for enqueuing a waiting transfer batch into a running instance (`--enqueue`).
@@ -971,7 +968,9 @@ struct LanWorkspaceState {
     session_transport_mode: Option<String>,
     /// Active WAN relay mode / Cloudflare fallback warning banner text.
     relay_warning_text: String,
-    /// Deferred payload for the P2P received-files dialog (shown on `MSG_SHOW_P2P_RECEIVED`).
+    /// Deferred payload for the P2P received-files dialog
+    /// (`recv_dir`, unique item paths, SHA-256 verified). Presented by `message_loop` after
+    /// `DispatchMessageW` returns — never from inside a window procedure.
     pending_received_dialog: Option<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)>,
     /// Re-entrancy guard preventing stacked P2P received-files modals.
     received_dialog_open: bool,
@@ -1043,6 +1042,46 @@ impl LanWorkspaceState {
         self.phase = crate::ui::renderer::P2pPhase::Idle;
         self.transfer_status_text = status_text;
         self.received_items.clear();
+        // A cancelled/stopped session must never pop a stale received-files summary later.
+        self.pending_received_dialog = None;
+    }
+}
+
+/// Merges newly received paths into a pending "Files Received" summary without duplicates.
+///
+/// LAN completion and WAN batch completion both feed one window; if a second batch finishes
+/// before the first summary is shown, its paths join the pending list instead of replacing it.
+fn merge_pending_received(
+    pending: &mut Option<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)>,
+    recv_dir: std::path::PathBuf,
+    items: Vec<std::path::PathBuf>,
+    verified: bool,
+) {
+    match pending.as_mut() {
+        Some((_pending_dir, pending_items, pending_verified)) => {
+            merge_received_items(pending_items, items);
+            // A summary is "verified" only if every merged completion was verified.
+            *pending_verified = *pending_verified && verified;
+        }
+        None => {
+            *pending = Some((recv_dir, items, verified));
+        }
+    }
+}
+
+fn merge_received_items(
+    existing: &mut Vec<std::path::PathBuf>,
+    incoming: Vec<std::path::PathBuf>,
+) {
+    fn key(path: &std::path::Path) -> String {
+        path.to_string_lossy().to_ascii_lowercase()
+    }
+    let mut seen: std::collections::HashSet<String> =
+        existing.iter().map(|p| key(p)).collect();
+    for path in incoming {
+        if seen.insert(key(&path)) {
+            existing.push(path);
+        }
     }
 }
 
@@ -1221,6 +1260,9 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
             t("share.status.sender_tunnel_active"),
             &[endpoint.ip().to_string(), endpoint.port().to_string()],
         ),
+        Ev::SenderPeerDisconnected => {
+            crate::ui::i18n::tf("share.status.peer_disconnected").to_string()
+        }
         Ev::Stopped => t("share.status.stopped").to_string(),
     }
 }
@@ -1882,22 +1924,36 @@ impl MainWindow {
     ///
     /// Port of `MainWindow::RunMessageLoop`.
     pub fn run_message_loop(&mut self) -> i32 {
+        // SAFETY: the boxed `MainWindow` outlives the loop and every message is handled on this
+        // (the UI) thread. The loop deliberately works through the raw pointer so no `&mut
+        // MainWindow` is alive while `DispatchMessageW` re-enters `wnd_proc` or while a native
+        // modal (whose loop dispatches this thread's messages) is running.
+        unsafe { Self::message_loop(self as *mut MainWindow) }
+    }
+
+    /// The real message loop behind [`Self::run_message_loop`].
+    ///
+    /// # Safety
+    /// `window` must point to the live, boxed `MainWindow` for the duration of the loop.
+    unsafe fn message_loop(window: *mut MainWindow) -> i32 {
         let mut message = MSG::default();
-        // SAFETY: the standard message loop; `message` is a live out-parameter.
+        // SAFETY: see this function's contract; `message` is a live out-parameter.
         while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-            if self.fluent_sidebar_tab == TAB_SETTINGS
-                && !self.settings_view.is_invalid()
-                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.settings_view) }.as_bool()
+            // Short borrow: ends before dispatch.
+            let (tab, settings_view) = unsafe { ((*window).fluent_sidebar_tab, (*window).settings_view) };
+            if tab == TAB_SETTINGS
+                && !settings_view.is_invalid()
+                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(settings_view) }.as_bool()
             {
                 if crate::ui::settings_dialog::preprocess_embedded_message(
-                    self.settings_view,
+                    settings_view,
                     &mut message,
                 ) {
                     continue;
                 }
                 if unsafe {
                     windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW(
-                        self.settings_view,
+                        settings_view,
                         &message,
                     )
                 }
@@ -1911,8 +1967,111 @@ impl MainWindow {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            // No window procedure is active now (we are back in the message loop), so a native
+            // modal may run its own nested loop here safely. Creating it from inside `wnd_proc`
+            // was the P2P-completion crash: the modal's loop re-entered the main window while a
+            // `&mut MainWindow` frame was suspended, and USER32 aborted in a wndproc callback.
+            // SAFETY: `present_p2p_received_dialog_raw` takes short borrows only.
+            let pending = unsafe { (*window).lan_ws.pending_received_dialog.take() };
+            if let Some((recv_dir, items, verified)) = pending {
+                unsafe {
+                    Self::present_p2p_received_dialog_raw(window, recv_dir, items, verified);
+                }
+            }
         }
         message.wParam.0 as i32
+    }
+
+    /// Presents the queued P2P "Files Received" summary from the message loop.
+    ///
+    /// Only short raw-pointer borrows are taken before and after the modal call, so no
+    /// `&mut MainWindow` is suspended while the modal's nested loop dispatches this thread's
+    /// messages (including `MSG_LAN_EVENT` and the motion timer).
+    ///
+    /// # Safety
+    /// `window` must point to the live `MainWindow` and be called from the UI thread.
+    unsafe fn present_p2p_received_dialog_raw(
+        window: *mut MainWindow,
+        recv_dir: std::path::PathBuf,
+        items: Vec<std::path::PathBuf>,
+        verified: bool,
+    ) {
+        let (hwnd, is_dark, dpi) = unsafe { ((*window).hwnd, (*window).is_dark(), (*window).dpi) };
+        if hwnd.is_invalid() || unsafe { (*window).lan_ws.received_dialog_open } {
+            return;
+        }
+        let was_animating = unsafe { (*window).motion_active };
+        unsafe {
+            (*window).lan_ws.received_dialog_open = true;
+            // The main window is disabled behind the modal: stop its animation timer so the
+            // nested loop is not flooded with 16–33 ms WM_TIMER paints while the dialog is up.
+            (*window).stop_motion();
+        }
+        crate::ui::whats_new_dialog::show_p2p_received_dialog(
+            hwnd, &recv_dir, &items, verified, is_dark, dpi,
+        );
+        unsafe {
+            (*window).lan_ws.received_dialog_open = false;
+            if was_animating {
+                // Resume the interrupted Fluent animation instead of leaving it frozen mid-way.
+                (*window).start_motion(240);
+            }
+            (*window).invalidate();
+        }
+    }
+
+    /// Queues the "Files Received" summary shown at the end of a LAN or WAN receive.
+    ///
+    /// This is the single completion entry point for both transports: `LanEvent::TransferFinished`
+    /// (LAN) and `ShareCodeEvent::BatchDone` (WAN) must call this instead of opening a window. The
+    /// payload is presented by [`Self::message_loop`] after `DispatchMessageW` returns, i.e. never
+    /// from inside a window procedure, and overlapping completions merge into one pending list.
+    fn queue_p2p_received_dialog(
+        &mut self,
+        recv_dir: std::path::PathBuf,
+        items: Vec<std::path::PathBuf>,
+        verified: bool,
+    ) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        merge_pending_received(
+            &mut self.lan_ws.pending_received_dialog,
+            recv_dir,
+            items,
+            verified,
+        );
+        self.invalidate();
+    }
+
+    /// Leaves the "peer connected / live transfer" state after the remote side disconnects.
+    ///
+    /// The hosted share-code session is deliberately kept alive (the persistent code stays valid
+    /// for a reconnect and the red "Stop Sharing" button still stops the hosting session), but the
+    /// source must not keep pretending a friend is connected: the live panel, the connected drop
+    /// page and the frozen progress are cleared and the translated waiting status is shown.
+    fn on_peer_disconnected(&mut self) {
+        self.lan_peer_drop_page_open = false;
+        let ws = &mut self.lan_ws;
+        ws.p2p_live = false;
+        ws.transfer_active = false;
+        ws.p2p_peer_name.clear();
+        ws.p2p_current_item.clear();
+        ws.transfer_speed_text.clear();
+        ws.transfer_eta_text.clear();
+        ws.session_transport_mode = None;
+        // Never downgrade a finished/failed transfer card: the user still needs the result.
+        if !matches!(
+            ws.phase,
+            crate::ui::renderer::P2pPhase::Completed | crate::ui::renderer::P2pPhase::Error
+        ) {
+            ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
+            ws.transfer_progress01 = 0.0;
+        }
+        ws.transfer_status_text =
+            crate::ui::i18n::tf("share.status.peer_disconnected").to_string();
+        self.update_workspace_edits_position();
+        self.invalidate();
     }
 
     /// Headless self-test: pumps the real window, exercises resize/re-create/DPI/close and
@@ -1945,6 +2104,9 @@ impl MainWindow {
         let mut quit_received = false;
         let mut quit_code = 0;
         let pump_for = |window: &mut MainWindow, quit: &mut bool, code: &mut i32, ms: u64| {
+            // Work through the raw pointer so the deferred native modal below can run its nested
+            // loop without a `&mut MainWindow` being touched concurrently.
+            let window = window as *mut MainWindow;
             let deadline = Instant::now() + Duration::from_millis(ms);
             let mut message = MSG::default();
             while Instant::now() < deadline && !*quit {
@@ -1958,10 +2120,17 @@ impl MainWindow {
                         }
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
+                        // Same drain as `message_loop`: present queued summaries outside any
+                        // window procedure.
+                        let pending = (*window).lan_ws.pending_received_dialog.take();
+                        if let Some((recv_dir, items, verified)) = pending {
+                            MainWindow::present_p2p_received_dialog_raw(
+                                window, recv_dir, items, verified,
+                            );
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                let _ = window;
             }
         };
 
@@ -2132,6 +2301,53 @@ impl MainWindow {
                 &mut ok,
             );
             require(!self.renderer.has_error(), &mut ok);
+        }
+
+        // 3b. P2P "Files Received" summary: exercise the real completion path (queue -> message
+        //     loop drain -> native modal) with concurrent main-window traffic. This is the exact
+        //     shape that used to fault inside USER32 when the modal was created from `wnd_proc`.
+        {
+            let dialog_dir = crate::platform::diagnostics::log_dir()
+                .join(format!("selftest-p2p-recv-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dialog_dir);
+            let mut items = Vec::new();
+            for index in 0..3u32 {
+                let file = dialog_dir.join(format!("sample-{index}.bin"));
+                let _ = std::fs::write(&file, vec![index as u8; 4096]);
+                items.push(file);
+            }
+            // Bridge the modal's nested dispatch with real work: a motion timer tick and a LAN
+            // event drain while the dialog is up.
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_TIMER, WPARAM(MOTION_TIMER_ID), LPARAM(0));
+                let _ = PostMessageW(self.hwnd, MSG_LAN_EVENT, WPARAM(0), LPARAM(0));
+            }
+            let closer = std::thread::spawn(|| {
+                for _ in 0..400 {
+                    if crate::ui::fluent_dialog::post_close_to_active_modal() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            });
+            self.lan_ws.pending_received_dialog =
+                Some((dialog_dir.clone(), items, true));
+            self.lan_ws.received_dialog_open = false;
+            // The pump drains the payload exactly like `run_message_loop` does.
+            pump_for(self, &mut quit_received, &mut quit_code, 1000);
+            let closed = closer.join().unwrap_or(false);
+            if !closed || self.lan_ws.received_dialog_open {
+                fail_selftest(
+                    "P2P received-files dialog did not open/close cleanly (crash-path probe)",
+                    &mut ok,
+                );
+            } else {
+                crate::platform::console::log_event("P2P-RECV-DIALOG", "ok");
+            }
+            self.lan_ws.pending_received_dialog = None;
+            self.lan_ws.received_dialog_open = false;
+            let _ = std::fs::remove_dir_all(&dialog_dir);
         }
 
         // 4. Optional real transfer through the UI path (mirrors MainWindow.cpp RunSelfTest
@@ -3734,24 +3950,6 @@ impl MainWindow {
             }
             MSG_WAN_SESSION_READY => {
                 self.on_wan_session_ready(lparam);
-                LRESULT(0)
-            }
-            MSG_SHOW_P2P_RECEIVED => {
-                if !self.lan_ws.received_dialog_open {
-                    if let Some((recv_dir, items, verified)) =
-                        self.lan_ws.pending_received_dialog.take()
-                    {
-                        self.lan_ws.received_dialog_open = true;
-                        let is_dark = self.is_dark();
-                        let dpi = self.dpi;
-                        let hwnd = self.hwnd;
-                        crate::ui::whats_new_dialog::show_p2p_received_dialog(
-                            hwnd, &recv_dir, &items, verified, is_dark, dpi,
-                        );
-                        self.lan_ws.received_dialog_open = false;
-                        self.invalidate();
-                    }
-                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -13966,6 +14164,9 @@ impl MainWindow {
                     total_bytes,
                 } => {
                     let _ = direction;
+                    // A new transfer owns the page: a summary queued by a previous session must
+                    // not pop up on top of it.
+                    self.lan_ws.pending_received_dialog = None;
                     if let Some(index) = self.lan_ws.target_by_transfer.get(&transfer_id).copied() {
                         if let Some(row) = self.lan_ws.target_rows.get_mut(index) {
                             row.files_total = files.len() as u32;
@@ -14308,16 +14509,8 @@ impl MainWindow {
                             if items.is_empty() && !item_name.is_empty() {
                                 items.push(recv_dir.join(&item_name));
                             }
-                            self.lan_ws.pending_received_dialog =
-                                Some((recv_dir, items, sha256_verified));
-                            unsafe {
-                                let _ = PostMessageW(
-                                    self.hwnd,
-                                    MSG_SHOW_P2P_RECEIVED,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+                            // One shared completion path for LAN and WAN (see the helper docs).
+                            self.queue_p2p_received_dialog(recv_dir, items, sha256_verified);
                         }
                     }
                 }
@@ -14460,6 +14653,26 @@ impl MainWindow {
                             }
                             self.update_workspace_edits_position();
                         }
+                        Ev::SenderPeerDisconnected => {
+                            // The remote stopped receiving / closed its window: leave the connected
+                            // and live-transfer state, but keep hosting the share code for a
+                            // reconnect (see `on_peer_disconnected`).
+                            self.on_peer_disconnected();
+                        }
+                        Ev::SenderBatchFailed { .. } => {
+                            // Stop the live panel immediately; the host session emits
+                            // `SenderPeerDisconnected` next when the remote vanished mid-batch.
+                            self.lan_peer_drop_page_open = false;
+                            self.lan_ws.p2p_live = false;
+                            self.lan_ws.transfer_active = false;
+                            if matches!(
+                                self.lan_ws.phase,
+                                crate::ui::renderer::P2pPhase::Transferring
+                            ) {
+                                self.lan_ws.phase = crate::ui::renderer::P2pPhase::Error;
+                            }
+                            self.update_workspace_edits_position();
+                        }
                         Ev::ReceivingFile { name, .. } => {
                             self.lan_ws.transfer_active = true;
                             self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
@@ -14561,16 +14774,8 @@ impl MainWindow {
                                 if items.is_empty() && !item.is_empty() {
                                     items.push(recv_dir.join(&item));
                                 }
-                                self.lan_ws.pending_received_dialog =
-                                    Some((recv_dir, items, true));
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        self.hwnd,
-                                        MSG_SHOW_P2P_RECEIVED,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
+                                // One shared completion path for LAN and WAN (see the helper docs).
+                                self.queue_p2p_received_dialog(recv_dir, items, true);
                             }
                         }
                         Ev::SenderBatchDone { bytes } => {
@@ -23504,6 +23709,10 @@ fn register_supercopy_jump_list() {
 }
 
 pub fn run(options: CommandLineOptions) -> i32 {
+    // Release the thread-local D2D/DirectWrite control cache before Rust's TLS destructors run:
+    // releasing it during process teardown faults inside DXGI after any owner-drawn control was
+    // painted (see `dark_controls::release_thread_d2d_state`).
+    let _d2d_state_guard = crate::ui::dark_controls::ThreadD2dStateGuard;
     // CLI `--enqueue`: if SuperCopy is already running, forward the batch via bounded
     // `SendMessageTimeoutW` (1.5 s + SMTO_ABORTIFHUNG) so a hung instance never freezes the new one.
     if options.enqueue_if_busy

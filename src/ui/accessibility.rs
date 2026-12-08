@@ -62,6 +62,18 @@ thread_local! {
     static PROP_SERVICES: RefCell<Option<IAccPropServices>> = const { RefCell::new(None) };
 }
 
+/// Releases this thread's cached `IAccPropServices` object.
+///
+/// Call before `CoUninitialize()`: the thread-local destructor would otherwise `Release` the COM
+/// object during process teardown, after the apartment is gone.
+pub fn release_thread_accessibility_services() {
+    PROP_SERVICES.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 /// Current thread's `IAccPropServices` COM object (created on first use).
 fn prop_services() -> Option<IAccPropServices> {
     // Check cached slot first and release the RefCell borrow BEFORE calling `CoCreateInstance`,

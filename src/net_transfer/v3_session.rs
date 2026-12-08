@@ -324,6 +324,12 @@ pub fn serve_v3_encrypted_peer(
         peer_name: peer_hello.hostname,
         peer_mode: peer_hello.transport_mode,
     });
+    // Every exit from this session (EOF, reset, broken frame) is a remote disconnect unless it was
+    // a local stop or a normally finished batch; the guard reports it once, so the sender UI never
+    // keeps showing a connected/live transfer after the friend left.
+    let peer_end = crate::net_transfer::share_code::PeerDisconnectGuard::new(
+        on_status, cancel, peer_reset,
+    );
 
     while let Ok(paths) = batch_rx.try_recv() {
         if !paths.is_empty() {
@@ -334,6 +340,7 @@ pub fn serve_v3_encrypted_peer(
     let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
     loop {
         if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
+            peer_end.mark_local_stop();
             let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
             let _ = codec.write_frame(stream, EncryptedFrameKind::Control, b"CLOSE");
             let _ = stream.shutdown(Shutdown::Both);
@@ -341,6 +348,7 @@ pub fn serve_v3_encrypted_peer(
         }
         if pending.is_none() {
             if watchdog.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
+                peer_end.mark_local_stop();
                 let _ = codec.write_frame(stream, EncryptedFrameKind::Control, b"CLOSE");
                 let _ = stream.shutdown(Shutdown::Both);
                 cancel.store(true, Ordering::SeqCst);
@@ -593,9 +601,16 @@ pub fn serve_v3_encrypted_peer(
         watchdog.set_transfer_active(false);
         let _ = stream.shutdown(Shutdown::Both);
         match failure {
-            None => on_status(ShareCodeEvent::SenderBatchDone {
-                bytes: grand_total_bytes,
-            }),
+            None => {
+                // The batch completed: closing the connection afterwards is not a disconnect.
+                peer_end.mark_batch_finished();
+                on_status(ShareCodeEvent::SenderBatchDone {
+                    bytes: grand_total_bytes,
+                })
+            }
+            // A failed batch does not suppress the guard: when the remote vanished mid-transfer
+            // `SenderBatchFailed` is followed by `SenderPeerDisconnected`, so the UI can drop the
+            // frozen live panel and report the disconnect.
             Some(detail) => on_status(ShareCodeEvent::SenderBatchFailed { detail }),
         }
         if let Ok(mut guard) = state.lock() {

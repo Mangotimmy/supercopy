@@ -181,6 +181,8 @@ unsafe fn set_text(control: HWND, text: &str) {
 }
 
 fn main() {
+    // Release the thread-local D2D control cache before process exit (TLS-destructor DXGI fault).
+    let _d2d_state_guard = supercopy::ui::dark_controls::ThreadD2dStateGuard;
     supercopy::ui::ffi_safety::install_standalone_panic_hook("keygen");
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {

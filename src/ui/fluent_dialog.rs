@@ -1094,6 +1094,25 @@ pub fn apply_fluent_window_chrome(hwnd: HWND, is_dark: bool) {
     }
 }
 
+/// Posts `WM_CLOSE` to the currently active shared Fluent modal host, if one exists.
+///
+/// Returns `true` when a modal window was found and the close was posted. Safe to call from a
+/// worker thread (used by the UI self-test to close a modal it just opened, and as a shutdown
+/// safety valve so a stray host window can never outlive the main loop).
+pub fn post_close_to_active_modal() -> bool {
+    let class_wide = to_wide(MODAL_HOST_CLASS_NAME);
+    // SAFETY: the class name buffer is NUL-terminated and live for the call.
+    let hwnd = unsafe { FindWindowW(PCWSTR::from_raw(class_wide.as_ptr()), None) };
+    match hwnd {
+        Ok(modal) if !modal.is_invalid() => {
+            // SAFETY: `modal` is a live window handle returned by FindWindowW.
+            let posted = unsafe { PostMessageW(modal, WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+            posted
+        }
+        _ => false,
+    }
+}
+
 /// Runs a modal dialog on the single shared `SuperCopyFluentModalHost` window class.
 ///
 /// The caller supplies a `handler` closure for custom messages (`WM_COMMAND`, `WM_DRAWITEM`,
@@ -1323,14 +1342,23 @@ pub fn run_fluent_modal_ex<FInit, FMsg>(
             }
             break;
         }
-        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+        // The modal loop pulls from the whole thread queue, so most messages belong to the owner
+        // (main) window. Only hand messages that actually target this dialog or one of its children
+        // to the dialog manager: `IsDialogMessageW` is not meant to translate foreign messages and
+        // USER32's dialog navigation can fault when it is asked to (0xC000041D in a wndproc
+        // callback). ESC likewise only closes the dialog when the dialog has the key.
+        let owns_message = msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd) }.as_bool();
+        if owns_message
+            && msg.message == WM_KEYDOWN
+            && msg.wParam.0 == VK_ESCAPE.0 as usize
+        {
             unsafe {
                 let _ = DestroyWindow(dlg);
             }
             break;
         }
         unsafe {
-            if !IsDialogMessageW(dlg, &msg).as_bool() {
+            if !owns_message || !IsDialogMessageW(dlg, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }

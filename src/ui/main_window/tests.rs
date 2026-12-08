@@ -367,3 +367,55 @@ fn cli_settings_and_settings_page_flags_parse_correctly() {
     assert_eq!(opts2.initial_tab, Some(TAB_SETTINGS));
     assert_eq!(opts2.initial_settings_page, None);
 }
+
+#[test]
+fn p2p_received_summary_merges_lan_and_wan_completions_without_duplicates() {
+    let dir = std::path::PathBuf::from(r"C:\recv");
+    let mut pending = None;
+    // LAN completion.
+    merge_pending_received(
+        &mut pending,
+        dir.clone(),
+        vec![dir.join("a.bin"), dir.join("b.bin")],
+        true,
+    );
+    // A WAN batch finishes before the window is shown: paths join, duplicates are ignored
+    // case-insensitively, and the merged summary is no longer "fully verified".
+    merge_pending_received(
+        &mut pending,
+        dir.clone(),
+        vec![dir.join("B.BIN"), dir.join("c.bin")],
+        false,
+    );
+    let (pending_dir, items, verified) = pending.expect("one pending summary");
+    assert_eq!(pending_dir, dir);
+    assert_eq!(items.len(), 3, "duplicate path merged twice: {items:?}");
+    assert!(!verified);
+}
+
+#[test]
+fn stopped_p2p_session_drops_a_queued_received_summary() {
+    let mut ws = LanWorkspaceState::new();
+    ws.pending_received_dialog = Some((
+        std::path::PathBuf::from(r"C:\recv"),
+        vec![std::path::PathBuf::from(r"C:\recv\a.bin")],
+        true,
+    ));
+    ws.reset_stopped("stopped".to_string());
+    assert!(
+        ws.pending_received_dialog.is_none(),
+        "a cancelled session must not pop a stale received-files summary"
+    );
+}
+
+#[test]
+fn peer_disconnected_event_renders_a_translated_status() {
+    let text = share_event_text(
+        &crate::net_transfer::share_code::ShareCodeEvent::SenderPeerDisconnected,
+    );
+    assert!(!text.is_empty());
+    assert_ne!(
+        text, "share.status.peer_disconnected",
+        "the disconnect status must be translated, not a raw i18n key"
+    );
+}

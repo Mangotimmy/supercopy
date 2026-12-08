@@ -610,6 +610,53 @@ where
     })
 }
 
+/// Releases this thread's cached Direct2D / DirectWrite objects **before** the process exits.
+///
+/// The cache lives in `thread_local!`, so without this the Rust TLS destructor releases the
+/// `ID2D1DCRenderTarget` / factory during process teardown. That release re-enters DXGI after the
+/// graphics stack is already going away and raises an unhandled exception inside the TLS
+/// destructor (`0xC000041D`/`0x87A` from `KERNELBASE!RaiseException`), killing the process on exit
+/// as soon as any Fluent dialog painted one owner-drawn control.
+///
+/// The UI thread calls this from `main_window::run` after `MainWindow::shutdown`, while D2D/DXGI
+/// are still fully loaded, so the TLS destructor later finds an empty cache. Safe to call more than
+/// once and from any thread.
+pub fn release_thread_d2d_state() {
+    D2D_UI_PAINTER.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            // Render target first (it references the factory), then the factories.
+            state.dc_rt = None;
+            state.write_factory = None;
+            state.factory = None;
+            state.rt_mode = None;
+        }
+    });
+    D2D_TEXT_FORMAT_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.clear();
+        }
+    });
+}
+
+/// RAII guard that releases the thread-local Direct2D/DirectWrite cache when the GUI entry point
+/// returns (or unwinds), before Rust's TLS destructors run at process exit.
+///
+/// Hold one for the whole lifetime of a GUI entry point (`main_window::run`, `setup::main`,
+/// `keygen::main`). See [`release_thread_d2d_state`] for the fault this prevents.
+pub struct ThreadD2dStateGuard;
+
+impl Default for ThreadD2dStateGuard {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl Drop for ThreadD2dStateGuard {
+    fn drop(&mut self) {
+        release_thread_d2d_state();
+    }
+}
+
 /// Draws an anti-aliased Direct2D rounded rectangle with optional border into `rt`.
 ///
 /// # Safety
@@ -976,4 +1023,54 @@ pub fn show_modal_backdrop(parent: HWND, is_dark: bool) -> ModalBackdrop {
     }
     let _ = CW_USEDEFAULT;
     ModalBackdrop { hwnd }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+
+    /// Regression: the cached D2D/Write objects must be released explicitly (before process exit),
+    /// not left for the thread-local destructor, which faults inside DXGI during teardown.
+    #[test]
+    fn release_thread_d2d_state_clears_the_cache_and_is_idempotent() {
+        let screen = unsafe { GetDC(HWND::default()) };
+        let mem = unsafe { CreateCompatibleDC(screen) };
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        let painted = with_d2d_dc(mem, &rect, |_rt, _wf| {});
+        if painted {
+            D2D_UI_PAINTER.with(|cell| {
+                let state = cell.borrow();
+                assert!(
+                    state.dc_rt.is_some(),
+                    "a successful DC paint must cache the render target"
+                );
+            });
+        }
+        release_thread_d2d_state();
+        // Calling it again must be harmless (shutdown paths may run it twice).
+        release_thread_d2d_state();
+        D2D_UI_PAINTER.with(|cell| {
+            let state = cell.borrow();
+            assert!(state.dc_rt.is_none(), "render target must be released explicitly");
+            assert!(state.factory.is_none(), "D2D factory must be released explicitly");
+            assert!(
+                state.write_factory.is_none(),
+                "DirectWrite factory must be released explicitly"
+            );
+        });
+        D2D_TEXT_FORMAT_CACHE.with(|cell| {
+            assert!(cell.borrow().is_empty(), "text format cache must be cleared");
+        });
+        unsafe {
+            let _ = DeleteDC(mem);
+            let _ = ReleaseDC(HWND::default(), screen);
+        }
+    }
 }

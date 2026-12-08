@@ -1088,3 +1088,122 @@ fn v3_bidirectional_clipboard_portal_syncs_text_and_lossless_png() {
     let _ = recv_thread.join();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Polls the sender's event log until an event at/after `from` matches `predicate`.
+fn wait_for_sender_event(
+    events: &Arc<Mutex<Vec<ShareCodeEvent>>>,
+    from: usize,
+    predicate: impl Fn(&ShareCodeEvent) -> bool,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(from)
+            .any(|event| predicate(event))
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Regression: when the receiving side presses "Stop receiving", the sending side must report the
+/// disconnect so its UI leaves the connected/live-transfer state (it used to keep the red stop
+/// state forever), and the same share code must stay reusable for a reconnect.
+#[test]
+fn v3_sender_reports_peer_disconnect_and_keeps_the_code_reusable() {
+    use supercopy::net_transfer::share_code::{
+        receive_via_share_code_persistent, start_persistent_share_sender_v3,
+    };
+
+    let base = test_scratch_dir("v3_peer_disconnect");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let events: Arc<Mutex<Vec<ShareCodeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_bg = Arc::clone(&events);
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        LanTransferConfig::default(),
+        move |event| events_bg.lock().unwrap().push(event),
+    )
+    .expect("start v3 sender");
+    let code = sender.share_code();
+
+    let connect_receiver = |cancel: Arc<AtomicBool>, code: String| {
+        let dst = dst_dir.clone();
+        std::thread::spawn(move || {
+            let _ = receive_via_share_code_persistent(
+                &code,
+                &dst,
+                LanTransferConfig::default(),
+                cancel,
+                |_| {},
+            );
+        })
+    };
+
+    // 1. A friend connects.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let first = connect_receiver(Arc::clone(&cancel), code.clone());
+    assert!(
+        wait_for_sender_event(
+            &events,
+            0,
+            |event| matches!(event, ShareCodeEvent::SenderPeerConnected { .. }),
+            Duration::from_secs(10)
+        ),
+        "sender never reported the first peer: {:?}",
+        events.lock().unwrap()
+    );
+
+    // 2. The friend presses "Stop receiving".
+    cancel.store(true, Ordering::SeqCst);
+    let _ = first.join();
+
+    // 3. The host must report the disconnect (the UI clears the live panel and says so).
+    assert!(
+        wait_for_sender_event(
+            &events,
+            0,
+            |event| matches!(event, ShareCodeEvent::SenderPeerDisconnected),
+            Duration::from_secs(10)
+        ),
+        "sender never reported SenderPeerDisconnected: {:?}",
+        events.lock().unwrap()
+    );
+
+    // 4. Hosting continues: the same code still serves a reconnecting friend.
+    let from = events.lock().unwrap().len();
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let second = connect_receiver(Arc::clone(&cancel2), code.clone());
+    assert!(
+        wait_for_sender_event(
+            &events,
+            from,
+            |event| matches!(event, ShareCodeEvent::SenderPeerConnected { .. }),
+            Duration::from_secs(10)
+        ),
+        "the same share code was not reusable after the disconnect: {:?}",
+        events.lock().unwrap()
+    );
+    cancel2.store(true, Ordering::SeqCst);
+    let _ = second.join();
+
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}

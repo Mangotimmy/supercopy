@@ -381,8 +381,10 @@ fn m1_modified_name_same_dir_copies_with_unique_name() {
 
 #[test]
 fn m2_m3_m4_filter_rename_conflict_and_extended_volume_root() {
-    // M2: nested dir under excluded folder + Unicode '?' wildcard
-    let filter = FileFilter::default();
+    // M2: nested dir under excluded folder + Unicode '?' wildcard.
+    // `FileFilter::default()` intentionally copies every folder (see its contract test in
+    // `src/core/filter.rs`); folder exclusions are the opt-in developer preset's job.
+    let filter = FileFilter::developer_preset();
     let nested_git_dir = JobItem {
         id: 1,
         source: r"C:\Proj\.git\objects\pack".to_owned(),

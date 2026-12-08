@@ -3078,6 +3078,17 @@ const FLUENT_TEXTS: &[FluentText] = &[
         ],
     },
     FluentText {
+        key: "share.status.peer_disconnected",
+        text: [
+            "Your friend disconnected — still sharing. Ask them to re-enter the code.",
+            "朋友已斷線，仍繼續分享。請朋友重新輸入分享碼。",
+            "朋友已斷線，仍繼續分享。請朋友重新輸入分享碼。",
+            "朋友已断开连接，仍在分享。请朋友重新输入分享码。",
+            "友人が切断されました — 共有は継続中。もう一度共有コードを入力してもらってください。",
+            "Freund getrennt – Freigabe läuft weiter. Bitte den Code erneut eingeben lassen.",
+        ],
+    },
+    FluentText {
         key: "mount.dialog.subtitle",
         text: [
             "Connect to FTP, FTPS, SFTP, WebDAV, NFS, or SMB/UNC network shares.",

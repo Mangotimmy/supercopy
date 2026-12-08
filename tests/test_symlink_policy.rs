@@ -100,7 +100,19 @@ fn skip_policy_ignores_directory_links_and_never_traverses_them() {
 
     let (items, issues) = scan(&source, &dest, JobKind::Copy, SymlinkPolicy::Skip);
 
-    assert!(issues.is_empty(), "Skip must not report scan issues: {issues:?}");
+    // Skip never traverses or copies link content, but the scanner records each skipped
+    // link/junction in `issues` (see `scan_directory_with_policy` in `src/core/path_utils.rs`).
+    assert_eq!(
+        issues.len(),
+        2,
+        "Skip must report exactly the two skipped links: {issues:?}"
+    );
+    assert!(
+        issues
+            .iter()
+            .all(|issue| issue.contains("SymlinkPolicy::Skip")),
+        "skipped-link issues must name the policy: {issues:?}"
+    );
     assert_eq!(
         items.len(),
         1,
