@@ -18,7 +18,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
@@ -155,6 +155,8 @@ pub enum FluentModalKind {
     None,
     ShareCodeShow,
     ShareCodeEnter,
+    /// A share code was detected on the clipboard; ask before connecting.
+    ShareCodeDetected,
     SpeedLimit,
     About,
     LanIncomingOffer,
@@ -294,6 +296,9 @@ pub struct UiModel {
     pub loading_angle: f32,
     /// `0` = Transfers, `1` = History.
     pub sidebar_tab: u8,
+    /// Jobs page rows + selected row.
+    pub jobs: Vec<JobRowModel>,
+    pub jobs_selected: usize,
     /// Live text of the search box.
     pub search_query: String,
     pub search_open: bool,
@@ -405,6 +410,10 @@ pub struct UiModel {
     pub modal_share_status: String,
     pub modal_share_copied: bool,
     pub modal_share_qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    /// Browser URL encoded in the QR (empty when no browser-reachable URL exists).
+    pub modal_share_url: String,
+    /// `true` when that URL only works from the same LAN/VPN.
+    pub modal_share_url_private: bool,
     pub modal_share_skip_cache: bool,
     pub modal_share_clipboard_sync: bool,
     pub modal_input_text: String,
@@ -445,6 +454,10 @@ pub struct UiModel {
     pub history_removing_rows: Vec<RemovingRowAnim>,
     /// When true, renders the live Developer Mode HUD (API, render target, compute, DPI, frame ms).
     pub developer_mode: bool,
+    /// App-drawn glass transparency (translucent sidebar/top bar + soft backdrop).
+    pub window_glass: bool,
+    /// Liquid-glass intensity 0..1 (blur, tint, rim light).
+    pub glass_strength: f32,
     /// Optional user-dragged top-left DIP position for the Developer Mode HUD.
     pub hud_pos: Option<(f32, f32)>,
     /// True when the indented `└ New Transfer` sub-item is expanded under Transfers.
@@ -614,6 +627,15 @@ pub enum LanRightTab {
     #[default]
     Send,
     Receive,
+}
+
+/// One row of the Jobs page (name, what it copies, schedule state).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobRowModel {
+    pub name: String,
+    pub detail: String,
+    pub schedule: String,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -803,6 +825,7 @@ impl Default for UiModel {
         Self {
             destination: String::new(),
             selection_text: String::new(),
+            glass_strength: 0.55,
             status_text: String::new(),
             speed_text: String::new(),
             eta_text: String::new(),
@@ -861,6 +884,8 @@ impl Default for UiModel {
             is_loading: false,
             loading_angle: 0.0,
             sidebar_tab: 0,
+            jobs: Vec::new(),
+            jobs_selected: 0,
             search_query: String::new(),
             search_open: false,
             search_selected: 0,
@@ -949,6 +974,8 @@ impl Default for UiModel {
             modal_share_status: String::new(),
             modal_share_copied: false,
             modal_share_qr: None,
+            modal_share_url: String::new(),
+            modal_share_url_private: false,
             modal_share_skip_cache: false,
             modal_share_clipboard_sync: false,
             modal_input_text: String::new(),
@@ -979,6 +1006,7 @@ impl Default for UiModel {
             completion_flash_t: 0.0,
             history_removing_rows: Vec::new(),
             developer_mode: false,
+            window_glass: false,
             hud_pos: None,
             sidebar_transfers_sub_visible: false,
             sidebar_lan_sub_label: String::new(),
@@ -1007,6 +1035,14 @@ enum FontRole {
     Percent,
     PageTitle,
     Subtitle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    /// Keep the requested role, stepping down the type scale until the label fits the box.
+    Shrink,
+    /// Wrap at word boundaries (body text/hints); the caller must reserve the height.
+    Wrap,
 }
 
 /// Horizontal text alignment of the renderer cache (port of `Renderer::TextAlign`).
@@ -1454,6 +1490,14 @@ pub struct Renderer {
     /// translated to [`Layout::composer_sheet`] while drawing). `None` when the composer is closed.
     composer_layout: Option<Layout>,
     shell_icons: std::cell::RefCell<crate::ui::shell_icons::ShellIconCache>,
+    /// Optional custom background image path (Appearance setting; empty = none).
+    background_image_path: String,
+    /// Lazily decoded background bitmap (dropped/re-created with the render target).
+    background_bitmap: std::cell::RefCell<Option<ID2D1Bitmap>>,
+    /// Set after a decode failure so a bad path is not retried every frame.
+    background_failed: std::cell::Cell<bool>,
+    /// Cached Liquid Glass card material (settings page).
+    liquid_glass: crate::ui::liquid_glass::LiquidGlass,
 }
 
 impl Renderer {
@@ -1508,6 +1552,10 @@ impl Renderer {
             last_error: S_OK,
             composer_layout: None,
             shell_icons: std::cell::RefCell::new(crate::ui::shell_icons::ShellIconCache::new()),
+            background_image_path: String::new(),
+            background_bitmap: std::cell::RefCell::new(None),
+            background_failed: std::cell::Cell::new(false),
+            liquid_glass: crate::ui::liquid_glass::LiquidGlass::default(),
         }
     }
 
@@ -2036,6 +2084,10 @@ impl Renderer {
         self.shell_icons.borrow_mut().clear();
         self.gpu_cache.borrow_mut().clear();
         self.text_layouts.borrow_mut().clear();
+        // The background bitmap belongs to the old device: drop it so it is re-decoded lazily.
+        *self.background_bitmap.borrow_mut() = None;
+        self.background_failed.set(false);
+        self.liquid_glass.invalidate();
         self.d2d_backend = None;
         self.render_target = None;
         self.dc_target = None;
@@ -2169,6 +2221,111 @@ impl Renderer {
     /// Clears the sticky error state.
     pub fn clear_error(&mut self) {
         self.last_error = S_OK;
+    }
+
+    /// Sets (or clears) the custom window background image and drops the cached bitmap.
+    pub fn set_background_image(&mut self, path: &str) {
+        let path = path.trim();
+        if self.background_image_path == path {
+            return;
+        }
+        self.background_image_path = path.to_string();
+        *self.background_bitmap.borrow_mut() = None;
+        self.background_failed.set(false);
+        self.liquid_glass.invalidate();
+    }
+
+    /// Lazily decodes the background image for the current render target (once per device/path).
+    fn ensure_background_bitmap(&self) {
+        if self.background_image_path.is_empty() || self.background_failed.get() {
+            return;
+        }
+        if self.background_bitmap.borrow().is_some() {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        match crate::ui::background::load_bitmap(target, &self.background_image_path) {
+            Ok(bitmap) => *self.background_bitmap.borrow_mut() = Some(bitmap),
+            Err(err) => {
+                self.background_failed.set(true);
+                crate::platform::console::log_event(
+                    "UI",
+                    &format!("background image unavailable: {err}"),
+                );
+            }
+        }
+    }
+
+    /// Draws the custom background image or the glass gradient. Returns `false` when neither is
+    /// configured, so the caller keeps the plain opaque canvas.
+    fn draw_window_backdrop(&self, client: D2D_RECT_F, glass: bool) -> bool {
+        let width = theme::width(client);
+        let height = theme::height(client);
+        self.ensure_background_bitmap();
+        let bitmap = self.background_bitmap.borrow().clone();
+        if let (Some(bitmap), Some(target)) = (bitmap.as_ref(), self.target.as_ref()) {
+            let size = unsafe { bitmap.GetSize() };
+            {
+                let (x, y, w, h) = crate::ui::background::cover_rect(
+                    size.width,
+                    size.height,
+                    width,
+                    height,
+                );
+                let dest = theme::rect(
+                    client.left + x,
+                    client.top + y,
+                    client.left + x + w,
+                    client.top + y + h,
+                );
+                unsafe {
+                    let _ = target.DrawBitmap(
+                        bitmap,
+                        Some(&dest),
+                        0.92,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+                // Themed scrim keeps every label readable over a photo.
+                let canvas_rgb = self.palette_colors[self.active_palette].colors
+                    [theme::token_index(ColorToken::Canvas)]
+                .rgb;
+                let alpha = if glass { 0.52 } else { 0.82 };
+                if let Some(brush) = self.overlay_brush(canvas_rgb, alpha) {
+                    unsafe { target.FillRectangle(&client, &brush) };
+                }
+                return true;
+            }
+        }
+        if glass {
+            self.fill_rect(client, ColorToken::Canvas);
+            let accent_rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::Accent)]
+            .rgb;
+            let accent2_rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::AccentSubtle)]
+            .rgb;
+            let radius = width.max(height) * 0.8;
+            self.fill_radial_bloom(
+                client.right - 90.0,
+                client.top + 60.0,
+                radius,
+                accent_rgb,
+                0.18,
+            );
+            self.fill_radial_bloom(
+                client.left + 40.0,
+                client.bottom - 60.0,
+                radius,
+                accent2_rgb,
+                0.20,
+            );
+            return true;
+        }
+        false
     }
 
     pub fn set_custom_font(&mut self, font_family: &str, size_dip: u32) {
@@ -4402,6 +4559,18 @@ impl Renderer {
         if theme::is_empty(rect) {
             return;
         }
+        // Liquid Glass settings cards: the registered card rect uses the cached blurred backdrop
+        // plus tint/rim instead of an opaque surface fill.
+        if matches!(
+            token,
+            ColorToken::Surface | ColorToken::SurfaceHover | ColorToken::SurfaceSunken
+        ) {
+            if let Some(target) = self.target.as_ref() {
+                if self.liquid_glass.draw_card(target, rect, self.dpi) {
+                    return;
+                }
+            }
+        }
         let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush(token)) else {
             return;
         };
@@ -4607,6 +4776,95 @@ impl Renderer {
         }
     }
 
+    /// Measures `text` with the DirectWrite format for `role` (single line, unlimited width).
+    ///
+    /// Reuses the bounded [`crate::ui::d2d_backend::TextLayoutCache`] so repeated labels (share
+    /// code, peer names, buttons) are measured once per font/device generation.
+    fn measure_label_width(&self, text: &str, role: FontRole) -> Option<f32> {
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        let factory = self.write_factory.as_ref()?;
+        let format = self.format(role, TextAlign::Leading)?;
+        let wide = to_wide(text);
+        let key = crate::ui::d2d_backend::TextLayoutKey {
+            text: text.to_owned(),
+            role: role as u8,
+            align: TextAlign::Leading as u8,
+            ellipsis: false,
+            tabular: false,
+            max_w_q: 16384,
+            max_h_q: 16384,
+        };
+        let cached = self.text_layouts.borrow().get(&key);
+        let layout = if let Some(hit) = cached {
+            hit
+        } else {
+            // SAFETY: the factory and text format are alive; the size is in DIPs.
+            let built = unsafe { factory.CreateTextLayout(&wide, format, 8192.0, 8192.0).ok()? };
+            self.text_layouts.borrow_mut().insert(key, built.clone());
+            built
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: the layout is alive and the out-parameter is a valid local.
+        unsafe { layout.GetMetrics(&mut metrics).ok()? };
+        Some(metrics.widthIncludingTrailingWhitespace)
+    }
+
+    /// Next smaller role in the type scale, used by [`Self::draw_string_fit`] instead of clipping.
+    fn next_smaller_role(role: FontRole) -> Option<FontRole> {
+        match role {
+            FontRole::Display => Some(FontRole::Title),
+            FontRole::Hero => Some(FontRole::Title),
+            FontRole::Title => Some(FontRole::PageTitle),
+            FontRole::PageTitle => Some(FontRole::Subtitle),
+            FontRole::Subtitle => Some(FontRole::BodyStrong),
+            FontRole::BodyStrong => Some(FontRole::Body),
+            FontRole::Body | FontRole::BodyWrap => Some(FontRole::CaptionStrong),
+            FontRole::CaptionStrong => Some(FontRole::Caption),
+            FontRole::Caption => Some(FontRole::Micro),
+            FontRole::Micro | FontRole::Percent => None,
+        }
+    }
+
+    /// Draws a label without ever hard-clipping it mid-glyph.
+    ///
+    /// `Shrink` keeps the largest role from the requested one downwards that fits `rect`; if even
+    /// the smallest role overflows, the last role is drawn with character trimming (ellipsis).
+    /// `Wrap` wraps at word boundaries and clips only whole trailing lines (use for hints/bodies,
+    /// with enough reserved height).
+    fn draw_string_fit(
+        &self,
+        text: &str,
+        role: FontRole,
+        align: TextAlign,
+        rect: D2D_RECT_F,
+        token: ColorToken,
+        mode: FitMode,
+    ) {
+        if text.is_empty() || theme::is_empty(rect) {
+            return;
+        }
+        if mode == FitMode::Wrap {
+            self.draw_string(text, FontRole::BodyWrap, align, rect, token, true, false);
+            return;
+        }
+        let available = theme::width(rect);
+        let mut chosen = role;
+        loop {
+            match self.measure_label_width(text, chosen) {
+                Some(width) if width <= available || Self::next_smaller_role(chosen).is_none() => {
+                    break;
+                }
+                _ => match Self::next_smaller_role(chosen) {
+                    Some(smaller) => chosen = smaller,
+                    None => break,
+                },
+            }
+        }
+        self.draw_string(text, chosen, align, rect, token, true, false);
+    }
+
     /// Port of `Renderer::DrawFocusRing`: 2-DIP focusOuter outside the control plus a 1-DIP
     /// focusInner (contract 3). High contrast uses a single 2-DIP highlight ring (contract 5.4).
     fn draw_focus_ring(&self, rect: D2D_RECT_F, radius: f32) {
@@ -4688,14 +4946,13 @@ impl Renderer {
             } else {
                 theme::SPACE_2
             };
-            self.draw_string(
+            self.draw_string_fit(
                 label,
                 FontRole::BodyStrong,
                 TextAlign::Center,
                 theme::rect(rect.left + inset, rect.top, rect.right - inset, rect.bottom),
                 text_token,
-                false,
-                false,
+                FitMode::Shrink,
             );
         }
         if focused && enabled {
@@ -5066,6 +5323,29 @@ impl Renderer {
         );
     }
 
+    /// Two overlapping rounded rectangles: the Fluent "copy" affordance drawn inside the share
+    /// code box (clicking the box copies, so no extra footer button is needed).
+    fn draw_copy_glyph(&self, rect: D2D_RECT_F, token: ColorToken) {
+        if theme::is_empty(rect) || self.brush(token).is_none() {
+            return;
+        }
+        let back = theme::rect(
+            rect.left + 3.0,
+            rect.top + 1.0,
+            rect.right - 1.0,
+            rect.bottom - 3.0,
+        );
+        self.stroke_round_rect(back, 2.0, token, 1.2);
+        let front = theme::rect(
+            rect.left + 1.0,
+            rect.top + 4.0,
+            rect.right - 3.0,
+            rect.bottom - 1.0,
+        );
+        self.fill_round_rect(front, 2.0, ColorToken::SurfaceSunken);
+        self.stroke_round_rect(front, 2.0, token, 1.2);
+    }
+
     /// Port of `Renderer::DrawFileGlyph`: 12x12 vector page with a folded corner.
     fn draw_file_glyph(&self, rect: D2D_RECT_F, token: ColorToken) {
         let Some(brush) = self.brush(token) else {
@@ -5116,16 +5396,18 @@ impl Renderer {
             .as_ref()
             .map(|b| b.uses_composition_alpha)
             .unwrap_or(false);
-        if uses_mica {
-            // Keep content area crisp while letting Win11 Mica bleed softly through the sidebar & top bar.
-            let canvas_rgb = self.palette_colors[self.active_palette].colors
-                [theme::token_index(ColorToken::Canvas)]
-            .rgb;
-            if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(canvas_rgb, 0.88)) {
-                unsafe { target.FillRectangle(&layout.client, &br) };
+        if !self.draw_window_backdrop(layout.client, model.window_glass) {
+            if uses_mica {
+                // Keep content area crisp while letting Win11 Mica bleed softly through the sidebar & top bar.
+                let canvas_rgb = self.palette_colors[self.active_palette].colors
+                    [theme::token_index(ColorToken::Canvas)]
+                .rgb;
+                if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(canvas_rgb, 0.88)) {
+                    unsafe { target.FillRectangle(&layout.client, &br) };
+                }
+            } else {
+                self.fill_rect(layout.client, ColorToken::Canvas);
             }
-        } else {
-            self.fill_rect(layout.client, ColorToken::Canvas);
         }
         if model.sidebar_tab != 2 {
             self.draw_fluent_sidebar(layout, model);
@@ -5156,6 +5438,10 @@ impl Renderer {
                 self.draw_fluent_remote_sites(layout, model);
             } else if model.sidebar_tab == 5 {
                 self.draw_fluent_lan_transfer(layout, model);
+            } else if model.sidebar_tab == 6 {
+                self.draw_fluent_home(layout, model);
+            } else if model.sidebar_tab == 7 {
+                self.draw_fluent_jobs(layout, model);
             } else {
                 self.draw_fluent_transfers(layout, model);
             }
@@ -5165,7 +5451,7 @@ impl Renderer {
             self.draw_fluent_console_drawer(layout, model);
         }
         self.draw_fluent_top_bar(layout, model);
-        if model.sidebar_tab != 2 {
+        if model.sidebar_tab != 2 && model.sidebar_tab != 6 && model.sidebar_tab != 7 {
             self.draw_fluent_footer(layout, model);
         }
         if model.search_open && model.sidebar_tab != 2 {
@@ -5349,6 +5635,27 @@ impl Renderer {
 
         // Scrollable Content Viewport (Pure GPU Direct2D)
         {
+            // Liquid Glass: the cached blurred backdrop is painted once inside the content
+            // column, then every visible card receives a tint + specular rim in `fill_round_rect`.
+            let glass_cards: Vec<D2D_RECT_F> = sv
+                .rows
+                .iter()
+                .filter(|row| !matches!(row.kind, SettingRowKind::Section(_)))
+                .map(|row| row.card_rect)
+                .collect();
+            let _glass_frame = self.liquid_glass.frame(
+                model.window_glass,
+                model.glass_strength,
+                &self.background_image_path,
+                glass_cards,
+            );
+            if model.window_glass
+                && model.glass_strength > 0.01
+                && !self.background_image_path.trim().is_empty()
+            {
+                let _backdrop_clip = AxisClip::new(target, sv.content_viewport);
+                self.liquid_glass.draw_backdrop(target, self.dpi);
+            }
             let _vp_clip = AxisClip::new(target, sv.content_viewport);
             let enter_dy = if model.reduced_motion || sv.page_enter_t >= 0.999 {
                 0.0
@@ -5537,6 +5844,123 @@ impl Renderer {
                             } else {
                                 ColorToken::TextSecondary
                             },
+                        );
+                    }
+                    SettingRowKind::Slider {
+                        id,
+                        label,
+                        desc,
+                        value,
+                    } => {
+                        let hovered = sv.hovered_id == Some(*id);
+                        let focused = sv.focus_visible && sv.focused_id == Some(*id);
+                        self.fill_round_rect(
+                            row.card_rect,
+                            theme::RADIUS_MD,
+                            if hovered {
+                                ColorToken::SurfaceHover
+                            } else {
+                                ColorToken::Surface
+                            },
+                        );
+                        self.stroke_round_rect(
+                            row.card_rect,
+                            theme::RADIUS_MD,
+                            if focused {
+                                ColorToken::Accent
+                            } else {
+                                ColorToken::BorderSubtle
+                            },
+                            if focused { 1.5 } else { 1.0 },
+                        );
+                        if hovered {
+                            self.draw_fluent_reveal_glow(row.card_rect, theme::RADIUS_MD, model, 0.14);
+                        }
+                        let text_r = (row.control_rect.left - 12.0).max(row.card_rect.left + 60.0);
+                        self.draw_string(
+                            label,
+                            FontRole::BodyStrong,
+                            TextAlign::Leading,
+                            theme::rect(
+                                row.card_rect.left + 16.0,
+                                row.card_rect.top + 10.0,
+                                text_r,
+                                row.card_rect.top + 32.0,
+                            ),
+                            ColorToken::TextPrimary,
+                            true,
+                            false,
+                        );
+                        if !desc.is_empty() {
+                            self.draw_string(
+                                desc,
+                                FontRole::Caption,
+                                TextAlign::Leading,
+                                theme::rect(
+                                    row.card_rect.left + 16.0,
+                                    row.card_rect.top + 34.0,
+                                    text_r,
+                                    row.card_rect.bottom - 8.0,
+                                ),
+                                ColorToken::TextSecondary,
+                                true,
+                                false,
+                            );
+                        }
+                        let percent_w = 48.0f32;
+                        let cy = (row.control_rect.top + row.control_rect.bottom) * 0.5;
+                        let track = theme::rect(
+                            row.control_rect.left,
+                            cy - 3.0,
+                            (row.control_rect.right - percent_w).max(row.control_rect.left + 24.0),
+                            cy + 3.0,
+                        );
+                        self.fill_round_rect(track, 3.0, ColorToken::BorderSubtle);
+                        let v = value.clamp(0.0, 1.0);
+                        let fill_w = theme::width(track) * v;
+                        if fill_w > 0.5 {
+                            self.fill_round_rect(
+                                theme::rect(track.left, track.top, track.left + fill_w, track.bottom),
+                                3.0,
+                                ColorToken::Accent,
+                            );
+                        }
+                        let knob_x = track.left + fill_w;
+                        let knob_d = 14.0f32;
+                        self.fill_round_rect(
+                            theme::rect(
+                                knob_x - knob_d * 0.5,
+                                cy - knob_d * 0.5,
+                                knob_x + knob_d * 0.5,
+                                cy + knob_d * 0.5,
+                            ),
+                            knob_d * 0.5,
+                            ColorToken::TextOnAccent,
+                        );
+                        self.stroke_round_rect(
+                            theme::rect(
+                                knob_x - knob_d * 0.5,
+                                cy - knob_d * 0.5,
+                                knob_x + knob_d * 0.5,
+                                cy + knob_d * 0.5,
+                            ),
+                            knob_d * 0.5,
+                            ColorToken::BorderControl,
+                            1.0,
+                        );
+                        self.draw_string(
+                            &format!("{}%", (v * 100.0).round() as i32),
+                            FontRole::Caption,
+                            TextAlign::Trailing,
+                            theme::rect(
+                                track.right + 8.0,
+                                row.control_rect.top,
+                                row.control_rect.right,
+                                row.control_rect.bottom,
+                            ),
+                            ColorToken::TextSecondary,
+                            false,
+                            false,
                         );
                     }
                     SettingRowKind::Dropdown {
@@ -7359,7 +7783,8 @@ impl Renderer {
             .d2d_backend
             .as_ref()
             .map(|b| b.uses_composition_alpha)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || model.window_glass;
         if let Some(target) = self.target.as_ref() {
             let needs_rebuild = {
                 let cache = self.gpu_cache.borrow();
@@ -7427,7 +7852,14 @@ impl Renderer {
             false,
         );
 
-        for (nav_idx, (rect, hit, label, active, icon_idx)) in [
+        for (_nav_idx, (rect, hit, label, active, icon_idx)) in [
+            (
+                layout.sidebar_nav_home,
+                UiHit::SidebarNavHome,
+                crate::ui::i18n::tf("fluent.nav.home"),
+                model.sidebar_tab == 6,
+                5usize,
+            ),
             (
                 layout.sidebar_nav_transfers,
                 UiHit::SidebarNavTransfers,
@@ -7455,6 +7887,13 @@ impl Renderer {
                 crate::ui::i18n::tf("fluent.nav.lan"),
                 model.sidebar_tab == 5,
                 4usize,
+            ),
+            (
+                layout.sidebar_nav_jobs,
+                UiHit::SidebarNavJobs,
+                crate::ui::i18n::tf("fluent.nav.jobs"),
+                model.sidebar_tab == 7,
+                6usize,
             ),
         ]
         .into_iter()
@@ -7496,7 +7935,8 @@ impl Renderer {
             };
             self.draw_fluent_nav_icon(icon_rc, icon_idx, icon_color);
 
-            let show_badge = nav_idx == 0 && (model.running || model.active_count > 0);
+            let show_badge = hit == UiHit::SidebarNavTransfers
+                && (model.running || model.active_count > 0);
             let text_right = if show_badge { rect.right - 36.0 } else { rect.right - 8.0 };
             self.draw_string(
                 label,
@@ -7893,6 +8333,283 @@ impl Renderer {
             );
             if self.is_focused(UiHit::SidebarSettings, model) {
                 self.draw_focus_ring(theme::inset(rect, 2.0), theme::RADIUS_SM);
+            }
+        }
+    }
+
+    /// "What would you like to do?" Home page: four large choice cards + a mount button.
+    fn draw_fluent_home(&self, layout: &Layout, model: &UiModel) {
+        use crate::ui::i18n::tf;
+        self.draw_string_fit(
+            tf("home.title"),
+            FontRole::PageTitle,
+            TextAlign::Leading,
+            theme::rect(
+                layout.content_title.left,
+                layout.content_title.top,
+                layout.content_subtitle.right,
+                layout.content_title.bottom,
+            ),
+            ColorToken::TextPrimary,
+            FitMode::Shrink,
+        );
+        self.draw_string(
+            tf("home.subtitle"),
+            FontRole::Body,
+            TextAlign::Leading,
+            layout.content_subtitle,
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        let cards = [
+            ("home.card.local_title", "home.card.local_desc", 0usize),
+            ("home.card.lan_title", "home.card.lan_desc", 4),
+            ("home.card.share_title", "home.card.share_desc", 3),
+            ("home.card.receive_title", "home.card.receive_desc", 1),
+        ];
+        for (index, card) in layout.home_cards.iter().enumerate() {
+            if theme::is_empty(*card) {
+                continue;
+            }
+            let hovered = model.hovered == UiHit::HomeCard(index as u8);
+            self.fill_round_rect(
+                *card,
+                theme::RADIUS_LG,
+                if hovered {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::Surface
+                },
+            );
+            self.stroke_round_rect(
+                *card,
+                theme::RADIUS_LG,
+                if hovered {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::BorderSubtle
+                },
+                1.0,
+            );
+            let icon_bg = theme::rect(
+                card.left + 16.0,
+                card.top + 16.0,
+                card.left + 44.0,
+                card.top + 44.0,
+            );
+            self.fill_round_rect(icon_bg, 14.0, ColorToken::AccentSubtle);
+            self.draw_fluent_nav_icon(
+                theme::rect(
+                    icon_bg.left + 6.0,
+                    icon_bg.top + 6.0,
+                    icon_bg.right - 6.0,
+                    icon_bg.bottom - 6.0,
+                ),
+                cards[index].2,
+                ColorToken::Accent,
+            );
+            self.draw_string_fit(
+                tf(cards[index].0),
+                FontRole::BodyStrong,
+                TextAlign::Leading,
+                theme::rect(
+                    card.left + 54.0,
+                    card.top + 14.0,
+                    card.right - 14.0,
+                    card.top + 38.0,
+                ),
+                ColorToken::TextPrimary,
+                FitMode::Shrink,
+            );
+            self.draw_string_fit(
+                tf(cards[index].1),
+                FontRole::Caption,
+                TextAlign::Leading,
+                theme::rect(
+                    card.left + 54.0,
+                    card.top + 40.0,
+                    card.right - 14.0,
+                    card.bottom - 10.0,
+                ),
+                ColorToken::TextSecondary,
+                FitMode::Wrap,
+            );
+        }
+        if !theme::is_empty(layout.home_receive_btn) {
+            self.draw_button(
+                layout.home_receive_btn,
+                tf("home.mount_btn"),
+                ButtonKind::Secondary,
+                self.state_for(UiHit::HomeReceive, true, model),
+                self.is_focused(UiHit::HomeReceive, model),
+                true,
+                false,
+            );
+        }
+    }
+
+    /// Job Management page: saved jobs, their schedule state, and Run/Edit/Delete actions.
+    fn draw_fluent_jobs(&self, layout: &Layout, model: &UiModel) {
+        use crate::ui::i18n::tf;
+        self.draw_string_fit(
+            tf("jobs.title"),
+            FontRole::PageTitle,
+            TextAlign::Leading,
+            theme::rect(
+                layout.content_title.left,
+                layout.content_title.top,
+                layout.content_subtitle.right,
+                layout.content_title.bottom,
+            ),
+            ColorToken::TextPrimary,
+            FitMode::Shrink,
+        );
+        self.draw_string(
+            tf("jobs.subtitle"),
+            FontRole::Body,
+            TextAlign::Leading,
+            layout.content_subtitle,
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        if !theme::is_empty(layout.jobs_list) {
+            self.fill_round_rect(layout.jobs_list, theme::RADIUS_LG, ColorToken::Surface);
+            self.stroke_round_rect(
+                layout.jobs_list,
+                theme::RADIUS_LG,
+                ColorToken::BorderSubtle,
+                1.0,
+            );
+            if model.jobs.is_empty() {
+                self.draw_string_fit(
+                    tf("jobs.empty"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    theme::rect(
+                        layout.jobs_list.left + 32.0,
+                        layout.jobs_list.top + 40.0,
+                        layout.jobs_list.right - 32.0,
+                        layout.jobs_list.top + 150.0,
+                    ),
+                    ColorToken::TextSecondary,
+                    FitMode::Wrap,
+                );
+            } else {
+                for (index, job) in model.jobs.iter().take(12).enumerate() {
+                    let top =
+                        layout.jobs_list.top + 8.0 + index as f32 * layout.jobs_row_height;
+                    // Never paint rows over the action buttons in a short window.
+                    if top + layout.jobs_row_height - 4.0 > layout.jobs_list.bottom - 6.0 {
+                        break;
+                    }
+                    let row = theme::rect(
+                        layout.jobs_list.left + 8.0,
+                        top,
+                        layout.jobs_list.right - 8.0,
+                        top + layout.jobs_row_height - 4.0,
+                    );
+                    let selected = index == model.jobs_selected;
+                    let hovered = model.hovered == UiHit::JobRow(index as u8);
+                    if selected || hovered {
+                        self.fill_round_rect(
+                            row,
+                            theme::RADIUS_SM,
+                            if selected {
+                                ColorToken::AccentSubtle
+                            } else {
+                                ColorToken::SurfaceHover
+                            },
+                        );
+                    }
+                    if selected {
+                        self.fill_round_rect(
+                            theme::rect(
+                                row.left + 2.0,
+                                row.top + 8.0,
+                                row.left + 5.0,
+                                row.bottom - 8.0,
+                            ),
+                            1.5,
+                            ColorToken::Accent,
+                        );
+                    }
+                    self.draw_string_fit(
+                        &job.name,
+                        FontRole::BodyStrong,
+                        TextAlign::Leading,
+                        theme::rect(row.left + 14.0, row.top + 5.0, row.right - 160.0, row.top + 24.0),
+                        ColorToken::TextPrimary,
+                        FitMode::Shrink,
+                    );
+                    self.draw_string(
+                        &job.detail,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(row.left + 14.0, row.top + 24.0, row.right - 160.0, row.top + 40.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        false,
+                    );
+                    self.draw_string(
+                        &job.schedule,
+                        FontRole::Caption,
+                        TextAlign::Trailing,
+                        theme::rect(row.right - 156.0, row.top + 5.0, row.right - 12.0, row.top + 24.0),
+                        if job.running {
+                            ColorToken::Success
+                        } else {
+                            ColorToken::TextSecondary
+                        },
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
+        let has_jobs = !model.jobs.is_empty();
+        for (rect, hit, key, kind, danger) in [
+            (
+                layout.jobs_new_btn,
+                UiHit::JobsNew,
+                "jobs.new",
+                ButtonKind::Primary,
+                false,
+            ),
+            (
+                layout.jobs_run_btn,
+                UiHit::JobsRun,
+                "jobs.run",
+                ButtonKind::Secondary,
+                false,
+            ),
+            (
+                layout.jobs_edit_btn,
+                UiHit::JobsEdit,
+                "jobs.edit",
+                ButtonKind::Secondary,
+                false,
+            ),
+            (
+                layout.jobs_delete_btn,
+                UiHit::JobsDelete,
+                "jobs.delete",
+                ButtonKind::Secondary,
+                true,
+            ),
+        ] {
+            if !theme::is_empty(rect) {
+                let enabled = has_jobs || hit == UiHit::JobsNew || hit == UiHit::JobsEdit;
+                self.draw_button(
+                    rect,
+                    tf(key),
+                    kind,
+                    self.state_for(hit, enabled, model),
+                    self.is_focused(hit, model),
+                    enabled,
+                    danger,
+                );
             }
         }
     }
@@ -12544,23 +13261,34 @@ impl Renderer {
             self.stroke_round_rect(halo, 6.0, ColorToken::Success, 1.4 + glow * 1.4);
         }
         self.draw_fluent_pc_picture(right_pc, true);
-        self.draw_string(
+        // Endpoint names use the full half-card width, not just the icon width: the shipped build
+        // clipped a long peer name to "5998629…".
+        let mid_x = (bounds.left + bounds.right) * 0.5;
+        self.draw_string_fit(
             left_name,
             FontRole::CaptionStrong,
             TextAlign::Center,
-            theme::rect(bounds.left + 4.0, left_pc.bottom + 1.0, bounds.left + 4.0 + pc_w + 16.0, left_pc.bottom + 16.0),
+            theme::rect(
+                bounds.left + 4.0,
+                left_pc.bottom + 1.0,
+                mid_x - 6.0,
+                left_pc.bottom + 17.0,
+            ),
             ColorToken::TextSecondary,
-            true,
-            true,
+            FitMode::Shrink,
         );
-        self.draw_string(
+        self.draw_string_fit(
             right_name,
             FontRole::CaptionStrong,
             TextAlign::Center,
-            theme::rect(bounds.right - 4.0 - pc_w - 16.0, right_pc.bottom + 1.0, bounds.right - 4.0, right_pc.bottom + 16.0),
+            theme::rect(
+                mid_x + 6.0,
+                right_pc.bottom + 1.0,
+                bounds.right - 4.0,
+                right_pc.bottom + 17.0,
+            ),
             ColorToken::TextSecondary,
-            true,
-            true,
+            FitMode::Shrink,
         );
 
         let start_x = left_pc.right + 5.0;
@@ -12710,6 +13438,20 @@ impl Renderer {
 
     /// Computes geometry for Windows 11 Fluent `ContentDialog` modal overlays.
     /// Returns `(card, primary_btn, secondary_btn, extra_btn, preset_rects)`.
+    /// Rect of the share-code box inside the Share Code dialog (click-to-copy hit region).
+    pub fn share_code_box_rect(client: D2D_RECT_F) -> D2D_RECT_F {
+        let (card, _, _, _, _) = Self::fluent_modal_rects(client, FluentModalKind::ShareCodeShow);
+        if theme::is_empty(card) {
+            return theme::EMPTY_RECT;
+        }
+        theme::rect(
+            card.left + 24.0,
+            card.top + 60.0,
+            card.right - 24.0 - 142.0,
+            card.top + 110.0,
+        )
+    }
+
     pub fn fluent_modal_rects(
         client: D2D_RECT_F,
         kind: FluentModalKind,
@@ -12717,8 +13459,11 @@ impl Renderer {
         let cw = (client.right - client.left).max(360.0);
         let _ch = (client.bottom - client.top).max(280.0);
         let (card_w, card_h) = match kind {
-            FluentModalKind::ShareCodeShow => (540.0f32.min(cw - 40.0), 328.0f32),
+            // Wider than the older 540 so the full share code and the browser QR/meta columns can
+            // coexist without truncating the code.
+            FluentModalKind::ShareCodeShow => (700.0f32.min(cw - 40.0), 328.0f32),
             FluentModalKind::ShareCodeEnter => (460.0f32.min(cw - 40.0), 232.0f32),
+            FluentModalKind::ShareCodeDetected => (470.0f32.min(cw - 40.0), 216.0f32),
             FluentModalKind::SpeedLimit => (456.0f32.min(cw - 40.0), 268.0f32),
             FluentModalKind::About => (500.0f32.min(cw - 40.0), 348.0f32),
             FluentModalKind::LanIncomingOffer => (560.0f32.min(cw - 40.0), 430.0f32),
@@ -12880,24 +13625,64 @@ impl Renderer {
                     false,
                     false,
                 );
-                let has_qr = model.modal_share_qr.is_some();
-                let qr_col_w = if has_qr { 126.0f32 } else { 0.0f32 };
+                // Browser QR column (always reserved so the code box/status never jump when the
+                // relay becomes ready and the QR appears).
+                let qr_col_w = 142.0f32;
                 let content_right = card.right - pad - qr_col_w;
+                let qr_card = theme::rect(
+                    card.right - pad - 134.0,
+                    card.top + 56.0,
+                    card.right - pad,
+                    card.top + 190.0,
+                );
 
-                // Large full Share Code box (never truncated)
+                // Large full Share Code box. The label shrinks through the type scale instead of
+                // being hard-clipped, and a dedicated right gutter holds the copy glyph so the two
+                // never overlap (the shipped build drew the code under the icon).
                 let code_box = theme::rect(card.left + pad, card.top + 60.0, content_right, card.top + 110.0);
                 self.fill_round_rect(code_box, 8.0, ColorToken::SurfaceSunken);
                 self.stroke_round_rect(code_box, 8.0, ColorToken::Accent, 1.4);
-                self.draw_string(
+                let copy_gutter = 34.0f32;
+                let code_text_rc = theme::rect(
+                    code_box.left + 10.0,
+                    code_box.top,
+                    code_box.right - copy_gutter,
+                    code_box.bottom,
+                );
+                self.draw_string_fit(
                     &model.modal_share_code,
                     FontRole::BodyStrong,
                     TextAlign::Center,
-                    code_box,
+                    code_text_rc,
                     ColorToken::Accent,
-                    false,
-                    false,
+                    FitMode::Shrink,
                 );
-                // WAN IP / Port / UPnP metadata & live status (including 180s auto-close countdown)
+                // Copy glyph inside the code box: clicking anywhere on the box copies (the
+                // dedicated footer Copy button was removed; copy is automatic on open).
+                let glyph = theme::rect(
+                    code_box.right - copy_gutter + 6.0,
+                    (code_box.top + code_box.bottom) * 0.5 - 8.0,
+                    code_box.right - 10.0,
+                    (code_box.top + code_box.bottom) * 0.5 + 8.0,
+                );
+                self.draw_copy_glyph(glyph, ColorToken::Accent);
+                if model.modal_share_copied {
+                    self.draw_string(
+                        crate::ui::i18n::tf("modal.copied"),
+                        FontRole::Micro,
+                        TextAlign::Trailing,
+                        theme::rect(
+                            code_box.left + 6.0,
+                            code_box.bottom + 1.0,
+                            code_box.right - 6.0,
+                            code_box.bottom + 16.0,
+                        ),
+                        ColorToken::Success,
+                        false,
+                        false,
+                    );
+                }
+                // Transport metadata & live status (including the 180 s auto-close countdown).
                 self.draw_string(
                     &model.modal_share_meta,
                     FontRole::Caption,
@@ -12917,14 +13702,17 @@ impl Renderer {
                     false,
                 );
 
-                // Direct2D QR Code card for zero-install phone/Mac browser downloads
+                // Direct2D QR Code card for zero-install phone/Mac browser downloads.
+                // Only a browser-reachable URL is ever encoded; a private/LAN URL is captioned
+                // honestly and an unavailable URL shows the reason instead of a dead QR.
                 if let Some(qr) = model.modal_share_qr.as_ref() {
-                    let qr_card = theme::rect(
-                        card.right - pad - 114.0,
-                        card.top + 60.0,
-                        card.right - pad,
-                        card.top + 174.0,
-                    );
+                    let qr_area = theme::width(qr_card);
+                    let (cell, quiet) =
+                        crate::net_transfer::http_fallback::qr_cell_and_quiet(qr_area, qr.size);
+                    let code_w = cell * qr.size as f32;
+                    let total_w = code_w + quiet * 2.0;
+                    let ox = qr_card.left + ((qr_area - total_w) * 0.5).max(0.0) + quiet;
+                    let oy = qr_card.top + ((theme::height(qr_card) - total_w) * 0.5).max(0.0) + quiet;
                     unsafe {
                         let white = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
                         let black = D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.08, a: 1.0 };
@@ -12938,19 +13726,14 @@ impl Renderer {
                                 radiusY: 8.0,
                             };
                             target.FillRoundedRectangle(&rr, &w_br);
-                            let qz = 6.0f32;
-                            let avail = (qr_card.right - qr_card.left - qz * 2.0).max(16.0);
-                            let cell = avail / (qr.size as f32);
-                            let ox = qr_card.left + qz;
-                            let oy = qr_card.top + qz;
                             for y in 0..qr.size {
                                 for x in 0..qr.size {
                                     if qr.get(x, y) {
                                         let r = theme::rect(
                                             ox + x as f32 * cell,
                                             oy + y as f32 * cell,
-                                            ox + (x + 1) as f32 * cell + 0.15,
-                                            oy + (y + 1) as f32 * cell + 0.15,
+                                            ox + (x + 1) as f32 * cell,
+                                            oy + (y + 1) as f32 * cell,
                                         );
                                         target.FillRectangle(&r, &b_br);
                                     }
@@ -12959,13 +13742,59 @@ impl Renderer {
                         }
                     }
                     self.draw_string(
-                        tf("share.qr_scan_hint"),
+                        if model.modal_share_url_private {
+                            tf("share.qr_private_only")
+                        } else {
+                            tf("share.qr_scan_hint")
+                        },
                         FontRole::Caption,
                         TextAlign::Center,
-                        theme::rect(qr_card.left - 4.0, qr_card.bottom + 4.0, qr_card.right + 4.0, qr_card.bottom + 22.0),
+                        theme::rect(
+                            qr_card.left - 4.0,
+                            qr_card.bottom + 2.0,
+                            qr_card.right + 4.0,
+                            qr_card.bottom + 18.0,
+                        ),
                         ColorToken::TextSecondary,
                         true,
                         false,
+                    );
+                    // The exact URL is shown so the user can read/type it when scanning fails.
+                    // A long trycloudflare host is middle-ellipsized instead of hard-clipped.
+                    let url_caption = if model.modal_share_url.chars().count() > 34 {
+                        crate::ui::text_fit::ellipsize_middle(&model.modal_share_url, 34)
+                    } else {
+                        model.modal_share_url.clone()
+                    };
+                    self.draw_string(
+                        &url_caption,
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::rect(
+                            qr_card.left - 10.0,
+                            qr_card.bottom + 18.0,
+                            qr_card.right + 10.0,
+                            qr_card.bottom + 34.0,
+                        ),
+                        ColorToken::TextTertiary,
+                        true,
+                        true,
+                    );
+                } else {
+                    let hint_pal = self.lan_palette();
+                    self.draw_string_wrapped_color(
+                        tf("share.qr_unavailable"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::rect(
+                            qr_card.left,
+                            qr_card.top + 20.0,
+                            qr_card.right,
+                            qr_card.bottom,
+                        ),
+                        hint_pal.text_secondary,
+                        1.4,
+                        true,
                     );
                 }
 
@@ -13023,10 +13852,11 @@ impl Renderer {
                         false,
                     );
                 }
-                // Footer 50/50 buttons: Copy Share Code + Keep Open
+                // Footer 50/50 buttons: Close + Keep sharing in background. Copying is automatic
+                // on open and a click on the code box copies again (no explicit Copy button).
                 self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
                 self.draw_string(
-                    tf(if model.modal_share_copied { "modal.copied" } else { "modal.copy_code" }),
+                    tf("modal.close"),
                     FontRole::BodyStrong,
                     TextAlign::Center,
                     primary_rc,
@@ -13124,6 +13954,68 @@ impl Renderer {
                 self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
                 self.draw_string(
                     tf("modal.cancel"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::TextPrimary,
+                    false,
+                    false,
+                );
+            }
+            FluentModalKind::ShareCodeDetected => {
+                self.draw_string(
+                    tf("share.detected.title"),
+                    FontRole::PageTitle,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 18.0, card.right - pad, card.top + 48.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    false,
+                );
+                self.draw_string_fit(
+                    tf("share.detected.body"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 50.0, card.right - pad, card.top + 86.0),
+                    ColorToken::TextSecondary,
+                    FitMode::Wrap,
+                );
+                let code_box = theme::rect(
+                    card.left + pad,
+                    card.top + 90.0,
+                    card.right - pad,
+                    card.top + 130.0,
+                );
+                self.fill_round_rect(code_box, 8.0, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(code_box, 8.0, ColorToken::Accent, 1.2);
+                self.draw_string_fit(
+                    &model.modal_input_text,
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    code_box,
+                    ColorToken::Accent,
+                    FitMode::Shrink,
+                );
+                // Footer: Connect (primary) / Ignore (secondary).
+                self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
+                self.draw_string(
+                    tf("modal.connect_receive"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    false,
+                    false,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(
+                    secondary_rc,
+                    theme::RADIUS_SM,
+                    ColorToken::BorderControl,
+                    1.0,
+                );
+                self.draw_string(
+                    tf("share.detected.ignore"),
                     FontRole::Body,
                     TextAlign::Center,
                     secondary_rc,
@@ -13483,7 +14375,9 @@ impl Renderer {
                         _ => Some(primary_rc),
                     }
                 }
-                FluentModalKind::ShareCodeEnter | FluentModalKind::ConfirmTransfer => {
+                FluentModalKind::ShareCodeEnter
+                | FluentModalKind::ShareCodeDetected
+                | FluentModalKind::ConfirmTransfer => {
                     match model.modal_focused_btn {
                         0 => Some(primary_rc),
                         _ => Some(secondary_rc),
@@ -13540,8 +14434,8 @@ impl Renderer {
     pub fn onboarding_card_rects(client: D2D_RECT_F, spotlight: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, [D2D_RECT_F; 6]) {
         let cw = (client.right - client.left).max(320.0);
         let ch = (client.bottom - client.top).max(260.0);
-        let card_w = (cw * 0.44).clamp(320.0, 440.0);
-        let card_h = 196.0f32;
+        let card_w = (cw * 0.48).clamp(340.0, 480.0);
+        let card_h = 214.0f32;
         let spot_cy = if theme::is_empty(spotlight) {
             ch * 0.25
         } else {
@@ -13758,14 +14652,13 @@ impl Renderer {
             true,
             false,
         );
-        self.draw_string(
+        self.draw_string_fit(
             crate::ui::i18n::tf(body_key),
             FontRole::Body,
             TextAlign::Leading,
             theme::rect(card.left + 18.0, card.top + 60.0, card.right - 18.0, card.bottom - 70.0),
             ColorToken::TextSecondary,
-            false,
-            false,
+            FitMode::Wrap,
         );
 
         // 5. Pagination dots (6 steps)
@@ -14997,8 +15890,75 @@ impl Renderer {
                         style,
                     );
                 }
+                5 => {
+                    // Home: roof triangle + body
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 6.0, y: cy - 1.0 },
+                        D2D_POINT_2F { x: cx, y: cy - 6.5 },
+                        brush,
+                        1.5,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy - 6.5 },
+                        D2D_POINT_2F { x: cx + 6.0, y: cy - 1.0 },
+                        brush,
+                        1.5,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 4.5, y: cy - 0.5 },
+                        D2D_POINT_2F { x: cx - 4.5, y: cy + 6.0 },
+                        brush,
+                        1.5,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx + 4.5, y: cy - 0.5 },
+                        D2D_POINT_2F { x: cx + 4.5, y: cy + 6.0 },
+                        brush,
+                        1.5,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 4.5, y: cy + 6.0 },
+                        D2D_POINT_2F { x: cx + 4.5, y: cy + 6.0 },
+                        brush,
+                        1.5,
+                        style,
+                    );
+                }
+                6 => {
+                    // Jobs: briefcase body + handle
+                    let body = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                        rect: theme::rect(cx - 6.0, cy - 2.0, cx + 6.0, cy + 6.0),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    let _ = target.DrawRoundedRectangle(&body, brush, 1.4, style);
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 2.5, y: cy - 2.0 },
+                        D2D_POINT_2F { x: cx - 2.5, y: cy - 5.0 },
+                        brush,
+                        1.4,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 2.5, y: cy - 5.0 },
+                        D2D_POINT_2F { x: cx + 2.5, y: cy - 5.0 },
+                        brush,
+                        1.4,
+                        style,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx + 2.5, y: cy - 5.0 },
+                        D2D_POINT_2F { x: cx + 2.5, y: cy - 2.0 },
+                        brush,
+                        1.4,
+                        style,
+                    );
+                }
                 _ => {
-                    // Settings: gear ring + 4 cardinal spokes
                     let _ = target.DrawEllipse(
                         &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: cx, y: cy },

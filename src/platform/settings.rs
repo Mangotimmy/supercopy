@@ -317,6 +317,12 @@ pub struct Settings {
     pub disk_aware_queue: bool,
     /// UI theme preference: "system", "dark", or "light".
     pub theme_mode: String,
+    /// App-drawn glass transparency (translucent sidebar/top bar over the backdrop).
+    pub window_glass: bool,
+    /// Optional background image path shown behind the glass (empty = none).
+    pub background_image: String,
+    /// Liquid-glass intensity (0.0 = lightest, 1.0 = strongest); drives blur, tint and rim light.
+    pub glass_strength: f32,
 
     // ---- Phase 4: Native Win32 P2P LAN & RUDP 20 Detailed Settings ----
     /// 1. Default LAN transport protocol mode: "auto" (UDP RUDP preferred), "udp" (RUDP), "tcp".
@@ -638,6 +644,9 @@ impl Default for Settings {
             transfer_preset: "balanced".to_owned(),
             disk_aware_queue: true,
             theme_mode: "system".to_owned(),
+            window_glass: false,
+            background_image: String::new(),
+            glass_strength: 0.55,
             lan_transport_mode: "auto".to_owned(),
             lan_udp_fallback_tcp: true,
             lan_tcp_port: 53318,
@@ -1146,6 +1155,9 @@ impl Settings {
         fields.push(("transferPreset", escape_json_string(&copy.transfer_preset)));
         fields.push(("diskAwareQueue", if copy.disk_aware_queue { "true" } else { "false" }.to_owned()));
         fields.push(("themeMode", escape_json_string(&copy.theme_mode)));
+        fields.push(("windowGlass", if copy.window_glass { "true" } else { "false" }.to_owned()));
+        fields.push(("backgroundImage", escape_json_string(&copy.background_image)));
+        fields.push(("glassStrength", format!("{:.3}", copy.glass_strength)));
         fields.push(("lanTransportMode", escape_json_string(&copy.lan_transport_mode)));
         fields.push(("lanUdpFallbackTcp", if copy.lan_udp_fallback_tcp { "true" } else { "false" }.to_owned()));
         fields.push(("lanTcpPort", copy.lan_tcp_port.to_string()));
@@ -1648,6 +1660,19 @@ impl Settings {
                 }
                 "themeMode" => {
                     parsed.theme_mode = r.read_string_no_nul(key)?;
+                }
+                "windowGlass" => {
+                    parsed.window_glass = r.read_bool(key)?;
+                }
+                "backgroundImage" => {
+                    parsed.background_image = r.read_string_no_nul(key)?;
+                }
+                "glassStrength" => {
+                    let token = r.parse_number()?;
+                    parsed.glass_strength = token
+                        .parse::<f32>()
+                        .map_err(|_| "settings: glassStrength must be a number".to_string())?
+                        .clamp(0.0, 1.0);
                 }
                 "lanTransportMode" => {
                     parsed.lan_transport_mode = r.read_string_no_nul(key)?;

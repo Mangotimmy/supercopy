@@ -113,7 +113,13 @@ pub enum ShareCodeEvent {
     /// The sender failed while collecting or shipping a batch (session stays open).
     SenderBatchFailed { detail: String },
     /// The attempt failed and will be retried.
-    Retry { attempt: u32, kind: ShareFailureKind, endpoints: String },
+    Retry {
+        attempt: u32,
+        kind: ShareFailureKind,
+        endpoints: String,
+        /// Transport error text for diagnostics (not shown verbatim to the user).
+        detail: String,
+    },
     /// The attempt/session failed for good.
     Failed { kind: ShareFailureKind, detail: String },
     /// The sender is waiting for a friend to enter the code.
@@ -165,6 +171,9 @@ pub enum ShareCodeEvent {
         active_mode: String,
         fallback_reason: Option<String>,
     },
+    /// The browser-facing HTTP Quick Tunnel became ready; the share dialog should recompute its
+    /// QR/URL (the app's TCP relay status is unaffected).
+    BrowserUrlReady,
     /// The session was cancelled/stopped by the user.
     Stopped,
 }
@@ -247,6 +256,78 @@ fn describe_endpoints(endpoints: &[SocketAddrV4]) -> String {
         .map(|ep| ep.to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `true` for RFC 6598 shared address space (`100.64.0.0/10`), used by CGNAT and Tailscale.
+fn is_shared_address(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+/// Chooses the browser download URL for a share session (pure; unit-tested).
+///
+/// `wan_ip` is only used when the router mapping was **verified**; a guessed/unverified WAN
+/// address is never advertised. `endpoints` is the fallback list of likely-local addresses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_browser_url(
+    browser_slug: Option<&str>,
+    relay: Option<SocketAddrV4>,
+    wan_ip: Option<Ipv4Addr>,
+    wan_port: u16,
+    mapping_mapped: bool,
+    mapping_verified: bool,
+    lan_ip: Option<Ipv4Addr>,
+    port: u16,
+    endpoints: &[SocketAddrV4],
+) -> Option<(String, BrowserUrlKind)> {
+    if let Some(slug) = browser_slug.filter(|slug| !slug.is_empty()) {
+        return Some((
+            format!("https://{slug}.trycloudflare.com/"),
+            BrowserUrlKind::Tunnel,
+        ));
+    }
+    if let Some(endpoint) = relay {
+        return Some((
+            format!("http://{}:{}/", endpoint.ip(), endpoint.port()),
+            BrowserUrlKind::Relay,
+        ));
+    }
+    if let Some(ip) = wan_ip {
+        if mapping_mapped && mapping_verified && !ip.is_private() && !is_shared_address(ip) {
+            return Some((
+                format!("http://{ip}:{wan_port}/"),
+                BrowserUrlKind::VerifiedWan,
+            ));
+        }
+    }
+    let private = lan_ip
+        .map(|ip| SocketAddrV4::new(ip, port))
+        .or_else(|| {
+            endpoints.iter().copied().find(|endpoint| {
+                endpoint.ip().is_private()
+                    || is_shared_address(*endpoint.ip())
+                    || endpoint.ip().is_link_local()
+            })
+        });
+    private.map(|endpoint| {
+        (
+            format!("http://{}:{}/", endpoint.ip(), endpoint.port()),
+            BrowserUrlKind::Private,
+        )
+    })
+}
+
+/// Removes and returns everything currently queued for the next batch (`None` when empty).
+///
+/// The shared queue is only emptied when a batch really starts, so files enqueued while a batch
+/// is streaming stay queued for the next session instead of being lost.
+fn take_shared_pending(pending: &Arc<Mutex<Vec<PathBuf>>>) -> Option<Vec<PathBuf>> {
+    let mut guard = pending.lock().ok()?;
+    if guard.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(&mut *guard))
+    }
 }
 
 fn set_session_state(state: &Arc<Mutex<ShareSessionState>>, next: ShareSessionState) {
@@ -2076,6 +2157,7 @@ fn receive_via_share_code_inner(
                     attempt: attempt_no,
                     kind,
                     endpoints: describe_endpoints(&payload.endpoints),
+                    detail: e.clone(),
                 });
                 std::thread::sleep(backoff_schedule[attempt.min(backoff_schedule.len() - 1)]);
                 attempt += 1;
@@ -2578,14 +2660,31 @@ pub struct WanShareSenderHandle {
     cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
     /// When `true`, the streaming walker skips `node_modules`, `target`, `.vs`, `.git`, etc.
     skip_build_caches: Arc<AtomicBool>,
-    /// Active Cloudflare Quick Tunnel slug (when ready) for browser QR download URLs.
-    tunnel_slug: Arc<Mutex<Option<String>>>,
+    /// Cloudflare **HTTP** Quick Tunnel slug dedicated to the browser download QR.
+    browser_slug: Arc<Mutex<Option<String>>>,
+    /// Owns the browser HTTP Quick Tunnel subprocess (killed on drop/stop).
+    browser_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
+    /// Public relay endpoint assigned by the background Bore tunnel (`bore.pub:<port>`).
+    relay_endpoint: Arc<Mutex<Option<SocketAddrV4>>>,
     /// Whether this session uses `v3` E2EE (CNG AES-256-GCM + mutual HMAC-SHA256).
     e2ee_enabled: bool,
     /// Maximum files dispatched per streaming wave (default `2000` for 100 GB instant start).
     wave_max_files: Arc<AtomicUsize>,
     /// Outbound Cross-Network Clipboard Portal channel (UTF-8 text / lossless PNG).
     clipboard_tx: mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>,
+}
+
+/// How a browser that scans the share QR reaches the same-port HTTP fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserUrlKind {
+    /// Dedicated Cloudflare HTTP Quick Tunnel (`https://<slug>.trycloudflare.com/`).
+    Tunnel,
+    /// Background Bore relay endpoint (raw TCP; plain HTTP/1.1 reaches the fallback page).
+    Relay,
+    /// WAN address whose router mapping was verified.
+    VerifiedWan,
+    /// LAN / VPN / CGNAT address: only reachable from the same network.
+    Private,
 }
 
 impl WanShareSenderHandle {
@@ -2612,27 +2711,44 @@ impl WanShareSenderHandle {
         self.e2ee_enabled
     }
 
-    /// Returns a browser-accessible HTTP/HTTPS URL for same-port QR code scanning
-    /// (`https://<slug>.trycloudflare.com/` when Cloudflare Tunnel is active, or
-    /// `http://<wan_or_lan_ip>:<port>/` otherwise).
+    /// Chooses a **browser-reachable** URL for the same-port HTTP download fallback.
+    ///
+    /// A raw `http://<wan_ip>:<port>/` guess is never advertised: it is unreachable behind
+    /// CGNAT / unverified UPnP maps and is exactly the URL that made scanned QR codes useless.
+    /// Priority:
+    /// 1. dedicated Cloudflare HTTP Quick Tunnel (HTTPS, works from any network);
+    /// 2. background Bore relay endpoint (plain HTTP over raw TCP);
+    /// 3. WAN address **only when the router mapping was verified**;
+    /// 4. LAN / VPN / private address, labelled "same network only" by the UI.
+    pub fn browser_share_url(&self) -> Option<(String, BrowserUrlKind)> {
+        let browser_slug = self.browser_slug.lock().ok().and_then(|guard| guard.clone());
+        let relay = self.relay_endpoint.lock().ok().and_then(|guard| *guard);
+        choose_browser_url(
+            browser_slug.as_deref(),
+            relay,
+            self.wan_ip,
+            self.wan_port.unwrap_or(self.port),
+            self.nat.mapped,
+            self.nat.mapping_verified,
+            self.lan_ip,
+            self.port,
+            &self.endpoints,
+        )
+    }
+
+    /// Returns a browser-accessible URL for QR scanning (see [`Self::browser_share_url`]).
     pub fn browser_download_url(&self) -> Option<String> {
-        if let Ok(guard) = self.tunnel_slug.lock() {
-            if let Some(slug) = guard.as_deref() {
-                if !slug.is_empty() {
-                    return Some(format!("https://{slug}.trycloudflare.com/"));
-                }
-            }
-        }
-        if let Some(ip) = self.wan_ip {
-            let p = self.wan_port.unwrap_or(self.port);
-            return Some(format!("http://{ip}:{p}/"));
-        }
-        if let Some(ip) = self.lan_ip {
-            return Some(format!("http://{ip}:{}/", self.port));
-        }
-        self.endpoints
-            .first()
-            .map(|ep| format!("http://{}:{}/", ep.ip(), ep.port()))
+        self.browser_share_url().map(|(url, _)| url)
+    }
+
+    /// Public relay endpoint assigned by the Bore tunnel, if one became ready.
+    pub fn relay_endpoint(&self) -> Option<SocketAddrV4> {
+        self.relay_endpoint.lock().ok().and_then(|guard| *guard)
+    }
+
+    /// LAN/VPN address of this sender with the listening port, when one was detected.
+    pub fn lan_endpoint(&self) -> Option<SocketAddrV4> {
+        self.lan_ip.map(|ip| SocketAddrV4::new(ip, self.port))
     }
 
     /// Pushes a clipboard item (UTF-8 text or lossless PNG) to the connected `v3` peer.
@@ -2690,6 +2806,10 @@ impl Drop for WanShareSenderHandle {
         if let Ok(mut guard) = self.cloudflare_proc.lock() {
             *guard = None;
         }
+        // Kill the browser HTTP Quick Tunnel too (Job Object bound, but drop deterministically).
+        if let Ok(mut guard) = self.browser_proc.lock() {
+            *guard = None;
+        }
         // `nat_session` (if any) runs its own best-effort cleanup when dropped.
     }
 }
@@ -2744,7 +2864,11 @@ fn start_persistent_share_sender_inner(
         None
     };
     let skip_build_caches = Arc::new(AtomicBool::new(false));
-    let tunnel_slug_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Browser QR support: a dedicated HTTP Quick Tunnel slug plus the Bore relay endpoint.
+    let browser_slug_shared: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let browser_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>> =
+        Arc::new(Mutex::new(None));
+    let relay_endpoint_shared: Arc<Mutex<Option<SocketAddrV4>>> = Arc::new(Mutex::new(None));
     let wave_max_files = Arc::new(AtomicUsize::new(
         crate::net_transfer::v3_session::DEFAULT_STREAMING_WAVE_MAX_FILES,
     ));
@@ -2845,7 +2969,6 @@ fn start_persistent_share_sender_inner(
                 let status_cf = Arc::clone(&on_status);
                 let eps_cf = endpoints.clone();
                 let bore_cancel_cf = nat_session.tunnel_token();
-                let slug_shared_cf = Arc::clone(&tunnel_slug_shared);
                 let bore_label_cf = bore_label.clone();
                 if crate::net_transfer::tunnel::find_cloudflared_binary().is_none() {
                     crate::platform::console::log_event(
@@ -2867,9 +2990,6 @@ fn start_persistent_share_sender_inner(
                                 }
                                 if let Ok(mut slot) = cf_proc_bg.lock() {
                                     *slot = Some(proc);
-                                }
-                                if let Ok(mut slug_slot) = slug_shared_cf.lock() {
-                                    *slug_slot = Some(slug.clone());
                                 }
                                 cf_ready_bg.store(true, Ordering::SeqCst);
                                 if let Some(tok) = bore_cancel_cf {
@@ -2927,6 +3047,41 @@ fn start_persistent_share_sender_inner(
                     fallback_reason: None,
                 });
             }
+            // Dedicated HTTP Quick Tunnel for the browser QR. The share-code tunnel above is a raw
+            // TCP service (used by the app through `cloudflared access tcp`), which a phone browser
+            // cannot use; this one points at the same-port HTTP fallback. Failure is non-fatal.
+            if crate::net_transfer::tunnel::find_cloudflared_binary().is_some() {
+                let browser_proc_bg = Arc::clone(&browser_proc);
+                let browser_slug_bg = Arc::clone(&browser_slug_shared);
+                let cancel_browser = Arc::clone(&cancel);
+                let status_browser = Arc::clone(&on_status);
+                std::thread::spawn(move || {
+                    match crate::net_transfer::tunnel::start_cloudflare_http_sender(port) {
+                        Ok((proc, slug)) => {
+                            if cancel_browser.load(Ordering::SeqCst) {
+                                drop(proc);
+                                return;
+                            }
+                            if let Ok(mut slot) = browser_proc_bg.lock() {
+                                *slot = Some(proc);
+                            }
+                            if let Ok(mut slot) = browser_slug_bg.lock() {
+                                *slot = Some(slug.clone());
+                            }
+                            crate::platform::console::log_event(
+                                "P2P-CF",
+                                &format!("browser HTTP tunnel ready: {slug}.trycloudflare.com"),
+                            );
+                            // Let the open dialog upgrade its QR to the browser-safe HTTPS URL.
+                            status_browser(ShareCodeEvent::BrowserUrlReady);
+                        }
+                        Err(err) => crate::platform::console::log_event(
+                            "P2P-CF",
+                            &format!("browser HTTP tunnel unavailable ({err}); QR uses relay/verified URL"),
+                        ),
+                    }
+                });
+            }
             if let Some(tunnel_rx) = nat_session.take_tunnel_rx() {
                 spawn_tunnel_code_updater(
                     tunnel_rx,
@@ -2936,6 +3091,7 @@ fn start_persistent_share_sender_inner(
                     session_secret,
                     Arc::clone(&share_code_shared),
                     Arc::clone(&cf_ready),
+                    Arc::clone(&relay_endpoint_shared),
                     Arc::clone(&on_status),
                 );
             }
@@ -2986,7 +3142,9 @@ fn start_persistent_share_sender_inner(
                 nat_session: Some(nat_session),
                 cloudflare_proc,
                 skip_build_caches,
-                tunnel_slug: tunnel_slug_shared,
+                browser_slug: browser_slug_shared,
+                browser_proc,
+                relay_endpoint: relay_endpoint_shared,
                 e2ee_enabled: session_secret.is_some(),
                 wave_max_files,
                 clipboard_tx,
@@ -3073,7 +3231,9 @@ fn start_persistent_share_sender_inner(
                 nat_session: Some(nat_session),
                 cloudflare_proc: Arc::new(Mutex::new(None)),
                 skip_build_caches,
-                tunnel_slug: tunnel_slug_shared,
+                browser_slug: browser_slug_shared,
+                browser_proc,
+                relay_endpoint: relay_endpoint_shared,
                 e2ee_enabled: false,
                 wave_max_files,
                 clipboard_tx,
@@ -3164,13 +3324,19 @@ fn spawn_tunnel_code_updater(
     session_secret: Option<[u8; SESSION_SECRET_LEN]>,
     share_code: Arc<Mutex<String>>,
     superseded_by_cloudflare: Arc<AtomicBool>,
+    relay_endpoint: Arc<Mutex<Option<SocketAddrV4>>>,
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
 ) {
     std::thread::spawn(move || {
         let mut endpoints = initial_endpoints;
         while let Ok(endpoint) = tunnel_rx.recv() {
+            // Record the relay endpoint even when Cloudflare already serves the app peers: the
+            // browser QR can still use this plain-HTTP relay path.
+            if let Ok(mut slot) = relay_endpoint.lock() {
+                *slot = Some(endpoint);
+            }
             if superseded_by_cloudflare.load(Ordering::SeqCst) {
-                break;
+                continue;
             }
             endpoints = merge_tunnel_endpoint(&endpoints, endpoint);
             let payload = ShareCodePayload {
@@ -3230,7 +3396,6 @@ impl Drop for ClaimReleaseGuard {
 struct V3SessionCleanupGuard {
     active: Arc<AtomicBool>,
     data_tx: Arc<Mutex<Option<mpsc::Sender<crate::net_transfer::v3_session::AcceptedDataStream>>>>,
-    batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>>,
     clip_tx: Arc<
         Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
     >,
@@ -3239,9 +3404,6 @@ struct V3SessionCleanupGuard {
 impl Drop for V3SessionCleanupGuard {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.data_tx.lock() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = self.batch_tx.lock() {
             *slot = None;
         }
         if let Ok(mut slot) = self.clip_tx.lock() {
@@ -3270,22 +3432,27 @@ fn run_persistent_tcp_worker(
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
 ) {
     let _ = listener.set_nonblocking(true);
-    let mut pending: Option<Vec<PathBuf>> = None;
+    // Shared queue for the next batch. The UI appends through `batch_rx`; the accept loop moves
+    // them here, and only the session that actually starts a batch empties this queue. Anything
+    // queued while a batch is streaming therefore stays queued for the next session instead of
+    // being lost with the finishing session's private channel.
+    let pending_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    // Everything ever queued in this session, kept solely for the browser HTTP fallback index.
+    let shared_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let mut waiting_announced = false;
     // Stage-1 (180s unconnected) & Stage-2 (600s connected idle) two-stage auto-close watchdog.
     let watchdog = Arc::new(AutoCloseWatchdog::default());
     let mut last_countdown_emit = Instant::now() - Duration::from_secs(10);
-    // Pre-auth brute-force protection: ban scanning IPs after 3 failed handshakes (loopback
-    // exempt so local relay bridges do not self-ban).
-    let ip_bans = Arc::new(IpBanTracker::new(MAX_AUTH_FAILURES_PER_IP, true));
+    // Pre-auth brute-force protection: ban scanning IPs after 3 failed handshakes (loopback,
+    // private, link-local and CGNAT/Tailscale peers exempt so a legit retrying friend is never
+    // locked out).
+    let ip_bans = Arc::new(IpBanTracker::for_share_listener(MAX_AUTH_FAILURES_PER_IP));
 
     // Channels bridging the non-blocking accept loop with an active spawned `v3` E2EE session
     // so secondary `SCW2` parallel data sockets are accepted concurrently without blocking!
     let active_v3_data_tx: Arc<
         Mutex<Option<mpsc::Sender<crate::net_transfer::v3_session::AcceptedDataStream>>>,
     > = Arc::new(Mutex::new(None));
-    let active_v3_batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>> =
-        Arc::new(Mutex::new(None));
     let active_v3_clip_tx: Arc<
         Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
     > = Arc::new(Mutex::new(None));
@@ -3308,20 +3475,19 @@ fn run_persistent_tcp_worker(
             remaining_secs,
         } = wd_status
         {
-            if last_countdown_emit.elapsed() >= Duration::from_secs(5) {
+            // 1 Hz so the modal countdown ticks 03:00, 02:59, 02:58… (it used to jump every 5 s).
+            if last_countdown_emit.elapsed() >= Duration::from_secs(1) {
                 on_status(ShareCodeEvent::AutoCloseCountdown { remaining_secs });
                 last_countdown_emit = Instant::now();
             }
         }
         while let Ok(paths) = batch_rx.try_recv() {
             if !paths.is_empty() {
-                let forwarded = active_v3_batch_tx
-                    .lock()
-                    .ok()
-                    .and_then(|slot| slot.as_ref().map(|tx| tx.send(paths.clone()).is_ok()))
-                    .unwrap_or(false);
-                if !forwarded {
-                    pending.get_or_insert_with(Vec::new).extend(paths);
+                if let Ok(mut queue) = pending_paths.lock() {
+                    queue.extend(paths.clone());
+                }
+                if let Ok(mut all) = shared_paths.lock() {
+                    all.extend(paths);
                 }
             }
         }
@@ -3355,9 +3521,12 @@ fn run_persistent_tcp_worker(
                     if n == 4
                         && crate::net_transfer::http_fallback::is_http_request_prefix(&prefix)
                     {
-                        let shared_files = pending
-                            .as_deref()
-                            .and_then(|paths| collect_manifest_files(paths).ok())
+                        // Browser index/downloads list every path shared in this session, not just
+                        // the batch currently waiting for an app peer (which a browser never claims).
+                        let shared_snapshot =
+                            shared_paths.lock().map(|paths| paths.clone()).unwrap_or_default();
+                        let shared_files = collect_manifest_files(&shared_snapshot)
+                            .ok()
                             .map(|(pairs, _)| pairs)
                             .unwrap_or_default();
                         let _ = std::thread::spawn(move || {
@@ -3436,22 +3605,16 @@ fn run_persistent_tcp_worker(
                             }
                         }
                         let (data_tx, data_rx) = mpsc::channel();
-                        let (sbatch_tx, sbatch_rx) = mpsc::channel();
                         let (sclip_tx, sclip_rx) = mpsc::channel();
                         if let Ok(mut slot) = active_v3_data_tx.lock() {
                             *slot = Some(data_tx);
                         }
-                        if let Ok(mut slot) = active_v3_batch_tx.lock() {
-                            *slot = Some(sbatch_tx);
-                        }
                         if let Ok(mut slot) = active_v3_clip_tx.lock() {
                             *slot = Some(sclip_tx);
                         }
-                        let mut initial_pending = pending.take();
                         let cleanup = V3SessionCleanupGuard {
                             active: Arc::clone(&active),
                             data_tx: Arc::clone(&active_v3_data_tx),
-                            batch_tx: Arc::clone(&active_v3_batch_tx),
                             clip_tx: Arc::clone(&active_v3_clip_tx),
                         };
                         let state_s = Arc::clone(&state);
@@ -3460,6 +3623,7 @@ fn run_persistent_tcp_worker(
                         let skip_s = Arc::clone(&skip_build_caches);
                         let wd_s = Arc::clone(&watchdog);
                         let status_s = Arc::clone(&on_status);
+                        let pending_s = Arc::clone(&pending_paths);
                         let wave_limit = wave_max_files.load(Ordering::Relaxed);
                         let _ = std::thread::Builder::new()
                             .name("sc-v3-session".into())
@@ -3469,8 +3633,7 @@ fn run_persistent_tcp_worker(
                                     &mut stream,
                                     &mut codec,
                                     session_id,
-                                    &mut initial_pending,
-                                    &sbatch_rx,
+                                    &pending_s,
                                     &data_rx,
                                     Some(&sclip_rx),
                                     &state_s,
@@ -3495,7 +3658,7 @@ fn run_persistent_tcp_worker(
                     &mut stream,
                     peer.ip(),
                     session_id,
-                    &mut pending,
+                    &pending_paths,
                     &batch_rx,
                     &state,
                     &cancel,
@@ -3534,7 +3697,7 @@ fn serve_persistent_tcp_peer(
     stream: &mut TcpStream,
     peer_ip: std::net::IpAddr,
     session_id: u32,
-    pending: &mut Option<Vec<PathBuf>>,
+    pending_paths: &Arc<Mutex<Vec<PathBuf>>>,
     batch_rx: &mpsc::Receiver<Vec<PathBuf>>,
     state: &Arc<Mutex<ShareSessionState>>,
     cancel: &Arc<AtomicBool>,
@@ -3557,9 +3720,12 @@ fn serve_persistent_tcp_peer(
     let mut peek_prefix = [0u8; 4];
     let peeked = stream.peek(&mut peek_prefix).unwrap_or(0);
     if peeked == 4 && crate::net_transfer::http_fallback::is_http_request_prefix(&peek_prefix) {
-        let shared_files = pending
-            .as_deref()
-            .and_then(|paths| collect_manifest_files(paths).ok())
+        let shared_snapshot = pending_paths
+            .lock()
+            .map(|paths| paths.clone())
+            .unwrap_or_default();
+        let shared_files = collect_manifest_files(&shared_snapshot)
+            .ok()
             .map(|(pairs, _)| pairs)
             .unwrap_or_default();
         let _ = crate::net_transfer::http_fallback::serve_http_fallback_request(
@@ -3678,15 +3844,20 @@ fn serve_persistent_tcp_peer(
     // Report a vanished peer once, so the sender UI leaves the connected/live state.
     let peer_end = PeerDisconnectGuard::new(on_status, cancel, peer_reset);
 
-    while let Ok(paths) = batch_rx.try_recv() {
-        if !paths.is_empty() {
-            *pending = Some(paths);
-        }
-    }
-
+    let mut pending: Option<Vec<PathBuf>> = take_shared_pending(pending_paths);
     let empty_offer = empty_manifest_offer_bytes(session_id);
     let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
     loop {
+        // The legacy session runs on the accept-loop thread (no separate session thread), so it
+        // must drain the batch channel itself; otherwise files queued after the peer connected
+        // sat unread until the session ended.
+        while let Ok(paths) = batch_rx.try_recv() {
+            if !paths.is_empty() {
+                if let Ok(mut queue) = pending_paths.lock() {
+                    queue.extend(paths);
+                }
+            }
+        }
         if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
             peer_end.mark_local_stop();
             let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
@@ -3695,17 +3866,15 @@ fn serve_persistent_tcp_peer(
             return;
         }
         if pending.is_none() {
+            pending = take_shared_pending(pending_paths);
+        }
+        if pending.is_none() {
             if watchdog.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
                 peer_end.mark_local_stop();
                 let _ = write_control_frame(stream, MsgType::SessionClose, 0, &[]);
                 let _ = stream.shutdown(Shutdown::Both);
                 cancel.store(true, Ordering::SeqCst);
                 return;
-            }
-            while let Ok(paths) = batch_rx.try_recv() {
-                if !paths.is_empty() {
-                    *pending = Some(paths);
-                }
             }
             if pending.is_none() {
                 if last_beacon.elapsed() >= PERSISTENT_BEACON_INTERVAL {
@@ -3756,6 +3925,15 @@ fn serve_persistent_tcp_peer(
         }
 
         let paths = pending.take().unwrap_or_default();
+        // Put a failed batch back at the front of the queue so a reconnect retries it instead of
+        // silently dropping files the user already queued.
+        let requeue_batch = |batch: &[PathBuf]| {
+            if let Ok(mut queue) = pending_paths.lock() {
+                let mut all = batch.to_vec();
+                all.extend(std::mem::take(&mut *queue));
+                *queue = all;
+            }
+        };
         let (file_pairs, total_bytes) = match collect_manifest_files(&paths) {
             Ok(v) => v,
             Err(e) => {
@@ -3782,15 +3960,18 @@ fn serve_persistent_tcp_peer(
         if write_control_frame(stream, MsgType::ManifestOffer, 0, manifest.to_json().as_bytes())
             .is_err()
         {
+            requeue_batch(&paths);
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let Ok((ahdr, abody)) = read_control_frame(stream) else {
+            requeue_batch(&paths);
             let _ = stream.shutdown(Shutdown::Both);
             return;
         };
         if ahdr.msg_type != MsgType::ManifestAccept {
+            requeue_batch(&paths);
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -3869,6 +4050,9 @@ fn serve_persistent_tcp_peer(
         }
         watchdog.set_transfer_active(false);
         let _ = stream.shutdown(Shutdown::Both);
+        if failure.is_some() && !cancel.load(Ordering::SeqCst) {
+            requeue_batch(&paths);
+        }
         match failure {
             None => {
                 // One batch per connection is by design; closing afterwards is not a disconnect.
@@ -4168,6 +4352,7 @@ pub fn receive_via_share_code_persistent_with_clipboard(
                     attempt,
                     kind,
                     endpoints: describe_endpoints(&payload.endpoints),
+                    detail: e,
                 });
                 for _ in 0..20 {
                     if cancel.load(Ordering::Relaxed) {
@@ -4243,5 +4428,87 @@ mod tunnel_code_tests {
             0,
             5
         ));
+    }
+    #[test]
+    fn browser_url_prefers_tunnel_then_relay_then_verified_wan_then_private() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let wan = Ipv4Addr::new(198, 51, 100, 7);
+        let relay = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 50), 41234);
+        let lan = Ipv4Addr::new(192, 168, 5, 10);
+        let endpoints = [SocketAddrV4::new(lan, 53315)];
+
+        // 1. Dedicated Cloudflare HTTP tunnel wins.
+        let (url, kind) = choose_browser_url(
+            Some("brave-river-42"),
+            Some(relay),
+            Some(wan),
+            40000,
+            true,
+            true,
+            Some(lan),
+            53315,
+            &endpoints,
+        )
+        .expect("tunnel URL");
+        assert_eq!(url, "https://brave-river-42.trycloudflare.com/");
+        assert_eq!(kind, BrowserUrlKind::Tunnel);
+
+        // 2. Bore relay next (plain HTTP over raw TCP works in a browser).
+        let (url, kind) = choose_browser_url(
+            None,
+            Some(relay),
+            Some(wan),
+            40000,
+            true,
+            true,
+            Some(lan),
+            53315,
+            &endpoints,
+        )
+        .expect("relay URL");
+        assert_eq!(url, format!("http://203.0.113.50:41234/"));
+        assert_eq!(kind, BrowserUrlKind::Relay);
+
+        // 3. An UNVERIFIED WAN mapping must NOT be advertised as the QR URL.
+        let (url, kind) = choose_browser_url(
+            None,
+            None,
+            Some(wan),
+            40000,
+            true,
+            false,
+            Some(lan),
+            53315,
+            &endpoints,
+        )
+        .expect("private fallback");
+        assert_eq!(url, "http://192.168.5.10:53315/");
+        assert_eq!(kind, BrowserUrlKind::Private);
+
+        // 4. Only a verified mapping yields the WAN URL.
+        let (url, kind) = choose_browser_url(
+            None,
+            None,
+            Some(wan),
+            40000,
+            true,
+            true,
+            Some(lan),
+            53315,
+            &endpoints,
+        )
+        .expect("verified WAN URL");
+        assert_eq!(url, "http://198.51.100.7:40000/");
+        assert_eq!(kind, BrowserUrlKind::VerifiedWan);
+
+        // 5. Tailscale/CGNAT endpoints count as private (same-network caption).
+        let ts = [SocketAddrV4::new(Ipv4Addr::new(100, 73, 53, 46), 53315)];
+        let (url, kind) = choose_browser_url(None, None, None, 53315, false, false, None, 53315, &ts)
+            .expect("tailnet URL");
+        assert_eq!(url, "http://100.73.53.46:53315/");
+        assert_eq!(kind, BrowserUrlKind::Private);
+
+        // 6. Nothing reachable -> no QR at all (honest UI).
+        assert!(choose_browser_url(None, None, None, 53315, false, false, None, 53315, &[]).is_none());
     }
 }

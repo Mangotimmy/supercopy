@@ -25,6 +25,7 @@ pub mod network_monitor;
 pub mod portable;
 pub mod security;
 pub mod self_check;
+pub mod session;
 pub mod settings;
 pub mod setup_support;
 pub mod shell;

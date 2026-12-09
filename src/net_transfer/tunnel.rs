@@ -704,32 +704,50 @@ impl Drop for CloudflaredProcess {
     }
 }
 
-/// Builds CLI arguments for `cloudflared tunnel` with explicit edge protocol (`quic` or `http2`),
-/// `--no-autoupdate`, and `--loglevel error` to eliminate background overhead.
-pub fn build_cloudflared_tunnel_args(local_port: u16, protocol: &str) -> Vec<String> {
+/// Builds CLI arguments for `cloudflared tunnel` with an explicit origin scheme, edge protocol,
+/// `--no-autoupdate`, and `--loglevel info`.
+///
+/// `--loglevel error` MUST NOT be used: the Cloudflare Quick Tunnel hostname is only printed in
+/// the banner at INF level (`INF |  https://<slug>.trycloudflare.com  |`). With `error` stderr is
+/// silent, the readiness probe always times out and every share silently fell back to Bore while
+/// the UI claimed Cloudflare was "not installed" even though it was.
+///
+/// `scheme` is `"tcp"` for the app's E2EE share-code stream (peers arrive through
+/// `cloudflared access tcp`) or `"http"` for the browser download page served by the same-port
+/// HTTP fallback.
+pub fn build_cloudflared_tunnel_args(local_port: u16, protocol: &str, scheme: &str) -> Vec<String> {
     let proto = match protocol.trim().to_ascii_lowercase().as_str() {
         "http2" => "http2",
         _ => "quic",
     };
+    let origin_scheme = if scheme.trim().eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        "tcp"
+    };
     vec![
         "tunnel".to_owned(),
         "--url".to_owned(),
-        format!("tcp://127.0.0.1:{local_port}"),
+        format!("{origin_scheme}://127.0.0.1:{local_port}"),
         "--protocol".to_owned(),
         proto.to_owned(),
         "--no-autoupdate".to_owned(),
         "--loglevel".to_owned(),
-        "error".to_owned(),
+        "info".to_owned(),
     ]
 }
 
-fn try_start_cloudflare_sender_with_protocol(
+/// Maximum stderr lines retained for a failed tunnel start (diagnostics / user-facing reason).
+const CLOUDFLARED_STDERR_TAIL_LINES: usize = 8;
+
+fn try_start_cloudflare_tunnel_with_protocol(
     bin: &Path,
     local_port: u16,
     protocol: &str,
+    scheme: &str,
     wait_timeout: Duration,
 ) -> Result<(CloudflaredProcess, String), String> {
-    let args = build_cloudflared_tunnel_args(local_port, protocol);
+    let args = build_cloudflared_tunnel_args(local_port, protocol, scheme);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut proc = CloudflaredProcess::spawn(bin, &arg_refs, true)?;
     let stderr = proc
@@ -738,6 +756,8 @@ fn try_start_cloudflare_sender_with_protocol(
         .take()
         .ok_or_else(|| "Failed to capture cloudflared stderr".to_owned())?;
     let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let tail_bg = std::sync::Arc::clone(&tail);
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(stderr);
         let mut line = String::new();
@@ -747,6 +767,15 @@ fn try_start_cloudflare_sender_with_protocol(
             match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
+                    if let Ok(mut log) = tail_bg.lock() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if log.len() >= CLOUDFLARED_STDERR_TAIL_LINES {
+                                log.remove(0);
+                            }
+                            log.push(trimmed.to_owned());
+                        }
+                    }
                     if !sent {
                         if let Some(slug) = parse_trycloudflare_slug(&line) {
                             let _ = tx.send(slug);
@@ -759,22 +788,37 @@ fn try_start_cloudflare_sender_with_protocol(
     });
     match rx.recv_timeout(wait_timeout) {
         Ok(slug) => Ok((proc, slug)),
-        Err(_) => Err(format!(
-            "Timed out waiting for Cloudflare Quick Tunnel hostname ({protocol})"
-        )),
+        Err(_) => {
+            let detail = tail
+                .lock()
+                .map(|lines| lines.join(" | "))
+                .unwrap_or_default();
+            let detail = if detail.is_empty() {
+                "no cloudflared output".to_owned()
+            } else {
+                detail
+            };
+            Err(format!(
+                "Timed out waiting for Cloudflare Quick Tunnel hostname ({scheme}/{protocol}): {detail}"
+            ))
+        }
     }
 }
 
-/// Starts `cloudflared tunnel --url tcp://127.0.0.1:<local_port> --protocol quic --no-autoupdate --loglevel error`
-/// and automatically falls back to `--protocol http2` if UDP 7844 / QUIC is blocked by the ISP/firewall.
-pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, String), String> {
+/// Starts a cloudflared Quick Tunnel for `scheme` (`quic` first, then `http2` when UDP/QUIC is
+/// blocked by the ISP or firewall).
+fn start_cloudflare_tunnel_with_scheme(
+    local_port: u16,
+    scheme: &str,
+) -> Result<(CloudflaredProcess, String), String> {
     let bin = find_cloudflared_binary()
         .ok_or_else(|| "cloudflared.exe not found (install in Settings → LAN P2P)".to_owned())?;
-    match try_start_cloudflare_sender_with_protocol(
+    match try_start_cloudflare_tunnel_with_protocol(
         &bin,
         local_port,
         "quic",
-        Duration::from_secs(10),
+        scheme,
+        Duration::from_secs(12),
     ) {
         Ok(ready) => Ok(ready),
         Err(quic_err) => {
@@ -782,14 +826,33 @@ pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, S
                 "P2P-CF",
                 &format!("QUIC tunnel failed ({quic_err}); falling back to HTTP/2"),
             );
-            try_start_cloudflare_sender_with_protocol(
+            try_start_cloudflare_tunnel_with_protocol(
                 &bin,
                 local_port,
                 "http2",
-                Duration::from_secs(12),
+                scheme,
+                Duration::from_secs(15),
             )
         }
     }
+}
+
+
+/// Starts the **TCP** Quick Tunnel used by the app's E2EE share-code peers
+/// (`cloudflared tunnel --url tcp://127.0.0.1:<local_port> --protocol quic|http2 --loglevel info`).
+pub fn start_cloudflare_sender(local_port: u16) -> Result<(CloudflaredProcess, String), String> {
+    start_cloudflare_tunnel_with_scheme(local_port, "tcp")
+}
+
+/// Starts an **HTTP** Quick Tunnel for the browser download QR.
+///
+/// The share-code tunnel is a raw TCP service: peer apps reach it through
+/// `cloudflared access tcp`, but a phone browser cannot use a `https://…trycloudflare.com`
+/// hostname backed by a TCP origin. This second, dedicated HTTP tunnel points at the same
+/// share-code port so the same-port HTTP fallback (index + `/download/<id>`) is what Cloudflare
+/// forwards. Failure here is non-fatal: the QR falls back to the relay / verified WAN / LAN URL.
+pub fn start_cloudflare_http_sender(local_port: u16) -> Result<(CloudflaredProcess, String), String> {
+    start_cloudflare_tunnel_with_scheme(local_port, "http")
 }
 
 /// Starts a local loopback bridge (`cloudflared access tcp --hostname <slug>.trycloudflare.com
@@ -831,26 +894,41 @@ pub fn start_cloudflare_receiver_bridge(
 mod tests {
     use super::*;
 
+    /// Regression: the Quick Tunnel banner with the assigned hostname is logged at INF level.
+    /// `--loglevel error` hid it, so every tunnel start timed out and the app silently fell back
+    /// to Bore while reporting Cloudflare as "not installed". The builder must request INFO.
     #[test]
-    fn cloudflared_arg_builder_enforces_quic_no_autoupdate_error_log_and_http2_fallback() {
-        let quic = build_cloudflared_tunnel_args(53319, "quic");
+    fn cloudflared_arg_builder_keeps_info_level_for_slug_detection_and_supports_http_origin() {
+        let tcp = build_cloudflared_tunnel_args(53319, "quic", "tcp");
         assert_eq!(
-            quic,
+            tcp,
             vec![
-                "tunnel",
-                "--url",
-                "tcp://127.0.0.1:53319",
-                "--protocol",
-                "quic",
-                "--no-autoupdate",
-                "--loglevel",
-                "error",
+                "tunnel".to_owned(),
+                "--url".to_owned(),
+                "tcp://127.0.0.1:53319".to_owned(),
+                "--protocol".to_owned(),
+                "quic".to_owned(),
+                "--no-autoupdate".to_owned(),
+                "--loglevel".to_owned(),
+                "info".to_owned(),
             ]
         );
-        let http2 = build_cloudflared_tunnel_args(53319, "http2");
+        assert!(
+            !tcp.iter().any(|arg| arg == "error"),
+            "error level hides the trycloudflare banner"
+        );
+        let http2 = build_cloudflared_tunnel_args(53319, "http2", "http");
         assert!(http2.contains(&"http2".to_string()));
+        assert!(http2.contains(&"http://127.0.0.1:53319".to_string()));
         assert!(http2.contains(&"--no-autoupdate".to_string()));
-        assert!(http2.contains(&"--loglevel".to_string()));
+        assert_eq!(
+            http2.get(http2.len() - 1).map(String::as_str),
+            Some("info")
+        );
+        // Unknown protocols/schemes degrade safely instead of producing an invalid URL.
+        let weird = build_cloudflared_tunnel_args(1024, "bogus", "bogus");
+        assert!(weird.contains(&"quic".to_string()));
+        assert!(weird.contains(&"tcp://127.0.0.1:1024".to_string()));
     }
 
     #[test]

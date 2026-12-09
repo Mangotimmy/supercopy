@@ -57,10 +57,103 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddrV4, TcpStream};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+/// Session-level progress shared by Lane A (striped large files) and Lane B (small files,
+/// duplicates, resumes).
+///
+/// Lane A previously reported **no progress at all**, so a photo/video batch froze the bar, speed
+/// and ETA while bytes kept flowing. Both lanes now add their file-byte deltas here and a
+/// ~100 ms-throttled emitter publishes `ShareCodeEvent::TransferProgress`.
+struct ProgressMeter {
+    started: Instant,
+    total: AtomicU64,
+    done: AtomicU64,
+    current: Mutex<String>,
+    last_emit: Mutex<Instant>,
+}
+
+impl ProgressMeter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Instant::now(),
+            total: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            current: Mutex::new(String::new()),
+            last_emit: Mutex::new(Instant::now() - Duration::from_millis(200)),
+        })
+    }
+
+    /// Announces bytes that belong to the current wave (keeps the bar monotonic per wave).
+    fn add_total(&self, bytes: u64) {
+        if bytes > 0 {
+            self.total.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Records completed file bytes (already-skipped/duplicate files call this once with their size).
+    fn add_done(&self, bytes: u64) {
+        if bytes > 0 {
+            self.done.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn set_current(&self, file: &str) {
+        if file.is_empty() {
+            return;
+        }
+        if let Ok(mut current) = self.current.lock() {
+            if current.as_str() != file {
+                current.clear();
+                current.push_str(file);
+            }
+        }
+    }
+
+    fn emit(&self, sending: bool, on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync)) {
+        let done = self.done.load(Ordering::Relaxed);
+        let total = self.total.load(Ordering::Relaxed).max(done).max(1);
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.05);
+        let bps = (done as f64 / elapsed) as u64;
+        let left = total.saturating_sub(done);
+        let eta = if bps > 0 { left / bps } else { 0 };
+        let current_file = self
+            .current
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        on_status(ShareCodeEvent::TransferProgress {
+            sending,
+            current_file,
+            bytes_transferred: done.min(total),
+            total_bytes: total,
+            bytes_per_sec: bps,
+            eta_seconds: eta,
+        });
+    }
+
+    /// Emits at most once per 100 ms (callers may invoke this per chunk).
+    fn maybe_emit(&self, sending: bool, on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync)) {
+        let due = self
+            .last_emit
+            .lock()
+            .map(|mut last| {
+                if last.elapsed() >= Duration::from_millis(100) {
+                    *last = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if due {
+            self.emit(sending, on_status);
+        }
+    }
+}
 
 /// Secondary data-stream wire preface (`"SCW2"`), enabling up to 7 parallel authenticated TCP
 /// data sockets on the exact same Share-Code / Cloudflare Tunnel port.
@@ -271,6 +364,19 @@ pub fn decode_v3_hello_frame(body: &[u8]) -> Option<V3PeerHello> {
     })
 }
 
+/// Removes and returns everything currently queued for the next batch, or `None` when empty.
+///
+/// The queue is shared with the accept loop and the UI, so it is only emptied when a batch really
+/// starts; anything enqueued during a batch stays for the next session.
+fn take_pending_paths(pending: &Arc<Mutex<Vec<PathBuf>>>) -> Option<Vec<PathBuf>> {
+    let mut guard = pending.lock().ok()?;
+    if guard.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(&mut *guard))
+    }
+}
+
 /// Serves an authenticated `v3` peer over `EncryptedFrameCodec` with:
 /// - Streaming multi-wave dispatch (`DEFAULT_STREAMING_WAVE_MAX_FILES` files per wave)
 /// - Multi-stream Dual-Lane execution (Lane A: up to 6 `SCW2` striped streams for large files;
@@ -282,8 +388,7 @@ pub fn serve_v3_encrypted_peer(
     stream: &mut TcpStream,
     codec: &mut EncryptedFrameCodec,
     session_id: u32,
-    pending: &mut Option<Vec<PathBuf>>,
-    batch_rx: &mpsc::Receiver<Vec<PathBuf>>,
+    pending_paths: &Arc<Mutex<Vec<PathBuf>>>,
     data_stream_rx: &mpsc::Receiver<AcceptedDataStream>,
     clipboard_rx: Option<&mpsc::Receiver<ClipboardPayload>>,
     state: &Arc<Mutex<ShareSessionState>>,
@@ -331,12 +436,10 @@ pub fn serve_v3_encrypted_peer(
         on_status, cancel, peer_reset,
     );
 
-    while let Ok(paths) = batch_rx.try_recv() {
-        if !paths.is_empty() {
-            *pending = Some(paths);
-        }
-    }
-
+    // Files queued by the UI live in the shared pending queue. They are taken only when a batch
+    // actually starts, so anything queued while a batch is streaming stays queued for the next
+    // session instead of being handed to a session that is about to return (previously lost).
+    let mut pending: Option<Vec<PathBuf>> = take_pending_paths(pending_paths);
     let mut last_beacon = Instant::now() - PERSISTENT_BEACON_INTERVAL;
     loop {
         if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
@@ -347,17 +450,15 @@ pub fn serve_v3_encrypted_peer(
             return;
         }
         if pending.is_none() {
+            pending = take_pending_paths(pending_paths);
+        }
+        if pending.is_none() {
             if watchdog.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
                 peer_end.mark_local_stop();
                 let _ = codec.write_frame(stream, EncryptedFrameKind::Control, b"CLOSE");
                 let _ = stream.shutdown(Shutdown::Both);
                 cancel.store(true, Ordering::SeqCst);
                 return;
-            }
-            while let Ok(paths) = batch_rx.try_recv() {
-                if !paths.is_empty() {
-                    *pending = Some(paths);
-                }
             }
             if pending.is_none() {
                 if let Some(clip_rx) = clipboard_rx {
@@ -423,6 +524,9 @@ pub fn serve_v3_encrypted_peer(
         let paths = pending.take().unwrap_or_default();
         let skip_cache = skip_build_caches.load(Ordering::Relaxed);
         let payload_is_dir = paths.iter().any(|p| p.is_dir());
+        // Keep a copy so a failed session can put the batch back for the next attempt instead of
+        // silently dropping files the user already queued.
+        let batch_paths = paths.clone();
         let walker_rx = spawn_streaming_walker(paths, skip_cache, Arc::clone(cancel));
 
         if let Ok(mut guard) = state.lock() {
@@ -437,6 +541,8 @@ pub fn serve_v3_encrypted_peer(
         let mut grand_total_bytes: u64 = 0;
         let mut wave_count: usize = 0;
         let mut failure: Option<String> = None;
+        // One session-level meter shared by every wave/lane (Lane A used to report nothing).
+        let meter = ProgressMeter::new();
 
         loop {
             let wave_items = drain_streaming_wave(&walker_rx, wave_max_files);
@@ -580,6 +686,7 @@ pub fn serve_v3_encrypted_peer(
                 cancel,
                 watchdog,
                 on_status,
+                &meter,
             ) {
                 Ok(sent) => grand_total_bytes = grand_total_bytes.saturating_add(sent),
                 Err(e) => {
@@ -599,7 +706,25 @@ pub fn serve_v3_encrypted_peer(
         }
 
         watchdog.set_transfer_active(false);
+        // A user stop / "Disconnect & reset" mid-batch must tell the receiver explicitly, otherwise
+        // it only sees a broken socket and retries for ~20 s before showing "disconnected".
+        let stopping = cancel.load(Ordering::SeqCst) || peer_reset.load(Ordering::SeqCst);
+        if stopping {
+            peer_end.mark_local_stop();
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = codec.write_frame(stream, EncryptedFrameKind::Control, b"CLOSE");
+            let _ = stream.flush();
+        }
         let _ = stream.shutdown(Shutdown::Both);
+        // A session that fails before delivering the batch must not swallow the queued paths: put
+        // them back in front of the shared queue so the next session/reconnect retries them.
+        if failure.is_some() && !stopping {
+            if let Ok(mut queue) = pending_paths.lock() {
+                let mut requeued = batch_paths;
+                requeued.extend(std::mem::take(&mut *queue));
+                *queue = requeued;
+            }
+        }
         match failure {
             None => {
                 // The batch completed: closing the connection afterwards is not a disconnect.
@@ -638,6 +763,7 @@ fn send_v3_wave_dual_lane(
     cancel: &Arc<AtomicBool>,
     watchdog: &AutoCloseWatchdog,
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+    meter: &Arc<ProgressMeter>,
 ) -> Result<u64, String> {
     // Classify files into Lane A (fresh large files > 256 KiB for parallel striping) vs Lane B
     // (small files, duplicates, and resumed partial files).
@@ -645,6 +771,14 @@ fn send_v3_wave_dual_lane(
     let mut lane_b_items: Vec<(ManifestFileEntry, PathBuf, Option<DuplicateOfEntry>, u64)> =
         Vec::new();
     let mut skipped_total = 0u64;
+    // Files owned by this wave: a local `DuplicateOf` clone may only reference a file that was
+    // already delivered in an earlier wave. Referencing one from this wave races with Lane A
+    // (the source may not exist yet), which used to fail the whole batch with
+    // "CopyFileW(...) failed: The system cannot find the file specified".
+    let wave_rel_paths: std::collections::HashSet<&str> = entries
+        .iter()
+        .map(|(entry, _)| entry.relative_path.as_str())
+        .collect();
 
     for (entry, src_path) in entries {
         let off = offset_map
@@ -661,8 +795,10 @@ fn send_v3_wave_dual_lane(
             if let Ok(Some(dup)) =
                 dedupe.check_or_register(&entry.relative_path, src_path, entry.size)
             {
-                lane_b_items.push((entry.clone(), src_path.clone(), Some(dup), 0));
-                continue;
+                if !wave_rel_paths.contains(dup.source_rel_path.as_str()) {
+                    lane_b_items.push((entry.clone(), src_path.clone(), Some(dup), 0));
+                    continue;
+                }
             }
         }
         if !extra_streams.is_empty() && off == 0 && entry.size > SMALL_FILE_THRESHOLD_BYTES {
@@ -681,9 +817,15 @@ fn send_v3_wave_dual_lane(
     let (lane_a_digests, lane_b_bytes) = if !lane_a_large.is_empty() && !extra_streams.is_empty() {
         let cancel_a = Arc::clone(cancel);
         let large_list = lane_a_large.clone();
+        let meter_a = Arc::clone(meter);
+        let meter_b = Arc::clone(meter);
+        // Every byte of this wave is known before the lanes start: the bar can move immediately,
+        // including bytes already skipped/duplicated locally.
+        meter.add_total(wave_bytes);
+        meter.add_done(skipped_total);
         let (a_res, b_res) = run_dual_lane_concurrent(
             move || -> Result<Vec<(u32, u64, [u8; 32])>, String> {
-                send_lane_a_striped_sequence(large_list, extra_streams, &cancel_a)
+                send_lane_a_striped_sequence(large_list, extra_streams, &cancel_a, &meter_a, on_status)
             },
             || -> Result<u64, String> {
                 send_lane_b_control_stream(
@@ -695,12 +837,15 @@ fn send_v3_wave_dual_lane(
                     cancel,
                     watchdog,
                     on_status,
+                    &meter_b,
                 )
             },
         )?;
         (a_res, b_res)
     } else {
         drop(extra_streams);
+        meter.add_total(wave_bytes);
+        meter.add_done(skipped_total);
         let b_res = send_lane_b_control_stream(
             ctrl_stream,
             ctrl_codec,
@@ -710,6 +855,7 @@ fn send_v3_wave_dual_lane(
             cancel,
             watchdog,
             on_status,
+            meter,
         )?;
         (Vec::new(), b_res)
     };
@@ -746,6 +892,8 @@ fn send_lane_a_striped_sequence(
     files: Vec<(ManifestFileEntry, PathBuf)>,
     mut streams: Vec<(TcpStream, Option<EncryptedFrameCodec>)>,
     cancel: &Arc<AtomicBool>,
+    meter: &Arc<ProgressMeter>,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) -> Result<Vec<(u32, u64, [u8; 32])>, String> {
     // Re-key/keep one codec per stream across all files? Since `send_file_striped_3stage` consumes
     // `streams`, we pass each file through `send_file_striped_3stage` when there's 1 file, or for
@@ -753,14 +901,40 @@ fn send_lane_a_striped_sequence(
     let mut digests = Vec::with_capacity(files.len());
     if files.len() == 1 {
         let (entry, path) = &files[0];
-        let stats = send_file_striped_3stage(
-            path,
-            entry.file_id,
-            streams,
-            DEFAULT_STRIPE_CHUNK_BYTES,
-            true,
-            cancel,
-        )?;
+        let file_name = entry.relative_path.clone();
+        meter.set_current(&file_name);
+        meter.emit(true, on_status);
+        // `send_file_striped_3stage` blocks internally: a scoped watcher publishes the meter
+        // (~10 Hz) while its chunk workers update it, so the UI never freezes.
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_for_watch = Arc::clone(&stop_watch);
+        let meter_for_watch = Arc::clone(meter);
+        let stats = std::thread::scope(|scope| -> Result<_, String> {
+            scope.spawn(|| {
+                while !stop_for_watch.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(90));
+                    meter_for_watch.maybe_emit(true, on_status);
+                }
+            });
+            let meter_cb = Arc::clone(meter);
+            let name_cb = file_name.clone();
+            let progress = Arc::new(move |bytes: u64| {
+                meter_cb.add_done(bytes);
+                meter_cb.set_current(&name_cb);
+            });
+            let result = send_file_striped_3stage(
+                path,
+                entry.file_id,
+                std::mem::take(&mut streams),
+                DEFAULT_STRIPE_CHUNK_BYTES,
+                true,
+                cancel,
+                progress,
+            );
+            stop_watch.store(true, Ordering::Relaxed);
+            result
+        })?;
+        meter.emit(true, on_status);
         digests.push((entry.file_id, entry.size, stats.sha256));
         return Ok(digests);
     }
@@ -770,6 +944,7 @@ fn send_lane_a_striped_sequence(
     let mut compressor = NtdllCompressor::new();
     let stream_count = streams.len();
     for (entry, path) in files {
+        meter.set_current(&entry.relative_path);
         let mut reader = open_shared_read_resilient(&path)?;
         let skip_ext = should_skip_extension(&path);
         let prioritize_media =
@@ -824,6 +999,8 @@ fn send_lane_a_striped_sequence(
             if let Some(enc) = codec_opt.as_mut() {
                 enc.write_frame(s, EncryptedFrameKind::DataChunk, &wire)?;
             }
+            meter.add_done(want_len as u64);
+            meter.maybe_emit(true, on_status);
         }
         // Per-file EOF sentinel on every stream so receivers finish this file cleanly
         let eof = StripedChunkHeader {
@@ -852,36 +1029,29 @@ fn send_lane_b_control_stream(
     stream: &mut TcpStream,
     codec: &mut EncryptedFrameCodec,
     items: &[(ManifestFileEntry, PathBuf, Option<DuplicateOfEntry>, u64)],
-    wave_bytes: u64,
+    _wave_bytes: u64,
     already_skipped: u64,
     cancel: &AtomicBool,
     watchdog: &AutoCloseWatchdog,
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+    meter: &Arc<ProgressMeter>,
 ) -> Result<u64, String> {
     let mut packer = SmallFilePacker::default();
     let mut compressor = NtdllCompressor::new();
     let mut streamed_now = already_skipped;
     let mut sent_total = 0u64;
-    let batch_total = wave_bytes.max(1);
-    let started = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_millis(200);
+    // Lane B reports cumulative file bytes; translate them into meter deltas so Lane A adds the
+    // rest of the same wave and the published progress is the session total.
+    let mut meter_seen = already_skipped;
 
-    let emit_progress = |name: &str, streamed: u64, last_emit: &mut Instant| {
-        if last_emit.elapsed() >= Duration::from_millis(100) || streamed >= batch_total {
-            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let bps = (streamed as f64 / elapsed) as u64;
-            let left = batch_total.saturating_sub(streamed);
-            let eta = if bps > 0 { left / bps } else { 0 };
-            on_status(ShareCodeEvent::TransferProgress {
-                sending: true,
-                current_file: name.to_owned(),
-                bytes_transferred: streamed.min(batch_total),
-                total_bytes: batch_total,
-                bytes_per_sec: bps,
-                eta_seconds: eta,
-            });
-            *last_emit = Instant::now();
-        }
+    let mut emit_progress = |name: &str, streamed: u64, last_emit: &mut Instant| {
+        let delta = streamed.saturating_sub(meter_seen);
+        meter_seen = streamed;
+        meter.add_done(delta);
+        meter.set_current(name);
+        meter.maybe_emit(true, on_status);
+        *last_emit = Instant::now();
     };
 
     let flush_small = |stream: &mut TcpStream,
@@ -1124,6 +1294,9 @@ pub fn receive_v3_encrypted_stream(
     let mut peer_hostname = String::new();
     let mut peer_transport_mode = "tcp".to_string();
     let mut peer_relay_mode = String::new();
+    // Shared by Lane A (large striped files) and Lane B (small files) so progress/ETA never
+    // freezes during a photo/video batch.
+    let meter = ProgressMeter::new();
 
     // Send our encrypted HELLO frame immediately so the host sees our real PC hostname.
     let local_hello = V3PeerHello {
@@ -1350,9 +1523,18 @@ pub fn receive_v3_encrypted_stream(
         let (lane_a_digests, _lane_b_received) =
             if !lane_a_plan.is_empty() && !extra_streams.is_empty() {
                 let cancel_a = Arc::clone(cancel);
+                let meter_a = Arc::clone(&meter);
+                meter.add_total(offer.total_bytes);
+                meter.add_done(skipped_bytes);
                 run_dual_lane_concurrent(
                     move || -> Result<HashMap<u32, [u8; 32]>, String> {
-                        receive_lane_a_striped_sequence(lane_a_plan, extra_streams, &cancel_a)
+                        receive_lane_a_striped_sequence(
+                            lane_a_plan,
+                            extra_streams,
+                            &cancel_a,
+                            &meter_a,
+                            on_status,
+                        )
                     },
                     || -> Result<u64, String> {
                         receive_lane_b_control_stream(
@@ -1460,11 +1642,42 @@ fn receive_lane_a_striped_sequence(
     files: Vec<(u32, PathBuf, u64)>,
     mut streams: Vec<(TcpStream, Option<EncryptedFrameCodec>)>,
     cancel: &Arc<AtomicBool>,
+    meter: &Arc<ProgressMeter>,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) -> Result<HashMap<u32, [u8; 32]>, String> {
     let mut digests = HashMap::with_capacity(files.len());
     if files.len() == 1 {
         let (file_id, part_path, size) = &files[0];
-        let stats = receive_file_striped_parallel(part_path, *file_id, *size, streams, cancel)?;
+        let name = part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        meter.set_current(&name);
+        meter.emit(false, on_status);
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_for_watch = Arc::clone(&stop_watch);
+        let meter_for_watch = Arc::clone(meter);
+        let stats = std::thread::scope(|scope| -> Result<_, String> {
+            scope.spawn(|| {
+                while !stop_for_watch.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(90));
+                    meter_for_watch.maybe_emit(false, on_status);
+                }
+            });
+            let meter_cb = Arc::clone(meter);
+            let progress = Arc::new(move |bytes: u64| meter_cb.add_done(bytes));
+            let result = receive_file_striped_parallel(
+                part_path,
+                *file_id,
+                *size,
+                std::mem::take(&mut streams),
+                cancel,
+                progress,
+            );
+            stop_watch.store(true, Ordering::Relaxed);
+            result
+        })?;
+        meter.emit(false, on_status);
         digests.insert(*file_id, stats.sha256);
         return Ok(digests);
     }
@@ -1490,10 +1703,17 @@ fn receive_lane_a_striped_sequence(
         }
 
         let part_ref = &part_path;
+        meter.set_current(
+            &part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         std::thread::scope(|s| -> Result<(), String> {
             let mut handles = Vec::with_capacity(streams.len());
             for (stream, codec_opt) in streams.iter_mut() {
                 let cancel_ref = cancel;
+                let meter_c = Arc::clone(meter);
                 handles.push(s.spawn(move || -> Result<(), String> {
                     let mut file = OpenOptions::new()
                         .write(true)
@@ -1519,6 +1739,8 @@ fn receive_lane_a_striped_sequence(
                             .map_err(|e| format!("Lane A seek {}: {e}", hdr.offset))?;
                         file.write_all(&plain)
                             .map_err(|e| format!("Lane A write: {e}"))?;
+                        meter_c.add_done(plain.len() as u64);
+                        meter_c.maybe_emit(false, on_status);
                     }
                     Ok(())
                 }));

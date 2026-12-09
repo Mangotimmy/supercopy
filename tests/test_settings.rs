@@ -296,6 +296,9 @@ fn settings_json_roundtrip_preserves_every_field() {
         shortcut_toggle_graph: "Ctrl+G".to_string(),
         shortcut_edit_path: "Ctrl+L".to_string(),
         developer_mode: true,
+        window_glass: true,
+        glass_strength: 0.42,
+        background_image: "C:\\Pictures\\bg.png".to_string(),
     };
 
     let json = custom.to_json();

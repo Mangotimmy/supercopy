@@ -254,9 +254,13 @@ pub fn mutual_handshake_peer_with_nonce<S: Read + Write>(
 /// is banned for the remainder of the session. Loopback addresses (`127.0.0.1` / `::1`)
 /// are exempt when `exempt_loopback` is true so local relay bridges (`cloudflared` / `bore`)
 /// do not lock out legitimate peers behind localhost forwarding unless explicitly enforced.
+/// [`Self::for_share_listener`] additionally exempts private, link-local and RFC 6598
+/// (`100.64.0.0/10`, CGNAT/Tailscale) peers: a friend's app reconnecting after each batch must
+/// never be silently banned by the anti-internet-scan counter.
 pub struct IpBanTracker {
     max_failures: u32,
     exempt_loopback: bool,
+    exempt_private: bool,
     failures: Mutex<HashMap<IpAddr, u32>>,
 }
 
@@ -266,18 +270,56 @@ impl Default for IpBanTracker {
     }
 }
 
+/// `true` for the RFC 6598 shared address space (`100.64.0.0/10`).
+fn is_shared_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
 impl IpBanTracker {
     pub fn new(max_failures: u32, exempt_loopback: bool) -> Self {
         Self {
             max_failures: max_failures.max(1),
             exempt_loopback,
+            exempt_private: false,
             failures: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Tracker for the share-code listener: loopback relays and private/link-local/CGNAT peers are
+    /// never locked out (they are friends on a LAN/VPN, not internet scanners).
+    pub fn for_share_listener(max_failures: u32) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            exempt_loopback: true,
+            exempt_private: true,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_exempt(&self, ip: IpAddr) -> bool {
+        if self.exempt_loopback && ip.is_loopback() {
+            return true;
+        }
+        if self.exempt_private {
+            return match ip {
+                IpAddr::V4(v4) => {
+                    v4.is_private() || v4.is_link_local() || is_shared_v4(v4) || v4.is_loopback()
+                }
+                IpAddr::V6(v6) => {
+                    let first = v6.octets()[0];
+                    v6.is_loopback()
+                        || v6.is_unicast_link_local()
+                        || (first & 0xFE) == 0xFC // fc00::/7 unique-local
+                }
+            };
+        }
+        false
+    }
+
     /// Returns `true` if `ip` has reached or exceeded the failure threshold and must be dropped.
     pub fn is_banned(&self, ip: IpAddr) -> bool {
-        if self.exempt_loopback && ip.is_loopback() {
+        if self.is_exempt(ip) {
             return false;
         }
         let guard = self.failures.lock().unwrap_or_else(|p| p.into_inner());
@@ -286,7 +328,7 @@ impl IpBanTracker {
 
     /// Records one authentication failure for `ip` and returns `true` if `ip` is now banned.
     pub fn record_failure(&self, ip: IpAddr) -> bool {
-        if self.exempt_loopback && ip.is_loopback() {
+        if self.is_exempt(ip) {
             return false;
         }
         let mut guard = self.failures.lock().unwrap_or_else(|p| p.into_inner());
@@ -643,8 +685,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     #[test]
-    fn key_derivation_and_constant_time_compare() {
-        let s1 = generate_session_secret().expect("BCryptGenRandom secret");
+    fn key_derivation_and_constant_time_compare() {        let s1 = generate_session_secret().expect("BCryptGenRandom secret");
         let s2 = generate_session_secret().expect("second secret");
         assert_ne!(s1, s2, "two 128-bit random secrets must differ");
 
@@ -846,5 +887,38 @@ mod tests {
             wd.evaluate_at_ms(5_600_000),
             AutoCloseStatus::ExpiredConnectedIdle
         );
+    }
+
+    /// A friend behind a LAN/Tailscale relay retries after every batch; the anti-scanning ban must
+    /// never lock those peers out. Only publicly routable addresses are banned.
+    #[test]
+    fn share_listener_ban_tracker_exempts_private_link_local_and_cgnat_peers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let tracker = IpBanTracker::for_share_listener(3);
+
+        let exempt = [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(192, 168, 5, 10),
+            Ipv4Addr::new(10, 0, 0, 7),
+            Ipv4Addr::new(172, 16, 3, 4),
+            Ipv4Addr::new(169, 254, 1, 2),
+            Ipv4Addr::new(100, 64, 0, 1),   // RFC 6598 (Tailscale / CGNAT)
+            Ipv4Addr::new(100, 100, 5, 6),  // Tailscale 100.64/10
+        ];
+        for ip in exempt {
+            let addr = IpAddr::V4(ip);
+            for _ in 0..10 {
+                assert!(!tracker.record_failure(addr), "{ip} must never be banned");
+            }
+            assert!(!tracker.is_banned(addr), "{ip} must never be banned");
+        }
+
+        let public = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        assert!(!tracker.record_failure(public));
+        assert!(!tracker.record_failure(public));
+        assert!(tracker.record_failure(public), "3rd public failure must ban");
+        assert!(tracker.is_banned(public));
+        tracker.record_success(public);
+        assert!(!tracker.is_banned(public), "success must reset the counter");
     }
 }

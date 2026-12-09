@@ -27,7 +27,7 @@ use crate::core::types::{CopyOptions, CopyProgress, JobItem, JobKind, TransferMo
 use crate::core::undo::rollback_transaction;
 use crate::net_transfer::clipboard_portal::ClipboardPayload;
 use crate::net_transfer::discovery::{
-    create_discovery_udp_socket, decode_discovery_beacon, enumerate_physical_ipv4_addresses,
+    create_discovery_udp_socket, decode_discovery_beacon,
 };
 use crate::net_transfer::multipath_nic::enumerate_multipath_nics;
 use crate::net_transfer::share_code::{
@@ -1464,12 +1464,15 @@ fn exec_share(
     };
 
     let handle = if lan_only {
-        let ips = enumerate_physical_ipv4_addresses();
-        let advertise = if ips.is_empty() {
-            vec![std::net::Ipv4Addr::LOCALHOST]
-        } else {
-            ips
-        };
+        // Never advertise loopback as a LAN endpoint: a peer that receives 127.0.0.1 can never
+        // reach this machine. With no physical NIC, fall back to virtual adapters (a VM guest's
+        // bridged/NAT NIC) and otherwise leave the list empty for the NAT layer to fill.
+        let mut ips = crate::net_transfer::discovery::enumerate_ipv4_addresses_with_mode(false);
+        if ips.is_empty() {
+            ips = crate::net_transfer::discovery::enumerate_ipv4_addresses_with_mode(true);
+        }
+        ips.retain(|ip| !ip.is_loopback());
+        let advertise = ips;
         start_persistent_share_sender_v3(
             PersistentSenderOptions {
                 mode: ShareTransportMode::Tcp,

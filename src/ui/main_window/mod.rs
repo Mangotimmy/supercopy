@@ -292,6 +292,10 @@ pub const TAB_SETTINGS: u8 = 2;
 pub const TAB_BROWSER: u8 = 3;
 pub const TAB_REMOTE_SITES: u8 = 4;
 pub const TAB_LAN_TRANSFER: u8 = 5;
+/// "What do you want to do" Home page (default when the queue is empty).
+pub const TAB_HOME: u8 = 6;
+/// Job Management page (moved out of the app menu).
+pub const TAB_JOBS: u8 = 7;
 /// Rolling speed history length for the Fluent sparkline (about one minute at 1 Hz).
 const SPEED_HISTORY_SAMPLES: usize = 60;
 /// Bottom edge of the resize band the custom frame reports through `WM_NCHITTEST`.
@@ -534,6 +538,8 @@ pub struct CommandLineOptions {
     pub uninstall_app: bool,
     /// `/job=<name>`: execute a named job from `jobs.json`.
     pub job_name: String,
+    /// `--show-tour`: open the quick tour after startup (used by the installer's first launch).
+    pub show_tour: bool,
     /// `--auto-close`: close window when transfer completes without errors.
     pub auto_close: bool,
     /// `--tray`: run in tasktray minimized.
@@ -630,6 +636,7 @@ impl CommandLineOptions {
                     }
                 }
                 "--enqueue" => options.enqueue_if_busy = true,
+                "--show-tour" | "--tour" => options.show_tour = true,
                 "--tab" => {
                     if index + 1 < arguments.len() {
                         index += 1;
@@ -639,6 +646,8 @@ impl CommandLineOptions {
                             "settings" => Some(TAB_SETTINGS),
                             "sites" | "remote" => Some(TAB_REMOTE_SITES),
                             "lan" | "p2p" => Some(TAB_LAN_TRANSFER),
+                            "home" => Some(TAB_HOME),
+                            "jobs" | "tasks" => Some(TAB_JOBS),
                             _ => None,
                         };
                     }
@@ -1172,19 +1181,26 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
             active_mode,
             fallback_reason,
             ..
-        } => {
-            if fallback_reason.is_some() {
+        } => match fallback_reason.as_deref() {
+            // Only a genuinely absent cloudflared.exe may claim "not installed"; a start failure
+            // (timeout, blocked edge, signature) must show the real reason instead.
+            Some("cloudflared_missing") => fill_template(
+                crate::ui::i18n::tf("share.relay.cloudflare_missing_fallback"),
+                &[active_mode.clone()],
+            ),
+            Some(reason) => {
+                // Keep the status line readable: the full stderr tail is in the P2P log.
+                let short: String = reason.chars().take(160).collect();
                 fill_template(
-                    crate::ui::i18n::tf("share.relay.cloudflare_missing_fallback"),
-                    &[active_mode.clone()],
-                )
-            } else {
-                fill_template(
-                    crate::ui::i18n::tf("share.relay.active_mode"),
-                    &[active_mode.clone()],
+                    crate::ui::i18n::tf("share.relay.cloudflare_failed_fallback"),
+                    &[short, active_mode.clone()],
                 )
             }
-        }
+            None => fill_template(
+                crate::ui::i18n::tf("share.relay.active_mode"),
+                &[active_mode.clone()],
+            ),
+        },
         Ev::SenderWaitingForFiles => t("share.status.sender_waiting_files").to_string(),
         Ev::SenderMapping {
             mapped,
@@ -1263,6 +1279,8 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
         Ev::SenderPeerDisconnected => {
             crate::ui::i18n::tf("share.status.peer_disconnected").to_string()
         }
+        // Not user-visible: the handler recomputes the QR and continues.
+        Ev::BrowserUrlReady => String::new(),
         Ev::Stopped => t("share.status.stopped").to_string(),
     }
 }
@@ -1443,9 +1461,15 @@ pub struct MainWindow {
     modal_anim_t: f32,
     modal_share_code: String,
     modal_share_meta: String,
+    /// Actual transport label reported by the relay ("Cloudflare Tunnel", "Bore (bore.pub)", …).
+    modal_share_transport: String,
     modal_share_status: String,
     modal_share_copied: bool,
     modal_share_qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    /// Browser URL currently encoded in the QR (empty = no browser-reachable URL).
+    modal_share_url: String,
+    /// `true` when the URL only works from the same LAN/VPN (shown as an honest caption).
+    modal_share_url_private: bool,
     modal_share_skip_cache: bool,
     modal_share_clipboard_sync: bool,
     clipboard_listener_active: bool,
@@ -1505,6 +1529,10 @@ pub struct MainWindow {
     composer_layout: Layout,
     /// Startup layer is on screen.
     startup_preparing: bool,
+    /// The last-session snapshot was already considered for this launch (restore only once).
+    session_restored: bool,
+    /// `--show-tour` requested opening the quick tour once the startup layer is gone.
+    pending_show_tour: bool,
     startup_started: Instant,
     /// The window has produced its first frame, so the startup layer may leave.
     startup_frame_done: bool,
@@ -1532,6 +1560,10 @@ pub struct MainWindow {
     settings_view: HWND,
     settings_view_lang: Option<crate::ui::i18n::Language>,
     settings_view_dark: bool,
+    /// Job definitions shown by the Jobs page (refreshed when the page opens).
+    jobs: Vec<crate::platform::jobs::JobDefinition>,
+    /// Selected job row on the Jobs page.
+    jobs_selected: usize,
     transient_mounts: Vec<crate::core::remote::credentials::FtpSite>,
     saved_mounts_cache: Vec<crate::core::remote::credentials::FtpSite>,
     mount_scroll: usize,
@@ -1717,9 +1749,12 @@ impl MainWindow {
             modal_anim_t: 1.0,
             modal_share_code: String::new(),
             modal_share_meta: String::new(),
+            modal_share_transport: String::new(),
             modal_share_status: String::new(),
             modal_share_copied: false,
             modal_share_qr: None,
+            modal_share_url: String::new(),
+            modal_share_url_private: false,
             modal_share_skip_cache: false,
             modal_share_clipboard_sync: false,
             clipboard_listener_active: false,
@@ -1762,6 +1797,8 @@ impl MainWindow {
             composer_draft_destination: String::new(),
             composer_layout: Layout::default(),
             startup_preparing: false,
+            session_restored: false,
+            pending_show_tour: false,
             startup_started: Instant::now(),
             startup_frame_done: false,
             sunken_edit_brush: HBRUSH::default(),
@@ -1780,6 +1817,8 @@ impl MainWindow {
             settings_view: HWND(std::ptr::null_mut()),
             settings_view_lang: None,
             settings_view_dark: false,
+            jobs: Vec::new(),
+            jobs_selected: 0,
             transient_mounts: Vec::new(),
             saved_mounts_cache: crate::core::remote::credentials::load_sites(),
             mount_scroll: 0,
@@ -2007,7 +2046,7 @@ impl MainWindow {
             // nested loop is not flooded with 16–33 ms WM_TIMER paints while the dialog is up.
             (*window).stop_motion();
         }
-        crate::ui::whats_new_dialog::show_p2p_received_dialog(
+        let send_back = crate::ui::whats_new_dialog::show_p2p_received_dialog(
             hwnd, &recv_dir, &items, verified, is_dark, dpi,
         );
         unsafe {
@@ -2015,6 +2054,16 @@ impl MainWindow {
             if was_animating {
                 // Resume the interrupted Fluent animation instead of leaving it frozen mid-way.
                 (*window).start_motion(240);
+            }
+            if let Some(paths) = send_back {
+                if !paths.is_empty() {
+                    // Two-way transfer: host the received files again from this side and copy the
+                    // new code, so the peer can connect back and pull them.
+                    (*window).lan_ws.queued_paths = paths;
+                    (*window).lan_ws.queued_excluded.clear();
+                    (*window).navigate_to(TAB_LAN_TRANSFER);
+                    (*window).start_wan_share_code_modal();
+                }
             }
             (*window).invalidate();
         }
@@ -2135,8 +2184,13 @@ impl MainWindow {
         };
 
         let mut ok = true;
-        let require = |condition: bool, ok: &mut bool| {
+        let mut check_no = 0u32;
+        let mut require = |condition: bool, ok: &mut bool| {
+            check_no += 1;
             if !condition {
+                // Named steps are not threaded through every check; the counter plus the log
+                // order pinpoints the failing block (also useful in the field).
+                selftest_note(&format!("check #{check_no} failed"));
                 *ok = false;
             }
         };
@@ -2196,6 +2250,7 @@ impl MainWindow {
             if !self.app_icon.is_invalid() {
                 require(self.tray.self_test(self.hwnd, self.app_icon), &mut ok);
             } else {
+                crate::platform::console::log_event("SELFTEST", "tray app icon missing");
                 ok = false;
             }
         } else {
@@ -2237,6 +2292,7 @@ impl MainWindow {
                 );
             }
         } else {
+            crate::platform::console::log_event("SELFTEST", "TaskbarCreated message missing");
             ok = false;
         }
         pump_for(self, &mut quit_received, &mut quit_code, 80);
@@ -2609,6 +2665,9 @@ impl MainWindow {
 
         if options.portable_mode {
             crate::platform::portable::set_portable_mode_override(true);
+        }
+        if options.show_tour {
+            self.pending_show_tour = true;
         }
         if !options.journal_path.trim().is_empty() {
             self.options.resume_journal_path = Some(options.journal_path.trim().to_string());
@@ -3210,6 +3269,17 @@ impl MainWindow {
                 if self.modal_share_clipboard_sync {
                     self.push_local_clipboard_to_wan_peer(false);
                 }
+                // Auto-detect a share code pasted/copied from a chat app while idle. Detection
+                // itself is cheap; the prompt is deduplicated by `last_sniffed_share_code`.
+                if self.modal_kind == crate::ui::renderer::FluentModalKind::None
+                    && !self.onboarding_open
+                    && !self.self_test_mode
+                    && !self.lan_ws.share_recv_active
+                    && !self.lan_ws.transfer_active
+                    && self.wan_share_sender.is_none()
+                {
+                    self.try_sniff_clipboard_share_code(true);
+                }
                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
@@ -3743,15 +3813,9 @@ impl MainWindow {
                     let old_render_mode = self.settings.render_mode.clone();
                     if let Some(updated) = SettingsDialog::get_embedded_settings(self.settings_view) {
                         self.settings = updated;
-                        // An issued share code keeps its port; the new setting applies next session.
-                        if let Some(port) = self.wan_share_sender.as_ref().map(|handle| handle.port) {
-                            if port != self.settings.lan_share_code_port {
-                                self.modal_share_status = crate::ui::i18n::t(
-                                    "share.status.port_changed_next_session",
-                                )
-                                .to_string();
-                            }
-                        }
+                        self.apply_lan_settings();
+                        self.renderer
+                            .set_background_image(&self.settings.background_image);
                         self.theme_mode = match self.settings.theme_mode.as_str() {
                             "dark" => ThemeMode::Dark,
                             "light" => ThemeMode::Light,
@@ -3766,34 +3830,6 @@ impl MainWindow {
                             &self.settings.custom_font_name,
                             self.settings.custom_font_size,
                         );
-                        let new_lan_cfg =
-                            crate::net_transfer::udp_transport::LanTransferConfig::from_settings(
-                                &self.settings,
-                            );
-                        if !self.lan_ws.transfer_active
-                            && self.lan_ws.service.is_some()
-                            && new_lan_cfg.base_port != self.lan_ws.active_port
-                        {
-                            let saved_receive_dir = self
-                                .lan_ws
-                                .service
-                                .as_ref()
-                                .map(|s| s.receive_dir());
-                            // Drop old listener cleanly before re-binding the newly configured port.
-                            self.lan_ws.service = None;
-                            let svc = crate::net_transfer::engine::LanTransferService::start_with_config(
-                                self.hwnd.0 as isize,
-                                MSG_LAN_EVENT,
-                                new_lan_cfg,
-                            );
-                            if let Some(dir) = saved_receive_dir {
-                                svc.set_receive_dir(dir);
-                            }
-                            self.lan_ws.active_port = svc.active_port();
-                            self.lan_ws.service = Some(svc);
-                        } else if let Some(ref svc) = self.lan_ws.service {
-                            svc.update_config(new_lan_cfg);
-                        }
                         self.update_cue_banner();
                         self.create_menu_bar();
                         self.apply_settings_to_ui();
@@ -4625,11 +4661,12 @@ impl MainWindow {
             && !self.unattended
         {
             self.run_welcome_wizard();
-        } else if !self.settings.onboarding_completed
+        } else if (self.pending_show_tour
+            || (!self.settings.onboarding_completed && self.entries.is_empty()))
             && !self.self_test_mode
             && !self.unattended
-            && self.entries.is_empty()
         {
+            self.pending_show_tour = false;
             self.open_onboarding_guide();
         }
         self.invalidate();
@@ -4651,6 +4688,8 @@ impl MainWindow {
             TAB_HISTORY => self.layout.sidebar_nav_history,
             TAB_REMOTE_SITES => self.layout.sidebar_nav_sites,
             TAB_LAN_TRANSFER => self.layout.sidebar_nav_lan,
+            TAB_HOME => self.layout.sidebar_nav_home,
+            TAB_JOBS => self.layout.sidebar_nav_jobs,
             TAB_SETTINGS => self.layout.sidebar_settings,
             _ => self.layout.sidebar_nav_transfers,
         };
@@ -4666,6 +4705,7 @@ impl MainWindow {
     fn run_welcome_wizard(&mut self) {
         use crate::ui::i18n::Language;
 
+        let first_run = !self.settings.has_completed_welcome;
         let initial_lang = Language::from_code(&self.settings.language);
         let default_name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -4706,7 +4746,12 @@ impl MainWindow {
         self.settings.lan_receive_confirm = res.receive_confirm;
 
         self.settings.has_completed_welcome = true;
-        self.settings.onboarding_completed = true;
+        // Do NOT mark the quick tour as completed here: the wizard used to set this flag, which is
+        // why the tour never appeared after a fresh setup. It is marked completed when the user
+        // finishes or skips the guide itself.
+        if first_run {
+            self.settings.onboarding_completed = false;
+        }
         if !self.self_test_mode {
             let _ = self.settings.save();
         }
@@ -4720,6 +4765,11 @@ impl MainWindow {
         self.update_tray_text();
         self.settings_view_lang = None;
         self.invalidate();
+        if first_run && !self.self_test_mode && !self.unattended {
+            // Chain the quick tour after the completion page (the requested "setup finished →
+            // tour" behaviour).
+            self.open_onboarding_guide();
+        }
     }
 
     fn open_onboarding_guide(&mut self) {
@@ -7024,6 +7074,88 @@ impl MainWindow {
         }
     }
 
+    /// Restores the queue/page from the last clean session (never starts a transfer).
+    fn restore_session_if_any(&mut self) {
+        if self.session_restored {
+            return;
+        }
+        self.session_restored = true;
+        if self.self_test_mode || self.unattended || self.unattended_job.is_some() {
+            return;
+        }
+        // An explicit CLI/Explorer preload wins over the previous session's queue.
+        if !self.entries.is_empty() {
+            return;
+        }
+        let Some(snapshot) = crate::platform::session::load() else {
+            return;
+        };
+        let before = self.entries.len();
+        if !snapshot.entries.is_empty() {
+            let paths: Vec<String> = snapshot.entries.iter().map(|e| e.path.clone()).collect();
+            self.add_paths(&paths);
+        }
+        if !snapshot.destination.trim().is_empty() && !self.running {
+            self.destination = snapshot.destination;
+        }
+        if self.entries.len() > before {
+            if snapshot.tab <= TAB_LAN_TRANSFER {
+                self.fluent_sidebar_tab = snapshot.tab;
+            }
+            self.lan_ws.active_right_tab = if snapshot.lan_right_tab == 1 {
+                crate::ui::renderer::LanRightTab::Receive
+            } else {
+                crate::ui::renderer::LanRightTab::Send
+            };
+            if !snapshot.receive_dir.trim().is_empty() {
+                self.lan_ws.receive_dir = std::path::PathBuf::from(snapshot.receive_dir);
+            }
+            for path in snapshot.lan_queued {
+                if path.exists() && !self.lan_ws.queued_paths.contains(&path) {
+                    self.lan_ws.queued_paths.push(path);
+                }
+            }
+            let restored = (self.entries.len() - before).to_string();
+            self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
+                crate::ui::i18n::tf("session.restored"),
+                &[restored.as_str()],
+            );
+        }
+    }
+
+    /// Writes the last-session snapshot (called on close; empty queues clear it).
+    fn save_session_snapshot(&mut self) {
+        if self.self_test_mode || self.unattended {
+            return;
+        }
+        if self.entries.is_empty() && self.lan_ws.queued_paths.is_empty() {
+            crate::platform::session::clear();
+            return;
+        }
+        let snapshot = crate::platform::session::SessionSnapshot {
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| crate::platform::session::SessionEntry {
+                    path: entry.path.clone(),
+                    is_directory: entry.is_directory,
+                    size: entry.size,
+                })
+                .collect(),
+            destination: self.destination.clone(),
+            tab: self.fluent_sidebar_tab,
+            lan_queued: self.lan_ws.queued_paths.clone(),
+            lan_right_tab: match self.lan_ws.active_right_tab {
+                crate::ui::renderer::LanRightTab::Receive => 1,
+                _ => 0,
+            },
+            receive_dir: self.lan_ws.receive_dir.to_string_lossy().into_owned(),
+        };
+        if let Err(err) = crate::platform::session::save(&snapshot) {
+            crate::platform::console::log_event("SESSION", &format!("save failed: {err}"));
+        }
+    }
+
     fn apply_settings_to_ui(&mut self) {
         let requested_mode =
             crate::platform::gpu_compute::ComputeMode::parse(&self.settings.render_mode);
@@ -7097,6 +7229,21 @@ impl MainWindow {
         }
         if !self.settings.custom_font_name.is_empty() || self.settings.custom_font_size > 0 {
             self.renderer.set_custom_font(&self.settings.custom_font_name, self.settings.custom_font_size);
+        }
+        self.renderer
+            .set_background_image(&self.settings.background_image);
+        self.restore_session_if_any();
+        // Default landing page: the new Home choices when there is nothing queued (an explicit
+        // `--tab` or a restored session keeps its page).
+        if self.fluent_sidebar_tab == TAB_JOBS {
+            self.jobs = crate::platform::jobs::load_jobs();
+        }
+        if self.fluent_sidebar_tab == TAB_TRANSFERS
+            && self.entries.is_empty()
+            && !self.self_test_mode
+            && !self.unattended
+        {
+            self.fluent_sidebar_tab = TAB_HOME;
         }
     }
 
@@ -7308,12 +7455,24 @@ impl MainWindow {
                     }
                 }
             }
+            SettingsAction::SetGlassStrength(_value) => {
+                let _ = self.settings.save();
+                self.d2d_settings
+                    .build_snapshot(self.layout.client, &self.settings);
+                self.invalidate();
+            }
             SettingsAction::Changed {
                 render_mode_changed,
                 language_changed,
                 theme_changed,
             } => {
                 let _ = self.settings.save();
+                // Live-apply LAN/P2P settings (port rebind + RUDP tuning) instead of waiting for a
+                // restart; the D2D settings view previously only saved the file.
+                self.apply_lan_settings();
+                // Apply the Appearance material/background image immediately.
+                self.renderer
+                    .set_background_image(&self.settings.background_image);
                 if language_changed {
                     let lang = crate::ui::i18n::Language::from_code(&self.settings.language);
                     crate::ui::i18n::set_current_language(lang);
@@ -7561,6 +7720,17 @@ impl MainWindow {
                     let p = std::path::Path::new(&folder).join("supercopy.log");
                     self.settings.log_path = p.to_string_lossy().into_owned();
                     let _ = self.settings.save();
+                    self.d2d_settings
+                        .build_snapshot(self.layout.client, &self.settings);
+                    self.invalidate();
+                }
+            }
+            SettingsAction::BrowseBackgroundImage => {
+                if let Some(path) = dialogs::browse_for_files(self.hwnd).into_iter().next() {
+                    self.settings.background_image = path;
+                    let _ = self.settings.save();
+                    self.renderer
+                        .set_background_image(&self.settings.background_image);
                     self.d2d_settings
                         .build_snapshot(self.layout.client, &self.settings);
                     self.invalidate();
@@ -7888,6 +8058,11 @@ impl MainWindow {
             self.show_embedded_settings(false);
         }
         self.fluent_sidebar_tab = tab;
+        if tab == TAB_JOBS {
+            self.jobs = crate::platform::jobs::load_jobs();
+            self.jobs_selected = self.jobs_selected.min(self.jobs.len().saturating_sub(1));
+            // A freshly built list is enough; the page is a read-only overview of jobs.json.
+        }
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
@@ -10006,6 +10181,8 @@ impl MainWindow {
         if self.closing || self.settings_open {
             return;
         }
+        // Persist the queue/page before any close prompt so a later start can offer the last task.
+        self.save_session_snapshot();
 
         let exit_requested = self.exit_requested;
         self.exit_requested = false;
@@ -10408,6 +10585,76 @@ impl MainWindow {
         let mut screen = pixel;
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut screen);
+        }
+
+        // Sidebar / Jobs right-click menus (1.0.29): open a page, or act on a job row.
+        const CTX_OPEN: u32 = 9201;
+        const CTX_SETTINGS: u32 = 9202;
+        const CTX_JOB_RUN: u32 = 9203;
+        const CTX_JOB_MANAGE: u32 = 9204;
+        const CTX_JOB_DELETE: u32 = 9205;
+        const CTX_JOB_COPY: u32 = 9206;
+        let sidebar_tab = match hit.hit {
+            UiHit::SidebarNavHome => Some(TAB_HOME),
+            UiHit::SidebarNavTransfers => Some(TAB_TRANSFERS),
+            UiHit::SidebarNavHistory => Some(TAB_HISTORY),
+            UiHit::SidebarNavSites => Some(TAB_REMOTE_SITES),
+            UiHit::SidebarNavLan => Some(TAB_LAN_TRANSFER),
+            UiHit::SidebarNavJobs => Some(TAB_JOBS),
+            UiHit::SidebarSettings => Some(TAB_SETTINGS),
+            _ => None,
+        };
+        if let Some(tab) = sidebar_tab {
+            use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+            if let Some(cmd) = FluentMenu::new()
+                .item(CTX_OPEN, crate::ui::i18n::t("browser.ctx.open"))
+                .icon(MenuIcon::Open)
+                .item(CTX_SETTINGS, crate::ui::i18n::t("settings.title"))
+                .icon(MenuIcon::Settings)
+                .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+            {
+                match cmd {
+                    CTX_OPEN => self.navigate_to(tab),
+                    CTX_SETTINGS => self.open_settings(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.fluent_sidebar_tab == TAB_JOBS {
+            if let UiHit::JobRow(index) = hit.hit {
+                if let Some(job) = self.jobs.get(index as usize).cloned() {
+                    use crate::ui::fluent_menu::{FluentMenu, MenuIcon};
+                    if let Some(cmd) = FluentMenu::new()
+                        .item(CTX_JOB_RUN, crate::ui::i18n::tf("jobs.run"))
+                        .icon(MenuIcon::Play)
+                        .item(CTX_JOB_MANAGE, crate::ui::i18n::tf("jobs.edit"))
+                        .icon(MenuIcon::Settings)
+                        .item(CTX_JOB_COPY, crate::ui::i18n::t("ui.copy"))
+                        .icon(MenuIcon::Copy)
+                        .separator()
+                        .item(CTX_JOB_DELETE, crate::ui::i18n::tf("jobs.delete"))
+                        .icon(MenuIcon::Trash)
+                        .danger(true)
+                        .show(self.hwnd, screen, self.is_dark(), self.dpi, self.reduced_motion)
+                    {
+                        match cmd {
+                            CTX_JOB_RUN => self.run_saved_job(&job.name),
+                            CTX_JOB_MANAGE => {
+                                self.open_job_dialog();
+                                self.jobs = crate::platform::jobs::load_jobs();
+                                self.invalidate();
+                            }
+                            CTX_JOB_COPY => {
+                                copy_text_to_clipboard(self.hwnd, &job.name);
+                            }
+                            CTX_JOB_DELETE => self.delete_saved_job(&job),
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
         }
 
         // Right-click on Browse button or Destination field: choose local folder or FTP destination
@@ -11102,6 +11349,8 @@ impl MainWindow {
             let reveal_dip = match hit.hit {
                 UiHit::SidebarNavTransfers => Some(self.layout.sidebar_nav_transfers),
                 UiHit::SidebarNavHistory => Some(self.layout.sidebar_nav_history),
+                UiHit::SidebarNavHome => Some(self.layout.sidebar_nav_home),
+                UiHit::SidebarNavJobs => Some(self.layout.sidebar_nav_jobs),
                 UiHit::SidebarSettings => Some(self.layout.sidebar_settings),
                 UiHit::SidebarNavSites => Some(self.layout.sidebar_nav_sites),
                 UiHit::SidebarNavLan => Some(self.layout.sidebar_nav_lan),
@@ -11769,6 +12018,8 @@ impl MainWindow {
             TAB_BROWSER => UiHit::SidebarDevicePc,
             TAB_REMOTE_SITES => UiHit::SidebarNavSites,
             TAB_LAN_TRANSFER => UiHit::SidebarNavLan,
+            TAB_HOME => UiHit::SidebarNavHome,
+            TAB_JOBS => UiHit::SidebarNavJobs,
             TAB_SETTINGS => UiHit::SidebarSettings,
             _ => UiHit::SidebarNavTransfers,
         }
@@ -11779,6 +12030,8 @@ impl MainWindow {
             hit,
             UiHit::SidebarNavTransfers
                 | UiHit::SidebarNavHistory
+                | UiHit::SidebarNavHome
+                | UiHit::SidebarNavJobs
                 | UiHit::SidebarDevicePc
                 | UiHit::SidebarNavSites
                 | UiHit::SidebarNavLan
@@ -13348,6 +13601,57 @@ impl MainWindow {
         }
     }
 
+    /// Opens the manual "enter a share code" dialog (Home card / empty-state flow).
+    fn open_enter_share_code_modal(&mut self) {
+        self.modal_input_text.clear();
+        self.modal_input_error.clear();
+        self.open_fluent_modal(crate::ui::renderer::FluentModalKind::ShareCodeEnter);
+    }
+
+    /// Runs a saved job exactly like Task Scheduler does (`SuperCopy.exe /job=<name>`).
+    fn run_saved_job(&mut self, name: &str) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(format!("/job={name}"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: the unattended runner must not flash a console/window.
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
+                    crate::ui::i18n::tf("jobs.started"),
+                    &[name],
+                );
+            }
+            Err(err) => {
+                self.lan_ws.transfer_status_text = format!("⚠ {err}");
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Removes a job definition and its Windows scheduled task.
+    fn delete_saved_job(&mut self, job: &crate::platform::jobs::JobDefinition) {
+        let mut jobs = crate::platform::jobs::load_jobs();
+        jobs.retain(|candidate| !candidate.name.eq_ignore_ascii_case(&job.name));
+        let _ = crate::platform::jobs::save_jobs(&jobs);
+        if !job.schedule.trim().is_empty() {
+            let _ = crate::platform::jobs::delete_task_scheduler(&job.name);
+        }
+        self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
+            crate::ui::i18n::tf("jobs.deleted"),
+            &[job.name.as_str()],
+        );
+        self.jobs = jobs;
+        self.jobs_selected = self.jobs_selected.min(self.jobs.len().saturating_sub(1));
+        self.invalidate();
+    }
+
     fn open_ftp_dialog(&mut self, _is_dest: bool) {
         self.saved_mounts_cache = crate::core::remote::credentials::load_sites();
         self.navigate_to(TAB_REMOTE_SITES);
@@ -14514,21 +14818,9 @@ impl MainWindow {
                         }
                     }
                 }
-                LanEvent::ShareCodeEvent(event) => {
+                LanEvent::ShareCodeEvent { role, event } => {
+                    use crate::net_transfer::engine::ShareSessionRole;
                     use crate::net_transfer::share_code::ShareCodeEvent as Ev;
-                    // A completed LAN transfer owns the P2P page until the user starts a new
-                    // one. Late share-code "waiting for a friend" beacons must not overwrite the
-                    // Completed card with the waiting-for-code prompt (state-machine bug).
-                    if self.lan_ws.phase == crate::ui::renderer::P2pPhase::Completed
-                        && matches!(
-                            event,
-                            Ev::SenderWaitingForPeer
-                                | Ev::SenderPeerConnected { .. }
-                                | Ev::SenderWaitingForFiles
-                        )
-                    {
-                        continue;
-                    }
                     let is_error = event.is_error();
                     if let Ev::ClipboardReceived { payload } = &event {
                         self.clipboard_echo_guard.mark_remote_applied(payload);
@@ -14536,39 +14828,101 @@ impl MainWindow {
                             self.hwnd,
                             payload,
                         );
-                    }
-                    let text = share_event_text(&event);
-                    crate::platform::console::log_event("P2P-SHARE", &text);
-                    if let Ev::SenderTunnelReady { endpoint, share_code } = &event {
-                        // The relay became ready after the initial code was shared: swap in the
-                        // updated code so the dialog always copies a working tunnel endpoint.
-                        self.modal_share_code = share_code.clone();
-                        self.modal_share_copied = false;
-                        self.modal_share_meta = format!(
-                            "TCP · E2EE · WAN {}:{} · TUNNEL ✓",
-                            endpoint.ip(),
-                            endpoint.port()
-                        );
-                        if let Some(url) = self
-                            .wan_share_sender
-                            .as_ref()
-                            .and_then(|h| h.browser_download_url())
+                        // Persistent two-way pairing: the receiving peer sends the code of a
+                        // reverse share session through the authenticated clipboard portal, so the
+                        // host can start receiving back without the user typing a new code.
+                        if role == ShareSessionRole::Host
+                            && self.wan_share_sender.is_some()
+                            && self.wan_share_recv_cancel.is_none()
                         {
-                            self.modal_share_qr =
-                                crate::net_transfer::http_fallback::encode_qr_code(&url).ok();
+                            if let crate::net_transfer::clipboard_portal::ClipboardPayload::Text(
+                                text,
+                            ) = payload
+                            {
+                                if let Some(code) =
+                                    crate::net_transfer::share_code::detect_share_code_in_text(text)
+                                {
+                                    if !code.eq_ignore_ascii_case(&self.modal_share_code) {
+                                        self.start_persistent_receive_share_code(code, false);
+                                    }
+                                }
+                            }
                         }
                     }
-                    if matches!(event, Ev::Stopped | Ev::Failed { .. })
-                        && self.wan_share_sender.is_none()
-                    {
-                        self.lan_ws.share_recv_active = false;
+                    // The dedicated browser HTTP tunnel became ready: upgrade the QR silently.
+                    if matches!(event, Ev::BrowserUrlReady) {
+                        if role == ShareSessionRole::Host {
+                            self.refresh_share_qr_url();
+                            self.invalidate();
+                        }
+                        continue;
+                    }
+                    let text = share_event_text(&event);
+                    crate::platform::console::log_event("P2P-SHARE", &format!("{role:?} {text}"));
+                    // Terminal events are role-scoped: a dead host share must never reset a live
+                    // receive session (and vice versa). That conflation left the red "Stop" button
+                    // on a session that had already ended.
+                    if matches!(event, Ev::Stopped | Ev::Failed { .. }) {
+                        match role {
+                            ShareSessionRole::Receive => {
+                                // The receive worker ended (sender stopped / unreachable / user
+                                // cancelled): clear its button and stale live progress.
+                                self.lan_ws.share_recv_active = false;
+                                self.wan_share_recv_clip_tx = None;
+                                self.lan_peer_drop_page_open = false;
+                                self.lan_ws.p2p_live = false;
+                                self.lan_ws.transfer_active = false;
+                                self.lan_ws.transfer_speed_text.clear();
+                                self.lan_ws.transfer_eta_text.clear();
+                                self.lan_ws.transfer_status_text = if is_error {
+                                    // The remote stopped sharing / closed the session.
+                                    crate::ui::i18n::tf("share.status.sender_disconnected")
+                                        .to_string()
+                                } else {
+                                    // The user pressed "Stop receiving".
+                                    crate::ui::i18n::tf("share.status.receive_stopped").to_string()
+                                };
+                                self.update_workspace_edits_position();
+                                self.invalidate();
+                                continue;
+                            }
+                            ShareSessionRole::Host => {
+                                // Auto-close (3/10 min) or a listener failure: drop the handle so
+                                // the red "Stop Sharing" button reverts instead of lying.
+                                if let Some(handle) = self.wan_share_sender.take() {
+                                    handle.stop();
+                                }
+                                self.lan_peer_drop_page_open = false;
+                                self.lan_ws.p2p_live = false;
+                                self.lan_ws.transfer_active = false;
+                                self.lan_ws.transfer_speed_text.clear();
+                                self.lan_ws.transfer_eta_text.clear();
+                                self.lan_ws.phase = crate::ui::renderer::P2pPhase::Idle;
+                                self.lan_ws.transfer_progress01 = 0.0;
+                                self.lan_ws.transfer_status_text = if is_error {
+                                    format!("⚠ {text}")
+                                } else {
+                                    text.clone()
+                                };
+                                if self.modal_kind
+                                    == crate::ui::renderer::FluentModalKind::ShareCodeShow
+                                {
+                                    self.modal_share_status =
+                                        self.lan_ws.transfer_status_text.clone();
+                                }
+                                self.update_workspace_edits_position();
+                                self.invalidate();
+                                continue;
+                            }
+                        }
                     }
                     self.lan_ws.transfer_status_text = if is_error {
                         format!("⚠ {text}")
                     } else {
                         text.clone()
                     };
-                    if self.modal_kind == crate::ui::renderer::FluentModalKind::ShareCodeShow
+                    if role == ShareSessionRole::Host
+                        && self.modal_kind == crate::ui::renderer::FluentModalKind::ShareCodeShow
                         && self.wan_share_sender.is_some()
                         && !matches!(event, Ev::SenderWaitingForPeer)
                     {
@@ -14582,12 +14936,21 @@ impl MainWindow {
                             fallback_reason,
                             ..
                         } => {
-                            if fallback_reason.is_some() {
-                                self.lan_ws.relay_warning_text = format!("⚠ {text}");
-                                self.modal_share_status = format!("⚠ {text}");
+                            if role == ShareSessionRole::Host {
+                                // The relay is the real path peers use: show it instead of the
+                                // local NAT endpoint (which can be a loopback address).
+                                self.modal_share_transport = active_mode.clone();
                                 self.modal_share_meta = format!("TCP · E2EE · {active_mode}");
-                            } else {
-                                self.lan_ws.relay_warning_text = text.clone();
+                                if fallback_reason.is_some() {
+                                    self.lan_ws.relay_warning_text = format!("⚠ {text}");
+                                    if self.modal_kind
+                                        == crate::ui::renderer::FluentModalKind::ShareCodeShow
+                                    {
+                                        self.modal_share_status = format!("⚠ {text}");
+                                    }
+                                } else {
+                                    self.lan_ws.relay_warning_text = text.clone();
+                                }
                             }
                         }
                         Ev::ConnectedWaitingForFiles {
@@ -14595,6 +14958,8 @@ impl MainWindow {
                             active_mode,
                             ..
                         } => {
+                            // Receiver: connected to the host, waiting for the next batch. Clear a
+                            // previous attempt's stale live panel instead of leaving it frozen.
                             self.lan_ws.p2p_local_name =
                                 crate::net_transfer::engine::local_hostname();
                             if !peer_name.is_empty() {
@@ -14602,6 +14967,47 @@ impl MainWindow {
                             }
                             if !active_mode.is_empty() {
                                 self.lan_ws.session_transport_mode = Some(active_mode.clone());
+                            }
+                            self.lan_ws.p2p_live = true;
+                            self.lan_ws.p2p_incoming = true;
+                            self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_speed_text.clear();
+                            self.lan_ws.transfer_eta_text.clear();
+                            if !matches!(
+                                self.lan_ws.phase,
+                                crate::ui::renderer::P2pPhase::Completed
+                                    | crate::ui::renderer::P2pPhase::Error
+                            ) {
+                                self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
+                            }
+                        }
+                        Ev::WaitingForFiles => {
+                            // Receiver beacon while idle: connected, no bytes flowing.
+                            self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_speed_text.clear();
+                            self.lan_ws.transfer_eta_text.clear();
+                        }
+                        Ev::Connecting { .. } | Ev::Retry { .. } => {
+                            // A new attempt is starting: never show the previous attempt's speed
+                            // and ETA as if the transfer were still alive.
+                            self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_speed_text.clear();
+                            self.lan_ws.transfer_eta_text.clear();
+                        }
+                        Ev::SenderTunnelReady {
+                            endpoint,
+                            share_code,
+                        } => {
+                            if role == ShareSessionRole::Host {
+                                // The relay became ready after the initial code was shared: swap in
+                                // the updated code so the dialog always copies a working endpoint.
+                                // The meta line is NOT replaced with the local tunnel endpoint
+                                // (127.0.0.1) — the relay status already reports the real mode.
+                                let _ = endpoint;
+                                self.modal_share_code = share_code.clone();
+                                copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
+                                self.modal_share_copied = true;
+                                self.refresh_share_qr_url();
                             }
                         }
                         Ev::SenderPeerConnected {
@@ -14624,40 +15030,66 @@ impl MainWindow {
                             // files and click Send (or until actual bytes start flowing), so the
                             // drop target stays unlocked and no premature flying animation plays.
                             self.lan_ws.transfer_active = false;
-                            self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
+                            // After a completed batch the result card stays, but the header must
+                            // say the friend is still connected (the receiver reconnects for the
+                            // next batch and previously showed "connected" while the host looked
+                            // finished — the status desync).
+                            if !matches!(
+                                self.lan_ws.phase,
+                                crate::ui::renderer::P2pPhase::Completed
+                                    | crate::ui::renderer::P2pPhase::Error
+                            ) {
+                                self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
+                            }
                             if self.lan_ws.queued_paths.is_empty() {
                                 self.lan_peer_drop_page_open = true;
                                 if self.modal_kind
                                     == crate::ui::renderer::FluentModalKind::ShareCodeShow
                                 {
+                                    // Only pull the user to the LAN tab from the share dialog; a
+                                    // per-batch reconnect must not hijack whatever tab they use.
                                     self.close_fluent_modal();
+                                    self.navigate_to(TAB_LAN_TRANSFER);
                                 }
-                                self.navigate_to(TAB_LAN_TRANSFER);
                             }
                         }
                         Ev::SenderWaitingForFiles => {
-                            self.lan_ws.transfer_active = false;
-                        }
-                        Ev::SenderWaitingForPeer | Ev::Stopped | Ev::Failed { .. } => {
-                            self.lan_peer_drop_page_open = false;
-                            if matches!(event, Ev::Stopped | Ev::Failed { .. }) {
-                                let status_msg = self.lan_ws.transfer_status_text.clone();
-                                self.lan_ws.reset_stopped(status_msg);
-                            } else {
-                                self.lan_ws.p2p_live = false;
+                            if role == ShareSessionRole::Host {
+                                // Friend connected; no batch queued here yet.
+                                self.lan_ws.p2p_live = true;
                                 self.lan_ws.transfer_active = false;
-                                self.lan_ws.transfer_progress01 = 0.0;
-                                self.lan_ws.transfer_title.clear();
                                 self.lan_ws.transfer_speed_text.clear();
                                 self.lan_ws.transfer_eta_text.clear();
+                            } else {
+                                self.lan_ws.transfer_active = false;
+                            }
+                        }
+                        Ev::SenderWaitingForPeer => {
+                            // Host: no authenticated friend right now (first wait or after the
+                            // per-batch connection closed). Keep a completed result card visible.
+                            self.lan_peer_drop_page_open = false;
+                            self.lan_ws.p2p_live = false;
+                            self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_title.clear();
+                            self.lan_ws.transfer_speed_text.clear();
+                            self.lan_ws.transfer_eta_text.clear();
+                            if !matches!(
+                                self.lan_ws.phase,
+                                crate::ui::renderer::P2pPhase::Completed
+                                    | crate::ui::renderer::P2pPhase::Error
+                            ) {
+                                self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
+                                self.lan_ws.transfer_progress01 = 0.0;
                             }
                             self.update_workspace_edits_position();
                         }
                         Ev::SenderPeerDisconnected => {
-                            // The remote stopped receiving / closed its window: leave the connected
-                            // and live-transfer state, but keep hosting the share code for a
-                            // reconnect (see `on_peer_disconnected`).
-                            self.on_peer_disconnected();
+                            if role == ShareSessionRole::Host {
+                                // The remote stopped receiving / closed its window: leave the
+                                // connected and live-transfer state, but keep hosting the share code
+                                // for a reconnect (see `on_peer_disconnected`).
+                                self.on_peer_disconnected();
+                            }
                         }
                         Ev::SenderBatchFailed { .. } => {
                             // Stop the live panel immediately; the host session emits
@@ -14845,7 +15277,7 @@ impl MainWindow {
         //    Both entry points share the same persistent, status-reporting receive session.
         if trimmed.to_ascii_uppercase().starts_with("COPY-") {
             let code = trimmed.to_string();
-            self.start_persistent_receive_share_code(code);
+            self.start_persistent_receive_share_code(code, true);
             return;
         }
 
@@ -15186,7 +15618,10 @@ impl MainWindow {
                     cfg,
                     share_code_port,
                     move |event| match &status_sink {
-                        Some(sink) => sink.share_code_event(event),
+                        Some(sink) => sink.share_code_event(
+                            crate::net_transfer::engine::ShareSessionRole::Host,
+                            event,
+                        ),
                         None => crate::platform::console::log_event("P2P-WAN", &format!("{event:?}")),
                     },
                 );
@@ -15225,6 +15660,83 @@ impl MainWindow {
         }
     }
 
+    /// Recomputes the QR code + URL caption from the live sender handle.
+    ///
+    /// Only browser-reachable URLs are encoded (Cloudflare HTTP tunnel → Bore relay → verified WAN
+    /// mapping → private/LAN labelled as such). A raw unverified WAN guess is never shown, which is
+    /// what made scanned QR codes open an unusable IP page. The QR is cleared when no URL exists.
+    fn refresh_share_qr_url(&mut self) {
+        use crate::net_transfer::share_code::BrowserUrlKind;
+        let (url, private_only) = match self.wan_share_sender.as_ref() {
+            Some(handle) => match handle.browser_share_url() {
+                Some((url, kind)) => (url, kind == BrowserUrlKind::Private),
+                None => (String::new(), false),
+            },
+            None => (String::new(), false),
+        };
+        self.modal_share_url = url;
+        self.modal_share_url_private = private_only;
+        self.modal_share_qr = if self.modal_share_url.is_empty() {
+            None
+        } else {
+            crate::net_transfer::http_fallback::encode_qr_code(&self.modal_share_url).ok()
+        };
+    }
+
+    /// Applies the current Settings to the live LAN/P2P service.
+    ///
+    /// The settings UI autosaves on every change (the D2D view emits `SettingsAction::Changed`).
+    /// Previously only the legacy embedded dialog rebuilt the service, so the listener kept the
+    /// port from app start (configured 53313, panel/firewall still 53318) and RUDP tuning only
+    /// applied after a restart.
+    fn apply_lan_settings(&mut self) {
+        use crate::net_transfer::udp_transport::LanTransferConfig;
+        let cfg = LanTransferConfig::from_settings(&self.settings);
+        let Some(service) = self.lan_ws.service.as_ref() else {
+            return;
+        };
+        if cfg.base_port == self.lan_ws.active_port {
+            service.update_config(cfg);
+            self.sync_share_port_setting();
+            return;
+        }
+        if self.lan_ws.transfer_active {
+            // Never yank the listener from under an active transfer; the new port applies next.
+            service.update_config(cfg);
+            self.lan_ws.transfer_status_text =
+                crate::ui::i18n::t("share.status.port_changed_next_session").to_string();
+            return;
+        }
+        let saved_receive_dir = service.receive_dir();
+        // Release the old listener before rebinding: the accept loop notices the stop flag within
+        // one 25 ms tick and drops the socket.
+        self.lan_ws.service = None;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let svc = crate::net_transfer::engine::LanTransferService::start_with_config(
+            self.hwnd.0 as isize,
+            MSG_LAN_EVENT,
+            cfg,
+        );
+        svc.set_receive_dir(saved_receive_dir);
+        self.lan_ws.active_port = svc.active_port();
+        self.lan_ws.firewall =
+            crate::net_transfer::firewall::check_inbound_firewall_status_for_port(
+                self.lan_ws.active_port,
+            );
+        self.lan_ws.service = Some(svc);
+        self.sync_share_port_setting();
+    }
+
+    /// Warns when an issued share code keeps its fixed port (the new setting applies next session).
+    fn sync_share_port_setting(&mut self) {
+        if let Some(port) = self.wan_share_sender.as_ref().map(|handle| handle.port) {
+            if port != self.settings.lan_share_code_port {
+                self.modal_share_status =
+                    crate::ui::i18n::t("share.status.port_changed_next_session").to_string();
+            }
+        }
+    }
+
     fn present_wan_share_session(
         &mut self,
         handle: crate::net_transfer::share_code::WanShareSenderHandle,
@@ -15238,19 +15750,19 @@ impl MainWindow {
             None => crate::ui::i18n::tf("lan.wan.unmapped").to_string(),
         };
         let wan_port = handle.wan_port.unwrap_or(handle.port);
-        let wan_ip = handle.wan_ip;
-        let wan_port_s = wan_port.to_string();
+        // Never advertise a loopback "WAN" address: behind a relay/VM the NAT layer can report
+        // 127.0.0.1, which is not reachable by a friend (the shipped dialog showed
+        // "WAN 127.0.0.1:53315 · TUNNEL ✓").
+        let wan_ip = handle.wan_ip.filter(|ip| !ip.is_loopback());
         let mut meta = match wan_ip {
-            Some(ip) => format!("TCP · WAN {ip}:{wan_port} · {method_label}"),
-            None => crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("lan.wan.meta_no_ip"),
-                &[&wan_port_s, &method_label],
-            ),
+            Some(ip) => format!("TCP · E2EE · WAN {ip}:{wan_port} · {method_label}"),
+            None => format!("TCP · E2EE · {method_label}"),
         };
         if handle.nat.cgnat {
             meta.push_str(" · CGNAT");
         }
         self.modal_share_code = code.clone();
+        self.modal_share_transport.clear();
         self.modal_share_meta = meta;
         let lan_ip = handle
             .nat
@@ -15295,15 +15807,17 @@ impl MainWindow {
         }
         self.modal_share_status = status;
         self.modal_share_copied = false;
-        self.modal_share_qr = handle
-            .browser_download_url()
-            .and_then(|url| crate::net_transfer::http_fallback::encode_qr_code(&url).ok());
         handle.set_skip_build_caches(self.modal_share_skip_cache);
         self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
             crate::ui::i18n::tf("lan.wan.opened"),
             &[&code],
         );
         self.wan_share_sender = Some(handle);
+        self.refresh_share_qr_url();
+        // Auto-copy: the code is on the clipboard as soon as the dialog opens (the footer Copy
+        // button was removed; clicking the code box copies again).
+        copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
+        self.modal_share_copied = true;
         if !self.lan_ws.transfer_active {
             self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
             self.lan_ws.completed_summary = None;
@@ -15344,7 +15858,9 @@ impl MainWindow {
             self.last_sniffed_share_code = code.clone();
             self.modal_input_text = code;
             self.modal_input_error.clear();
-            self.open_fluent_modal(FluentModalKind::ShareCodeEnter);
+            // Ask before connecting: a detected code opens an explicit prompt, not the manual
+            // enter dialog (the user must confirm before anything connects).
+            self.open_fluent_modal(FluentModalKind::ShareCodeDetected);
         } else {
             self.last_sniffed_share_code = code.clone();
             self.modal_input_text = code;
@@ -15392,7 +15908,7 @@ impl MainWindow {
         }
     }
 
-    fn start_persistent_receive_share_code(&mut self, code: String) {
+    fn start_persistent_receive_share_code(&mut self, code: String, close_modal: bool) {
         use crate::net_transfer::share_code::{
             decode_share_code, receive_via_share_code_persistent_with_clipboard,
         };
@@ -15446,7 +15962,9 @@ impl MainWindow {
         } else {
             t("share.status.wan_only_private").to_string()
         };
-        self.close_fluent_modal();
+        if close_modal {
+            self.close_fluent_modal();
+        }
         if self.fluent_sidebar_tab != TAB_LAN_TRANSFER {
             self.navigate_to(TAB_LAN_TRANSFER);
         }
@@ -15462,7 +15980,10 @@ impl MainWindow {
                 Some(clip_rx),
                 move |event| {
                     match &sink {
-                        Some(sink) => sink.share_code_event(event),
+                        Some(sink) => sink.share_code_event(
+                            crate::net_transfer::engine::ShareSessionRole::Receive,
+                            event,
+                        ),
                         None => {
                             crate::platform::console::log_event("P2P-SHARE", &format!("{event:?}"))
                         }
@@ -15529,7 +16050,9 @@ impl MainWindow {
         let btn_count: usize = match self.modal_kind {
             FluentModalKind::SpeedLimit => 8, // 0=Apply, 1=Cancel, 2..7=6 presets
             FluentModalKind::ShareCodeShow | FluentModalKind::LanIncomingOffer => 3,
-            FluentModalKind::ShareCodeEnter | FluentModalKind::ConfirmTransfer => 2,
+            FluentModalKind::ShareCodeEnter
+            | FluentModalKind::ShareCodeDetected
+            | FluentModalKind::ConfirmTransfer => 2,
             FluentModalKind::About => 2, // 0=Copy Specs, 1=OK
             FluentModalKind::None => 0,
         };
@@ -15555,7 +16078,16 @@ impl MainWindow {
                         self.close_fluent_modal();
                     } else {
                         let code = self.modal_input_text.clone();
-                        self.start_persistent_receive_share_code(code);
+                        self.start_persistent_receive_share_code(code, true);
+                    }
+                }
+                FluentModalKind::ShareCodeDetected => {
+                    if self.modal_focused_btn == 1 {
+                        self.close_fluent_modal();
+                    } else {
+                        let code = self.modal_input_text.clone();
+                        self.close_fluent_modal();
+                        self.start_persistent_receive_share_code(code, true);
                     }
                 }
                 FluentModalKind::SpeedLimit => {
@@ -15589,11 +16121,8 @@ impl MainWindow {
                     }
                 }
                 FluentModalKind::ShareCodeShow => match self.modal_focused_btn {
-                    0 => {
-                        copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
-                        self.modal_share_copied = true;
-                        self.invalidate();
-                    }
+                    // Ctrl+C copies; Enter closes (the code was auto-copied on open).
+                    0 => self.close_fluent_modal(),
                     2 => {
                         if let Some(h) = self.wan_share_sender.take() {
                             h.stop();
@@ -15655,11 +16184,17 @@ impl MainWindow {
         }
         match self.modal_kind {
             FluentModalKind::ShareCodeShow => {
-                if theme::contains(primary_rc, x, y) {
+                let code_box = Renderer::share_code_box_rect(self.layout.client);
+                if theme::contains(code_box, x, y) {
+                    // Clicking the code box (or its copy glyph) copies — the footer Copy button is
+                    // gone and the code is auto-copied when the dialog opens.
                     copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
                     self.modal_share_copied = true;
                     self.invalidate();
-                } else if theme::contains(secondary_rc, x, y) {
+                } else if theme::contains(primary_rc, x, y)
+                    || theme::contains(secondary_rc, x, y)
+                {
+                    // Close (sharing keeps running in the background).
                     self.close_fluent_modal();
                 } else if theme::contains(extra_rc, x, y) {
                     if let Some(h) = self.wan_share_sender.take() {
@@ -15706,8 +16241,18 @@ impl MainWindow {
                     }
                 } else if theme::contains(primary_rc, x, y) {
                     let code = self.modal_input_text.clone();
-                    self.start_persistent_receive_share_code(code);
+                    self.start_persistent_receive_share_code(code, true);
                 } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                }
+            }
+            FluentModalKind::ShareCodeDetected => {
+                if theme::contains(primary_rc, x, y) {
+                    let code = self.modal_input_text.clone();
+                    self.close_fluent_modal();
+                    self.start_persistent_receive_share_code(code, true);
+                } else if theme::contains(secondary_rc, x, y) {
+                    // Ignore: the code stays in `last_sniffed_share_code`, so it is not asked again.
                     self.close_fluent_modal();
                 }
             }
@@ -16653,6 +17198,12 @@ impl MainWindow {
         );
         for (rect, hit, label, active) in [
             (
+                self.layout.sidebar_nav_home,
+                UiHit::SidebarNavHome,
+                tf("fluent.nav.home"),
+                self.fluent_sidebar_tab == TAB_HOME,
+            ),
+            (
                 self.layout.sidebar_nav_transfers,
                 UiHit::SidebarNavTransfers,
                 tf("fluent.nav.transfers"),
@@ -16675,6 +17226,12 @@ impl MainWindow {
                 UiHit::SidebarNavLan,
                 tf("fluent.nav.lan"),
                 self.fluent_sidebar_tab == TAB_LAN_TRANSFER,
+            ),
+            (
+                self.layout.sidebar_nav_jobs,
+                UiHit::SidebarNavJobs,
+                tf("fluent.nav.jobs"),
+                self.fluent_sidebar_tab == TAB_JOBS,
             ),
         ] {
             push(
@@ -19048,10 +19605,12 @@ impl MainWindow {
         add(UiHit::CaptionMaximize);
         add(UiHit::CaptionClose);
         if self.layout.sidebar_visible {
+            add(UiHit::SidebarNavHome);
             add(UiHit::SidebarNavTransfers);
             add(UiHit::SidebarNavHistory);
             add(UiHit::SidebarNavSites);
             add(UiHit::SidebarNavLan);
+            add(UiHit::SidebarNavJobs);
             for index in 0..self.fluent_devices().iter().take(2).count() {
                 add(if index == 0 {
                     UiHit::SidebarDevicePc
@@ -19486,6 +20045,59 @@ impl MainWindow {
             }
             UiHit::SidebarManageSites | UiHit::SidebarNavSites => {
                 self.open_remote_sites_workspace();
+                return;
+            }
+            UiHit::SidebarNavHome => {
+                self.navigate_to(TAB_HOME);
+                return;
+            }
+            UiHit::SidebarNavJobs => {
+                self.jobs = crate::platform::jobs::load_jobs();
+                self.navigate_to(TAB_JOBS);
+                return;
+            }
+            UiHit::HomeCard(index) => {
+                match index {
+                    0 => {
+                        // Local copy/move: the composer is the only way in to a transfer.
+                        self.navigate_to(TAB_TRANSFERS);
+                        self.set_composer_open(true);
+                    }
+                    1 => {
+                        self.lan_peer_drop_page_open = false;
+                        self.navigate_to(TAB_LAN_TRANSFER);
+                    }
+                    2 => self.start_wan_share_code_modal(),
+                    3 => self.open_enter_share_code_modal(),
+                    _ => {}
+                }
+                return;
+            }
+            UiHit::HomeReceive => {
+                self.open_remote_sites_workspace();
+                return;
+            }
+            UiHit::JobsNew | UiHit::JobsEdit => {
+                self.open_job_dialog();
+                self.jobs = crate::platform::jobs::load_jobs();
+                self.invalidate();
+                return;
+            }
+            UiHit::JobsRun => {
+                if let Some(name) = self.jobs.get(self.jobs_selected).map(|job| job.name.clone()) {
+                    self.run_saved_job(&name);
+                }
+                return;
+            }
+            UiHit::JobsDelete => {
+                if let Some(job) = self.jobs.get(self.jobs_selected).cloned() {
+                    self.delete_saved_job(&job);
+                }
+                return;
+            }
+            UiHit::JobRow(index) => {
+                self.jobs_selected = index as usize;
+                self.invalidate();
                 return;
             }
             UiHit::SidebarNavLan => {
@@ -21839,12 +22451,14 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
 
     if layout.sidebar_visible {
         for (rect, hit) in [
+            (layout.sidebar_nav_home, UiHit::SidebarNavHome),
             (layout.sidebar_nav_transfers, UiHit::SidebarNavTransfers),
             (layout.sidebar_nav_transfers_sub, UiHit::SidebarNavTransfersSub),
             (layout.sidebar_nav_history, UiHit::SidebarNavHistory),
             (layout.sidebar_nav_sites, UiHit::SidebarNavSites),
             (layout.sidebar_nav_lan, UiHit::SidebarNavLan),
             (layout.sidebar_nav_lan_sub, UiHit::SidebarNavLanSub),
+            (layout.sidebar_nav_jobs, UiHit::SidebarNavJobs),
             (layout.sidebar_device_pc, UiHit::SidebarDevicePc),
             (layout.sidebar_device_t7, UiHit::SidebarDeviceT7),
             (layout.sidebar_add_mount, UiHit::SidebarAddMount),
@@ -21874,6 +22488,48 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 } else {
                     result.hit = UiHit::SidebarMount(idx);
                 }
+                return result;
+            }
+        }
+    }
+
+    if window.fluent_sidebar_tab == TAB_HOME {
+        for (index, card) in layout.home_cards.iter().enumerate() {
+            if contains(*card) {
+                result.hit = UiHit::HomeCard(index as u8);
+                return result;
+            }
+        }
+        if contains(layout.home_receive_btn) {
+            result.hit = UiHit::HomeReceive;
+            return result;
+        }
+    }
+    if window.fluent_sidebar_tab == TAB_JOBS {
+        for index in 0..window.jobs.len().min(12) {
+            let top = layout.jobs_list.top + 8.0 + index as f32 * layout.jobs_row_height;
+            if top + layout.jobs_row_height - 4.0 > layout.jobs_list.bottom - 6.0 {
+                break;
+            }
+            let row = theme::rect(
+                layout.jobs_list.left + 8.0,
+                top,
+                layout.jobs_list.right - 8.0,
+                top + layout.jobs_row_height - 4.0,
+            );
+            if contains(row) {
+                result.hit = UiHit::JobRow(index as u8);
+                return result;
+            }
+        }
+        for (rect, hit) in [
+            (layout.jobs_new_btn, UiHit::JobsNew),
+            (layout.jobs_run_btn, UiHit::JobsRun),
+            (layout.jobs_edit_btn, UiHit::JobsEdit),
+            (layout.jobs_delete_btn, UiHit::JobsDelete),
+        ] {
+            if contains(rect) {
+                result.hit = hit;
                 return result;
             }
         }
@@ -23131,7 +23787,26 @@ fn capture_file_bytes(path: &str) -> Result<Vec<u8>, String> {
 /// Prints one clear failure line naming the check that failed and marks the self-test failed.
 fn fail_selftest(reason: &str, ok: &mut bool) {
     println!("selftest FAILED: {reason}");
+    selftest_note(&format!("FAILED: {reason}"));
     *ok = false;
+}
+
+/// Appends a diagnostic line for the headless self-test (`target\selftest-failures.log`).
+///
+/// stdout is not attached for a windowed process, so this file is the only durable record of a
+/// failing check when `--selftest` is run from Explorer or a test harness.
+fn selftest_note(message: &str) {
+    let path = std::env::current_dir()
+        .map(|dir| dir.join("target").join("selftest-failures.log"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("supercopy-selftest-failures.log"));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{message}");
+    }
 }
 
 /// Headless `--selftest` check for the command-line switches: every switch parses, the shell

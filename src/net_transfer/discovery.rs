@@ -174,6 +174,16 @@ unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
 /// via Win32 `GetAdaptersAddresses`, strictly excluding loopback, disconnected, link-local, and
 /// virtual adapters.
 pub fn enumerate_physical_ipv4_interfaces() -> Vec<PhysicalIpv4Interface> {
+    enumerate_ipv4_interfaces_with_mode(false)
+}
+
+/// Enumerates active IPv4 interfaces for LAN discovery.
+///
+/// `include_virtual` also returns VMware/VirtualBox/Hyper-V/vEthernet/WSL/VPN adapters. A VM guest
+/// whose only NIC is a virtual adapter would otherwise have no address at all (the UI then showed
+/// `127.0.0.1`/no NIC and peers could never be discovered), so callers fall back to this mode when
+/// the strict list is empty.
+pub fn enumerate_ipv4_interfaces_with_mode(include_virtual: bool) -> Vec<PhysicalIpv4Interface> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len: u32 = 32_768;
     let mut buffer = vec![0u8; buf_len as usize];
@@ -211,46 +221,60 @@ pub fn enumerate_physical_ipv4_interfaces() -> Vec<PhysicalIpv4Interface> {
             let is_physical_media =
                 if_type == IF_TYPE_ETHERNET_CSMACD || if_type == IF_TYPE_IEEE80211;
             let is_up = adapter.OperStatus == IfOperStatusUp;
+            let friendly = pwstr_to_string(adapter.FriendlyName);
+            let desc = pwstr_to_string(adapter.Description);
+            let allowed = if include_virtual {
+                // Any up adapter with a usable unicast IPv4 address (VM bridged/NAT, VPN, …).
+                is_up
+            } else {
+                is_physical_media
+                    && is_up
+                    && !is_virtual_adapter_name(&friendly)
+                    && !is_virtual_adapter_name(&desc)
+            };
 
-            if is_physical_media && is_up {
-                let friendly = pwstr_to_string(adapter.FriendlyName);
-                let desc = pwstr_to_string(adapter.Description);
-                if !is_virtual_adapter_name(&friendly) && !is_virtual_adapter_name(&desc) {
-                    let mut unicast = adapter.FirstUnicastAddress;
-                    while !unicast.is_null() {
-                        let ua = &*unicast;
-                        let sa = ua.Address.lpSockaddr;
-                        if !sa.is_null() && (*sa).sa_family == AF_INET {
-                            let sin = &*(sa as *const SOCKADDR_IN);
-                            let octets = sin.sin_addr.S_un.S_addr.to_ne_bytes();
-                            let ip =
-                                Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-                            if !ip.is_loopback()
-                                && !ip.is_unspecified()
-                                && !ip.is_link_local()
-                                && !ip.is_multicast()
-                                && !results.iter().any(|r| r.ip == ip)
-                            {
-                                let prefix_len = if ua.OnLinkPrefixLength == 0 || ua.OnLinkPrefixLength > 32 {
-                                    24
-                                } else {
-                                    ua.OnLinkPrefixLength
-                                };
-                                results.push(PhysicalIpv4Interface {
-                                    ip,
-                                    prefix_len,
-                                    broadcast: compute_subnet_broadcast(ip, prefix_len),
-                                });
-                            }
+            if allowed {
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let ua = &*unicast;
+                    let sa = ua.Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let octets = sin.sin_addr.S_un.S_addr.to_ne_bytes();
+                        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                        if !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !ip.is_link_local()
+                            && !ip.is_multicast()
+                            && !results.iter().any(|r| r.ip == ip)
+                        {
+                            let prefix_len = if ua.OnLinkPrefixLength == 0 || ua.OnLinkPrefixLength > 32 {
+                                24
+                            } else {
+                                ua.OnLinkPrefixLength
+                            };
+                            results.push(PhysicalIpv4Interface {
+                                ip,
+                                prefix_len,
+                                broadcast: compute_subnet_broadcast(ip, prefix_len),
+                            });
                         }
-                        unicast = ua.Next;
                     }
+                    unicast = ua.Next;
                 }
             }
             curr = adapter.Next;
         }
         results
     }
+}
+
+/// Address list for [`enumerate_ipv4_interfaces_with_mode`].
+pub fn enumerate_ipv4_addresses_with_mode(include_virtual: bool) -> Vec<Ipv4Addr> {
+    enumerate_ipv4_interfaces_with_mode(include_virtual)
+        .into_iter()
+        .map(|iface| iface.ip)
+        .collect()
 }
 
 /// Enumerates physical active Wi-Fi and Ethernet IPv4 addresses via Win32 `GetAdaptersAddresses`,
@@ -1097,6 +1121,23 @@ mod tests {
         assert!(is_virtual_adapter_name("TAP-Windows Adapter V9"));
         assert!(!is_virtual_adapter_name("Intel(R) Wi-Fi 6E AX211 160MHz"));
         assert!(!is_virtual_adapter_name("Realtek PCIe 2.5GbE Family Controller"));
+    }
+
+    /// The VM fallback must be a superset of the strict scan and must never expose loopback.
+    #[test]
+    fn virtual_aware_enumeration_is_a_superset_and_never_loopback() {
+        let strict = enumerate_physical_ipv4_addresses();
+        let all = enumerate_ipv4_addresses_with_mode(true);
+        for ip in &strict {
+            assert!(
+                all.contains(ip),
+                "virtual-aware scan must include strict physical address {ip}"
+            );
+        }
+        for ip in &all {
+            assert!(!ip.is_loopback(), "LAN candidates must never include loopback");
+            assert!(!ip.is_link_local(), "APIPA addresses are not usable LAN peers");
+        }
     }
 
     #[test]

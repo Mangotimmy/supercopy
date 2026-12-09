@@ -1,6 +1,6 @@
 [package]
 name = "supercopy"
-version = "1.0.27"
+version = "1.0.29"
 edition = "2021"
 authors = ["SuperCopy Authors"]
 description = "High-performance native Windows file copy and move tool (Rust port of the Win32 + Direct2D original)"

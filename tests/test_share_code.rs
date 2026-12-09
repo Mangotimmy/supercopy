@@ -1207,3 +1207,343 @@ fn v3_sender_reports_peer_disconnect_and_keeps_the_code_reusable() {
     sender.cancel();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Regression: files enqueued while a batch is already streaming used to be forwarded into the
+/// live session's private channel and silently lost when that session returned. They must be sent
+/// with the next batch instead.
+#[test]
+fn v3_files_enqueued_during_a_batch_are_sent_in_the_next_batch() {
+    use supercopy::net_transfer::share_code::{
+        receive_via_share_code_persistent, start_persistent_share_sender_v3,
+    };
+
+    let base = test_scratch_dir("v3_mid_batch_enqueue");
+    let src_dir = base.join("src");
+    let many_dir = src_dir.join("many");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&many_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    // A folder of many files keeps the first batch streaming long enough to enqueue a second
+    // batch mid-flight (and yields per-file events to know the batch is running).
+    let chunk: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    const FILE_COUNT: usize = 192;
+    for index in 0..FILE_COUNT {
+        std::fs::write(many_dir.join(format!("f{index:03}.bin")), &chunk).unwrap();
+    }
+    let small = src_dir.join("second.bin");
+    std::fs::write(&small, b"second batch payload").unwrap();
+
+    let sender_events: Arc<Mutex<Vec<ShareCodeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let se = Arc::clone(&sender_events);
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        LanTransferConfig::default(),
+        move |event| se.lock().unwrap().push(event),
+    )
+    .expect("start v3 sender");
+    let code = sender.share_code();
+
+    let recv_events: Arc<Mutex<Vec<ShareCodeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let re = Arc::clone(&recv_events);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let dst = dst_dir.clone();
+    let receiver = std::thread::spawn(move || {
+        let _ = receive_via_share_code_persistent(
+            &code,
+            &dst,
+            LanTransferConfig::default(),
+            cancel_bg,
+            move |event| re.lock().unwrap().push(event),
+        );
+    });
+
+    assert!(
+        wait_for_sender_event(
+            &recv_events,
+            0,
+            |event| matches!(event, ShareCodeEvent::ConnectedWaitingForFiles { .. }),
+            Duration::from_secs(15)
+        ),
+        "receiver never connected: {:?}",
+        recv_events.lock().unwrap()
+    );
+
+    sender
+        .enqueue_batch(vec![many_dir.clone()])
+        .expect("enqueue first batch");
+    // Wait until the first batch is demonstrably running (any per-file/progress event).
+    assert!(
+        wait_for_sender_event(
+            &recv_events,
+            0,
+            |event| matches!(
+                event,
+                ShareCodeEvent::ReceivingFile { .. }
+                    | ShareCodeEvent::FileDone { .. }
+                    | ShareCodeEvent::TransferProgress { .. }
+            ),
+            Duration::from_secs(30)
+        ),
+        "first batch never started: recv={:?} sender={:?}",
+        recv_events.lock().unwrap(),
+        sender_events.lock().unwrap()
+    );
+
+    // Enqueue the second batch while the folder batch is still streaming.
+    sender
+        .enqueue_batch(vec![small.clone()])
+        .expect("enqueue second batch mid-transfer");
+
+    // Everything must arrive: the second batch is picked up by the reconnected session.
+    let small_dst = dst_dir.join("second.bin");
+    let last_dst = dst_dir.join("many").join(format!("f{:03}.bin", FILE_COUNT - 1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let last_ok = std::fs::metadata(&last_dst)
+            .map(|m| m.len() == chunk.len() as u64)
+            .unwrap_or(false);
+        let small_ok = std::fs::metadata(&small_dst)
+            .map(|m| m.len() == b"second batch payload".len() as u64)
+            .unwrap_or(false);
+        if last_ok && small_ok {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "mid-batch enqueue was lost: last={last_ok} small={small_ok} receiver={:?}",
+                recv_events.lock().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read(&small_dst).unwrap(), b"second batch payload");
+    assert_eq!(
+        std::fs::read(dst_dir.join("many").join("f000.bin")).unwrap(),
+        chunk
+    );
+
+    cancel.store(true, Ordering::SeqCst);
+    let _ = receiver.join();
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Regression: stopping the host while a friend is idle-connected must be reported to the receiver
+/// immediately (explicit CLOSE), so its red "Stop receiving" button clears instead of retrying for
+/// ~20 seconds and showing a stale live panel.
+#[test]
+fn v3_sender_stop_is_reported_to_the_receiver_promptly() {
+    use supercopy::net_transfer::share_code::{
+        receive_via_share_code_persistent, start_persistent_share_sender_v3,
+    };
+
+    let base = test_scratch_dir("v3_sender_stop");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        Vec::new(),
+        LanTransferConfig::default(),
+        |_| {},
+    )
+    .expect("start v3 sender");
+    let code = sender.share_code();
+
+    let recv_events: Arc<Mutex<Vec<ShareCodeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let re = Arc::clone(&recv_events);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let dst = dst_dir.clone();
+    let receiver = std::thread::spawn(move || {
+        let _ = receive_via_share_code_persistent(
+            &code,
+            &dst,
+            LanTransferConfig::default(),
+            cancel_bg,
+            move |event| re.lock().unwrap().push(event),
+        );
+    });
+
+    assert!(
+        wait_for_sender_event(
+            &recv_events,
+            0,
+            |event| matches!(event, ShareCodeEvent::ConnectedWaitingForFiles { .. }),
+            Duration::from_secs(15)
+        ),
+        "receiver never connected: {:?}",
+        recv_events.lock().unwrap()
+    );
+
+    // The host stops sharing while the receiver is connected and idle.
+    sender.cancel();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let terminal = recv_events.lock().unwrap().iter().any(|event| {
+            matches!(event, ShareCodeEvent::Failed { .. } | ShareCodeEvent::Stopped)
+        });
+        if terminal {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "receiver did not learn that the sender stopped: {:?}",
+                recv_events.lock().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let retries = recv_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event, ShareCodeEvent::Retry { .. }))
+        .count();
+    assert!(
+        retries <= 1,
+        "a clean sender stop must not trigger a retry storm ({retries} retries)"
+    );
+
+    let _ = receiver.join();
+    let _ = std::fs::remove_dir_all(&base);
+}
+/// Regression: Lane A (striped large files) used to emit no `TransferProgress` at all, so a
+/// photo/video batch froze the bar, speed and ETA while bytes kept flowing. The receiver must see
+/// continuous, monotonic progress for a large-file-only batch.
+#[test]
+fn v3_large_file_progress_is_reported_continuously() {
+    use supercopy::net_transfer::share_code::{
+        receive_via_share_code_persistent, start_persistent_share_sender_v3,
+    };
+
+    let base = test_scratch_dir("v3_large_progress");
+    let src_dir = base.join("src");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let chunk: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let mut data = Vec::with_capacity(64 * 1024 * 1024);
+    for _ in 0..64 {
+        data.extend_from_slice(&chunk);
+    }
+    let photo = src_dir.join("photo.bin");
+    std::fs::write(&photo, &data).unwrap();
+
+    let sender = start_persistent_share_sender_v3(
+        PersistentSenderOptions {
+            mode: ShareTransportMode::Tcp,
+            advertise_ips: vec![Ipv4Addr::LOCALHOST],
+            use_firewall_port_range: false,
+            enable_nat: false,
+            fixed_port: None,
+        },
+        vec![photo],
+        LanTransferConfig::default(),
+        |_| {},
+    )
+    .expect("start v3 sender");
+    let code = sender.share_code();
+
+    let events: Arc<Mutex<Vec<ShareCodeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev = Arc::clone(&events);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let dst = dst_dir.clone();
+    let receiver = std::thread::spawn(move || {
+        let _ = receive_via_share_code_persistent(
+            &code,
+            &dst,
+            LanTransferConfig::default(),
+            cancel_bg,
+            move |event| ev.lock().unwrap().push(event),
+        );
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let done = events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                ShareCodeEvent::BatchDone { .. }
+                    | ShareCodeEvent::Failed { .. }
+            )
+        });
+        if done {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("large-file batch never completed: {:?}", events.lock().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let snapshot = events.lock().unwrap().clone();
+    assert!(
+        snapshot
+            .iter()
+            .any(|event| matches!(event, ShareCodeEvent::BatchDone { .. })),
+        "batch failed: {:?}",
+        snapshot
+    );
+    let progress: Vec<(u64, u64, u64, String)> = snapshot
+        .iter()
+        .filter_map(|event| match event {
+            ShareCodeEvent::TransferProgress {
+                sending: false,
+                bytes_transferred,
+                total_bytes,
+                bytes_per_sec,
+                current_file,
+                ..
+            } => Some((*bytes_transferred, *total_bytes, *bytes_per_sec, current_file.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        progress.len() >= 3,
+        "Lane A must report continuous progress, got {:?}",
+        progress
+    );
+    let mut previous = 0u64;
+    for (done, _, _, _) in &progress {
+        assert!(*done >= previous, "progress regressed: {progress:?}");
+        previous = *done;
+    }
+    let (final_done, total, ..) = *progress.last().unwrap();
+    assert_eq!(total, data.len() as u64);
+    assert!(
+        final_done as f64 >= data.len() as f64 * 0.90,
+        "final progress {final_done} of {total} is not near completion"
+    );
+    assert!(
+        progress.iter().any(|(_, _, bps, _)| *bps > 0),
+        "speed must be reported: {progress:?}"
+    );
+    assert!(
+        progress.iter().any(|(_, _, _, name)| name.contains("photo.bin")),
+        "current file must name the large file: {progress:?}"
+    );
+
+    cancel.store(true, Ordering::SeqCst);
+    let _ = receiver.join();
+    sender.cancel();
+    let _ = std::fs::remove_dir_all(&base);
+}

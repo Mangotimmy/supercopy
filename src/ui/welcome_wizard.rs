@@ -18,7 +18,7 @@ use crate::ui::fluent_dialog::{run_fluent_modal, FluentThemeResources};
 use crate::ui::i18n::{t, Language};
 use crate::ui::theme::draw_fluent_button;
 
-const STEP_COUNT: usize = 4;
+const STEP_COUNT: usize = 5;
 
 const ID_STEP_TITLE: i32 = 4100;
 const ID_STEP_SUBTITLE: i32 = 4101;
@@ -327,7 +327,8 @@ unsafe fn sync_wizard_step(state: &mut WizardState, hwnd: HWND) {
         0 => ("welcome.language_title", "welcome.language_message"),
         1 => ("welcome.device_title", "welcome.device_message"),
         2 => ("welcome.folder_title", "welcome.folder_message"),
-        _ => ("welcome.mode_title", "welcome.mode_message"),
+        3 => ("welcome.mode_title", "welcome.mode_message"),
+        _ => ("welcome.complete_title", "welcome.complete_message"),
     };
     set_text(hwnd, t(title_key));
     set_text(state.title_lbl, t(title_key));
@@ -388,7 +389,7 @@ unsafe fn handle_wizard_msg(
                 ID_BTN_BACK => ("←".to_string(), false),
                 ID_BTN_NEXT => {
                     let text = if state.step + 1 == STEP_COUNT {
-                        t("settings.btn.ok").to_string()
+                        t("settings.btn.finish").to_string()
                     } else {
                         "→".to_string()
                     };

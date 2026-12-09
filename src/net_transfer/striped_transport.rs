@@ -321,6 +321,7 @@ pub fn send_file_striped_3stage(
     chunk_size: usize,
     enable_compression: bool,
     cancel: &Arc<AtomicBool>,
+    progress: Arc<dyn Fn(u64) + Send + Sync>,
 ) -> Result<StripedTransferStats, String> {
     if streams.is_empty() {
         return Err("At least one TCP stream is required for striped send".to_string());
@@ -460,6 +461,7 @@ pub fn send_file_striped_3stage(
     for (idx, (mut stream, mut codec)) in streams.into_iter().take(stream_count).enumerate() {
         let rx_clone = Arc::clone(&shared_rx);
         let cancel_s3 = Arc::clone(cancel);
+        let progress_s3 = Arc::clone(&progress);
         let h = thread::Builder::new()
             .name(format!("sc-stripe-tx-{idx}"))
             .spawn(move || -> Result<(), String> {
@@ -473,12 +475,16 @@ pub fn send_file_striped_3stage(
                     };
                     match next {
                         Ok(chunk) => {
+                            let carried = chunk.hdr.uncompressed_len as u64;
                             write_striped_wire_chunk(
                                 &mut stream,
                                 codec.as_mut(),
                                 chunk.hdr,
                                 &chunk.payload,
                             )?;
+                            // File-byte progress (not wire bytes) so the UI rate/ETA matches the
+                            // user's total; this is what used to be missing for Lane A entirely.
+                            progress_s3(carried);
                         }
                         Err(_) => break,
                     }
@@ -576,6 +582,7 @@ pub fn receive_file_striped_parallel(
     expected_size: u64,
     streams: Vec<(TcpStream, Option<EncryptedFrameCodec>)>,
     cancel: &Arc<AtomicBool>,
+    progress: Arc<dyn Fn(u64) + Send + Sync>,
 ) -> Result<StripedTransferStats, String> {
     if streams.is_empty() {
         return Err("At least one TCP stream is required for striped receive".to_string());
@@ -610,6 +617,7 @@ pub fn receive_file_striped_parallel(
         let chunks_c = Arc::clone(&chunks_received);
         let bytes_c = Arc::clone(&bytes_written);
         let wire_c = Arc::clone(&wire_bytes);
+        let progress_rx = Arc::clone(&progress);
 
         let h = thread::Builder::new()
             .name(format!("sc-stripe-rx-{idx}"))
@@ -656,6 +664,7 @@ pub fn receive_file_striped_parallel(
                         (STRIPE_CHUNK_HEADER_LEN + hdr.payload_len as usize) as u64,
                         Ordering::Relaxed,
                     );
+                    progress_rx(plain.len() as u64);
                 }
                 Ok(())
             })
@@ -758,11 +767,26 @@ mod tests {
         let cancel_rx = Arc::clone(&cancel);
         let dst_clone = dst.clone();
         let recv_thread = thread::spawn(move || {
-            receive_file_striped_parallel(&dst_clone, 42, expected_size, rx_streams, &cancel_rx)
+            receive_file_striped_parallel(
+                &dst_clone,
+                42,
+                expected_size,
+                rx_streams,
+                &cancel_rx,
+                Arc::new(|_| {}),
+            )
         });
 
-        let tx_stats =
-            send_file_striped_3stage(&src, 42, tx_streams, 128 * 1024, true, &cancel).unwrap();
+        let tx_stats = send_file_striped_3stage(
+            &src,
+            42,
+            tx_streams,
+            128 * 1024,
+            true,
+            &cancel,
+            Arc::new(|_| {}),
+        )
+        .unwrap();
         let rx_stats = recv_thread.join().unwrap().unwrap();
 
         assert_eq!(tx_stats.uncompressed_bytes, expected_size);

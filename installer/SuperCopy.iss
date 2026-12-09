@@ -2,7 +2,7 @@
 ; Builds a native, self-contained, 64-bit installer for Windows 7 SP1 through Windows 11.
 
 #define MyAppName "SuperCopy"
-#define MyAppVersion "1.0.27"
+#define MyAppVersion "1.0.29"
 #define MyAppPublisher "SuperCopy Authors"
 #define MyAppURL "https://github.com/supercopy/supercopy"
 #define MyAppExeName "SuperCopy.exe"
@@ -52,4 +52,4 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\SuperCopy"; ValueType: str
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\SuperCopy\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--show-tour"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

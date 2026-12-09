@@ -94,6 +94,19 @@ pub enum UiHit {
     AppMenuOverflow,
     SidebarNavTransfers,
     SidebarNavHistory,
+    /// Home page (new in 1.0.29).
+    SidebarNavHome,
+    /// Job Management page (new in 1.0.29).
+    SidebarNavJobs,
+    /// Home choice card (`0..=3`) and the receive-code button.
+    HomeCard(u8),
+    HomeReceive,
+    /// Jobs page actions and row selection.
+    JobsNew,
+    JobsRun,
+    JobsEdit,
+    JobsDelete,
+    JobRow(u8),
     SidebarDevicePc,
     SidebarDeviceT7,
     SidebarDriveCard,
@@ -486,6 +499,9 @@ pub struct Layout {
     pub sidebar_nav_transfers: D2D_RECT_F,
     pub sidebar_nav_transfers_sub: D2D_RECT_F,
     pub sidebar_nav_history: D2D_RECT_F,
+    /// Home page entry (new in 1.0.29) and Job Management entry.
+    pub sidebar_nav_home: D2D_RECT_F,
+    pub sidebar_nav_jobs: D2D_RECT_F,
     pub sidebar_devices_label: D2D_RECT_F,
     pub sidebar_devices_viewport: D2D_RECT_F,
     pub sidebar_devices_scrollbar: D2D_RECT_F,
@@ -600,6 +616,16 @@ pub struct Layout {
     pub fluent_empty_add_folder: D2D_RECT_F,
     pub fluent_empty_add_remote: D2D_RECT_F,
     pub fluent_empty_share_code: D2D_RECT_F,
+    /// Home page ("what do you want to do") card grid + receive-code button.
+    pub home_cards: [D2D_RECT_F; 4],
+    pub home_receive_btn: D2D_RECT_F,
+    /// Jobs page list + action buttons and row height.
+    pub jobs_list: D2D_RECT_F,
+    pub jobs_new_btn: D2D_RECT_F,
+    pub jobs_run_btn: D2D_RECT_F,
+    pub jobs_edit_btn: D2D_RECT_F,
+    pub jobs_delete_btn: D2D_RECT_F,
+    pub jobs_row_height: f32,
     pub browser_dual_copy: D2D_RECT_F,
     pub browser_dual_move: D2D_RECT_F,
     pub browser_dual_swap: D2D_RECT_F,
@@ -762,6 +788,8 @@ impl Default for Layout {
             tight: false,
             sidebar: theme::EMPTY_RECT,
             sidebar_hamburger: theme::EMPTY_RECT,
+            sidebar_nav_home: theme::EMPTY_RECT,
+            sidebar_nav_jobs: theme::EMPTY_RECT,
             sidebar_workspace_label: theme::EMPTY_RECT,
             sidebar_nav_transfers: theme::EMPTY_RECT,
             sidebar_nav_transfers_sub: theme::EMPTY_RECT,
@@ -870,6 +898,14 @@ impl Default for Layout {
             fluent_empty_add_folder: theme::EMPTY_RECT,
             fluent_empty_add_remote: theme::EMPTY_RECT,
             fluent_empty_share_code: theme::EMPTY_RECT,
+            home_cards: [theme::EMPTY_RECT; 4],
+            home_receive_btn: theme::EMPTY_RECT,
+            jobs_list: theme::EMPTY_RECT,
+            jobs_new_btn: theme::EMPTY_RECT,
+            jobs_run_btn: theme::EMPTY_RECT,
+            jobs_edit_btn: theme::EMPTY_RECT,
+            jobs_delete_btn: theme::EMPTY_RECT,
+            jobs_row_height: 44.0,
             browser_dual_copy: theme::EMPTY_RECT,
             browser_dual_move: theme::EMPTY_RECT,
             browser_dual_swap: theme::EMPTY_RECT,
@@ -983,6 +1019,7 @@ impl Layout {
                 shift_y(&mut self.sidebar_nav_history, step);
                 shift_y(&mut self.sidebar_nav_sites, step);
                 shift_y(&mut self.sidebar_nav_lan, step);
+                shift_y(&mut self.sidebar_nav_jobs, step);
                 total_devices_shift += step;
             }
 
@@ -993,6 +1030,9 @@ impl Layout {
                     self.sidebar_nav_lan.right,
                     self.sidebar_nav_lan.bottom + step,
                 );
+                // The Jobs row follows the LAN group so the indented "└ peer" label never
+                // overlaps it (the shipped 1.0.29 build drew both at the same Y).
+                shift_y(&mut self.sidebar_nav_jobs, step);
                 total_devices_shift += step;
             }
 
@@ -1917,15 +1957,19 @@ impl Layout {
             let nav_top = theme::K_FLUENT_TITLE_BAR_HEIGHT + 8.0;
             layout.sidebar_workspace_label =
                 theme::rect(20.0, nav_top, sidebar_w - 12.0, nav_top + 18.0);
-            layout.sidebar_nav_transfers =
+            layout.sidebar_nav_home =
                 theme::rect(8.0, nav_top + 20.0, sidebar_w - 8.0, nav_top + 50.0);
-            layout.sidebar_nav_history =
+            layout.sidebar_nav_transfers =
                 theme::rect(8.0, nav_top + 53.0, sidebar_w - 8.0, nav_top + 83.0);
-            layout.sidebar_nav_sites =
+            layout.sidebar_nav_history =
                 theme::rect(8.0, nav_top + 86.0, sidebar_w - 8.0, nav_top + 116.0);
-            layout.sidebar_nav_lan =
+            layout.sidebar_nav_sites =
                 theme::rect(8.0, nav_top + 119.0, sidebar_w - 8.0, nav_top + 149.0);
-            let devices_top = nav_top + 157.0;
+            layout.sidebar_nav_lan =
+                theme::rect(8.0, nav_top + 152.0, sidebar_w - 8.0, nav_top + 182.0);
+            layout.sidebar_nav_jobs =
+                theme::rect(8.0, nav_top + 185.0, sidebar_w - 8.0, nav_top + 215.0);
+            let devices_top = nav_top + 223.0;
             layout.sidebar_devices_label =
                 theme::rect(20.0, devices_top, sidebar_w - 12.0, devices_top + 18.0);
             let dev_list_top = devices_top + 20.0;
@@ -2391,24 +2435,38 @@ impl Layout {
         let rw2 = measure_ui_text_width(&format!("+ {}", tf("fluent.add_folder")), 14.0, 114.0);
         let rw3 = measure_ui_text_width(tf("fluent.add_remote"), 14.0, 130.0);
         let rw4 = measure_ui_text_width(tf("fluent.enter_share_code"), 14.0, 128.0);
-        let base_total = rw1 + rw2 + rw3 + rw4 + 3.0 * btn_gap;
-        let btn_scale = (max_btn_band / base_total).min(1.0);
-        let w1 = rw1 * btn_scale;
-        let w2 = rw2 * btn_scale;
-        let w3 = rw3 * btn_scale;
-        let w4 = rw4 * btn_scale;
-        let g = btn_gap * btn_scale;
-        let total_w = w1 + w2 + w3 + w4 + 3.0 * g;
+        let one_row_total = rw1 + rw2 + rw3 + rw4 + 3.0 * btn_gap;
         let btn_t = (ez_cy + 26.0).min((ez.bottom - 46.0).max(ez.top + 8.0));
         let btn_b = btn_t + 34.0;
-        let mut bx = ez_cx - total_w * 0.5;
-        layout.fluent_empty_add_files = theme::rect(bx, btn_t, bx + w1, btn_b);
-        bx += w1 + g;
-        layout.fluent_empty_add_folder = theme::rect(bx, btn_t, bx + w2, btn_b);
-        bx += w2 + g;
-        layout.fluent_empty_add_remote = theme::rect(bx, btn_t, bx + w3, btn_b);
-        bx += w3 + g;
-        layout.fluent_empty_share_code = theme::rect(bx, btn_t, bx + w4, btn_b);
+        if one_row_total <= max_btn_band {
+            // Everything fits on one row at its measured width: never scale the buttons below their
+            // label width (that was why "Add from Remote Sites" rendered as "#ld from Remote Si").
+            let mut bx = ez_cx - one_row_total * 0.5;
+            layout.fluent_empty_add_files = theme::rect(bx, btn_t, bx + rw1, btn_b);
+            bx += rw1 + btn_gap;
+            layout.fluent_empty_add_folder = theme::rect(bx, btn_t, bx + rw2, btn_b);
+            bx += rw2 + btn_gap;
+            layout.fluent_empty_add_remote = theme::rect(bx, btn_t, bx + rw3, btn_b);
+            bx += rw3 + btn_gap;
+            layout.fluent_empty_share_code = theme::rect(bx, btn_t, bx + rw4, btn_b);
+        } else {
+            // Two centered rows with full label widths; the card grows to reserve both rows.
+            let row1_w = rw1 + rw2 + btn_gap;
+            let row2_w = rw3 + rw4 + btn_gap;
+            let row_gap = 8.0;
+            let row1_top = (ez_cy + 4.0).min((ez.bottom - 86.0).max(ez.top + 8.0));
+            let row1_bottom = row1_top + 34.0;
+            let row2_top = row1_bottom + row_gap;
+            let row2_bottom = row2_top + 34.0;
+            let mut bx = ez_cx - row1_w * 0.5;
+            layout.fluent_empty_add_files = theme::rect(bx, row1_top, bx + rw1, row1_bottom);
+            bx += rw1 + btn_gap;
+            layout.fluent_empty_add_folder = theme::rect(bx, row1_top, bx + rw2, row1_bottom);
+            bx = ez_cx - row2_w * 0.5;
+            layout.fluent_empty_add_remote = theme::rect(bx, row2_top, bx + rw3, row2_bottom);
+            bx += rw3 + btn_gap;
+            layout.fluent_empty_share_code = theme::rect(bx, row2_top, bx + rw4, row2_bottom);
+        }
 
         // Composer page: the legacy form/list/rail are laid out for this rectangle and drawn with a
         // translation, so their geometry and hit-testing stay identical to the code they came from.
@@ -2423,6 +2481,65 @@ impl Layout {
         // Remote Sites workspace (`TAB_REMOTE_SITES = 4`) & LAN Transfer (`TAB_LAN_TRANSFER = 5`).
         let page_top = (layout.content_subtitle.bottom + 10.0).min(content_bottom - 120.0);
         let page_bottom = (content_bottom - 10.0).max(page_top + 120.0);
+        // Home page: 2x2 choice cards + a compact "receive a share code" button.
+        let home_gap = 12.0f32;
+        let home_card_w = (((content_r - content_l) - home_gap) * 0.5).max(140.0);
+        let home_card_h = 92.0f32;
+        let home_top = page_top + 8.0;
+        let home_row2 = home_top + home_card_h + home_gap;
+        layout.home_cards[0] =
+            theme::rect(content_l, home_top, content_l + home_card_w, home_top + home_card_h);
+        layout.home_cards[1] = theme::rect(
+            content_l + home_card_w + home_gap,
+            home_top,
+            content_r,
+            home_top + home_card_h,
+        );
+        layout.home_cards[2] =
+            theme::rect(content_l, home_row2, content_l + home_card_w, home_row2 + home_card_h);
+        layout.home_cards[3] = theme::rect(
+            content_l + home_card_w + home_gap,
+            home_row2,
+            content_r,
+            home_row2 + home_card_h,
+        );
+        let receive_top = (home_row2 + home_card_h + 14.0).min(page_bottom - 44.0);
+        layout.home_receive_btn = theme::rect(
+            content_l,
+            receive_top,
+            content_l + 236.0,
+            receive_top + 36.0,
+        );
+        // Jobs page: one list card over a footer action row.
+        layout.jobs_list = theme::rect(
+            content_l,
+            page_top,
+            content_r,
+            (page_bottom - 52.0).max(page_top + 120.0),
+        );
+        layout.jobs_row_height = 44.0;
+        let jobs_btn_y = page_bottom - 42.0;
+        let jobs_btn_w = 124.0f32;
+        layout.jobs_new_btn =
+            theme::rect(content_l, jobs_btn_y, content_l + jobs_btn_w, jobs_btn_y + 34.0);
+        layout.jobs_run_btn = theme::rect(
+            content_l + jobs_btn_w + 8.0,
+            jobs_btn_y,
+            content_l + jobs_btn_w * 2.0 + 8.0,
+            jobs_btn_y + 34.0,
+        );
+        layout.jobs_edit_btn = theme::rect(
+            content_l + jobs_btn_w * 2.0 + 16.0,
+            jobs_btn_y,
+            content_l + jobs_btn_w * 3.0 + 16.0,
+            jobs_btn_y + 34.0,
+        );
+        layout.jobs_delete_btn = theme::rect(
+            content_l + jobs_btn_w * 3.0 + 24.0,
+            jobs_btn_y,
+            content_l + jobs_btn_w * 4.0 + 24.0,
+            jobs_btn_y + 34.0,
+        );
         let list_w = (content_w * 0.29).clamp(200.0, 260.0);
         layout.sites_list_card = theme::rect(content_l, page_top, content_l + list_w, page_bottom);
         let list_btn_y = (page_bottom - 42.0).max(page_top + 60.0);

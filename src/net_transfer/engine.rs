@@ -11,9 +11,9 @@
 
 use crate::net_transfer::discovery::{
     create_discovery_udp_socket, decode_discovery_beacon, encode_discovery_beacon_with_mode,
-    enumerate_all_local_ipv4_addresses, enumerate_physical_ipv4_addresses,
-    enumerate_physical_ipv4_interfaces, join_multicast_on_interfaces,
-    send_discovery_beacon_on_interface, DiscoveredPeer, PeerTable, DEFAULT_LAN_PORT,
+    enumerate_all_local_ipv4_addresses, enumerate_ipv4_interfaces_with_mode,
+    join_multicast_on_interfaces, send_discovery_beacon_on_interface, DiscoveredPeer, PeerTable,
+    DEFAULT_LAN_PORT,
 };
 use crate::net_transfer::firewall::{check_inbound_firewall_status_for_port, FirewallStatus};
 use crate::net_transfer::protocol::{
@@ -150,7 +150,23 @@ pub enum LanEvent {
         summary: TransferSummary,
     },
     /// Progress/status of a serverless share-code session (sender or receiver).
-    ShareCodeEvent(crate::net_transfer::share_code::ShareCodeEvent),
+    ///
+    /// `role` tells the UI which state machine owns the event: a host session and a receive
+    /// session can run at the same time, and their `Failed`/`Stopped` terminal events must not
+    /// reset each other (that left a dead session's red "Stop" button showing).
+    ShareCodeEvent {
+        role: ShareSessionRole,
+        event: crate::net_transfer::share_code::ShareCodeEvent,
+    },
+}
+
+/// Direction of a share-code session reported through [`LanEvent::ShareCodeEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSessionRole {
+    /// This PC hosts the code and sends files.
+    Host,
+    /// This PC entered the code and receives files.
+    Receive,
 }
 
 /// Clonable handle that lets share-code workers post [`LanEvent`]s to the UI thread.
@@ -163,8 +179,17 @@ pub struct UiEventSink {
 
 impl UiEventSink {
     /// Posts one share-code event and wakes the window so the status line repaints.
-    pub fn share_code_event(&self, event: crate::net_transfer::share_code::ShareCodeEvent) {
-        send_ui_event(&self.tx, self.hwnd_raw, self.msg, LanEvent::ShareCodeEvent(event));
+    pub fn share_code_event(
+        &self,
+        role: ShareSessionRole,
+        event: crate::net_transfer::share_code::ShareCodeEvent,
+    ) {
+        send_ui_event(
+            &self.tx,
+            self.hwnd_raw,
+            self.msg,
+            LanEvent::ShareCodeEvent { role, event },
+        );
     }
 }
 
@@ -528,7 +553,30 @@ pub struct LanTransferService {
 }
 
 impl LanTransferService {
-    /// Starts the LAN discovery and TCP receiver threads, posting `notify_msg` to `notify_hwnd_raw`.
+    /// LAN candidate interfaces for discovery/advertisement.
+///
+/// Honors `lan_filter_virtual_nic`; when the strict scan finds nothing (a VM guest whose only NIC
+/// is a virtual adapter, or a Hyper-V-only host) it falls back to including virtual adapters rather
+/// than advertising loopback. Never returns a loopback address.
+fn lan_candidate_interfaces(
+    filter_virtual: bool,
+) -> Vec<crate::net_transfer::discovery::PhysicalIpv4Interface> {
+    let mut interfaces = enumerate_ipv4_interfaces_with_mode(!filter_virtual);
+    if interfaces.is_empty() && filter_virtual {
+        interfaces = enumerate_ipv4_interfaces_with_mode(true);
+    }
+    interfaces.retain(|iface| !iface.ip.is_loopback());
+    interfaces
+}
+
+fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
+    Self::lan_candidate_interfaces(filter_virtual)
+        .into_iter()
+        .map(|iface| iface.ip)
+        .collect()
+}
+
+/// Starts the LAN discovery and TCP receiver threads, posting `notify_msg` to `notify_hwnd_raw`.
     pub fn start(notify_hwnd_raw: isize, notify_msg: u32) -> Self {
         Self::start_with_config(notify_hwnd_raw, notify_msg, LanTransferConfig::default())
     }
@@ -600,8 +648,9 @@ impl LanTransferService {
             let tx_fw = tx.clone();
             let ips_clone = Arc::clone(&local_ips);
             let auto_fw = initial_cfg.auto_firewall;
+            let filter_virtual = initial_cfg.filter_virtual_nic;
             threads.push(thread::spawn(move || {
-                let ips = enumerate_physical_ipv4_addresses();
+                let ips = Self::lan_candidate_addresses(filter_virtual);
                 if let Ok(mut g) = ips_clone.lock() {
                     *g = ips.clone();
                 }
@@ -642,20 +691,21 @@ impl LanTransferService {
                 let mut buf = [0u8; 1024];
 
                 while !stop_udp.load(Ordering::Relaxed) {
-                    let (multicast_on, beacon_sec, local_mode) = cfg_udp
+                    let (multicast_on, beacon_sec, local_mode, filter_virtual) = cfg_udp
                         .lock()
                         .map(|c| {
                             (
                                 c.multicast_enable,
                                 c.beacon_interval_sec.clamp(1, 60) as u64,
                                 c.transport_mode.clone(),
+                                c.filter_virtual_nic,
                             )
                         })
-                        .unwrap_or_else(|_| (true, 2, "auto".to_string()));
+                        .unwrap_or_else(|_| (true, 2, "auto".to_string(), true));
                     if last_beacon.elapsed() >= Duration::from_secs(beacon_sec) {
                         last_beacon = Instant::now();
                         let hostname = local_hostname();
-                        let fresh_ifaces = enumerate_physical_ipv4_interfaces();
+                        let fresh_ifaces = Self::lan_candidate_interfaces(filter_virtual);
                         let fresh_ips: Vec<Ipv4Addr> = fresh_ifaces.iter().map(|i| i.ip).collect();
                         all_local_ips = enumerate_all_local_ipv4_addresses();
                         let mut ips_changed = false;
@@ -880,8 +930,9 @@ impl LanTransferService {
         let hwnd_raw = self.notify_hwnd_raw;
         let msg = self.notify_msg;
         let port = self.active_port;
+        let filter_virtual = self.config().filter_virtual_nic;
         thread::spawn(move || {
-            let ips = enumerate_physical_ipv4_addresses();
+            let ips = Self::lan_candidate_addresses(filter_virtual);
             if let Ok(mut g) = ips_arc.lock() {
                 *g = ips.clone();
             }
@@ -1052,8 +1103,11 @@ fn send_ui_event(
                 &format!("Transfer #{transfer_id} ({direction:?}) completed: {summary:?}"),
             );
         }
-        LanEvent::ShareCodeEvent(ev) => {
-            crate::platform::console::log_event("SHARE", &format!("{ev:?}"));
+        LanEvent::ShareCodeEvent { role, event } => {
+            crate::platform::console::log_event(
+                "SHARE",
+                &format!("{role:?} {event:?}"),
+            );
         }
         _ => {}
     }

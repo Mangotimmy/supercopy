@@ -77,6 +77,20 @@ fn format_human_size(bytes: u64) -> String {
     }
 }
 
+/// Computes an integer module size and a standards-compliant quiet zone for a QR drawn inside
+/// `card_w` pixels.
+///
+/// `cell = floor(card_w / (size + 8))` and the white margin is 4 modules on each side (ISO/IEC
+/// 18004 quiet zone). The renderer previously used a fixed 6 px margin (≈2 modules) with a
+/// fractional module size, which made phone scanners fail on screen.
+pub fn qr_cell_and_quiet(card_w: f32, size: usize) -> (f32, f32) {
+    if size == 0 || !card_w.is_finite() || card_w < 16.0 {
+        return (1.0, 4.0);
+    }
+    let cell = (card_w / (size as f32 + 8.0)).floor().max(1.0);
+    (cell, cell * 4.0)
+}
+
 /// Renders a compact (`< 3 KB` base template) responsive dark-mode HTML download index listing all
 /// currently shared files.
 pub fn render_download_index_html(files: &[(ManifestFileEntry, PathBuf)]) -> String {
@@ -789,5 +803,26 @@ mod tests {
         assert!(qr.get(3, 3)); // center 3x3 dark
         let svg = qr.to_svg(4, 2);
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+    }
+
+    /// Regression: on-screen QR used a ~2-module margin and fractional modules, so phones failed
+    /// to scan it. The layout must keep an ISO 18004 quiet zone (4 modules) and integer modules.
+    #[test]
+    fn qr_layout_keeps_four_module_quiet_zone_and_integer_cells() {
+        for (size, card_w) in [(29usize, 134.0f32), (33, 134.0), (41, 134.0), (57, 134.0)] {
+            let (cell, quiet) = qr_cell_and_quiet(card_w, size);
+            assert!(
+                cell.fract() == 0.0,
+                "module size must be an integer for crisp rendering: {size} -> {cell}"
+            );
+            assert_eq!(quiet, cell * 4.0, "quiet zone must be exactly 4 modules");
+            assert!(
+                cell * size as f32 + quiet * 2.0 <= card_w + 0.01,
+                "code + quiet zone must fit the card: {size} -> {cell}"
+            );
+        }
+        // Degenerate inputs never divide by zero.
+        assert_eq!(qr_cell_and_quiet(0.0, 29), (1.0, 4.0));
+        assert_eq!(qr_cell_and_quiet(134.0, 0), (1.0, 4.0));
     }
 }

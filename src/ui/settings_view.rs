@@ -182,6 +182,13 @@ pub enum SettingId {
     OpenLegacyAdvanced,
     // Page 7: Appearance & Font (5)
     ThemeMode,
+    /// App-drawn glass transparency (Appearance).
+    WindowGlass,
+    /// Liquid-glass intensity slider 0..1 (Appearance).
+    GlassStrength,
+    /// Optional background image path (Appearance) + its browse action.
+    BackgroundImage,
+    BackgroundImageBrowse,
     FontFamily,
     FontSizePt,
     FontReset,
@@ -225,6 +232,13 @@ pub enum SettingRowKind {
         desc: String,
         checked: bool,
         disabled_reason: Option<String>,
+    },
+    /// 0.0..1.0 continuous slider (Liquid Glass strength).
+    Slider {
+        id: SettingId,
+        label: String,
+        desc: String,
+        value: f32,
     },
     Dropdown {
         id: SettingId,
@@ -412,6 +426,9 @@ pub enum SettingsAction {
     BrowseExcludeFiles,
     BrowseExcludeFolders,
     BrowseLogPath,
+    BrowseBackgroundImage,
+    /// Live slider drag: apply the Liquid Glass strength immediately.
+    SetGlassStrength(f32),
     OpenLogDir,
     TestWebhook,
     ConfirmRestoreDefaults,
@@ -447,6 +464,8 @@ pub struct SettingsViewState {
     pub focus_visible: bool,
     pub editing_id: Option<SettingId>,
     pub active_scrub: Option<ActiveScrub>,
+    /// Dragging the Liquid Glass strength slider (Appearance page).
+    pub active_slider: Option<SettingId>,
     pub open_dropdown: Option<OpenDropdown>,
     pub toggle_anim: HashMap<SettingId, f32>,
     pub saved_flash_t: f32,
@@ -484,6 +503,7 @@ impl Default for SettingsViewState {
             focus_visible: false,
             editing_id: None,
             active_scrub: None,
+            active_slider: None,
             open_dropdown: None,
             toggle_anim: HashMap::new(),
             saved_flash_t: 0.0,
@@ -1984,6 +2004,27 @@ impl SettingsViewState {
                     },
                     None,
                 ));
+                rows.push(toggle_row(
+                    SettingId::WindowGlass,
+                    t("settings.appearance.glass"),
+                    t("settings.desc.window_glass"),
+                    s.window_glass,
+                    None,
+                ));
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::GlassStrength,
+                    label: t("settings.appearance.glass_strength").to_owned(),
+                    desc: t("settings.desc.glass_strength").to_owned(),
+                    value: s.glass_strength.clamp(0.0, 1.0),
+                });
+                rows.push(SettingRowKind::TextWithBrowse {
+                    id: SettingId::BackgroundImage,
+                    browse_id: SettingId::BackgroundImageBrowse,
+                    label: t("settings.appearance.background_image").to_owned(),
+                    desc: t("settings.desc.background_image").to_owned(),
+                    value: s.background_image.clone(),
+                    browse_text: t("ui.browse").to_owned(),
+                });
                 let mut families = vec![
                     t("settings.font.default_family").to_owned(),
                     "Segoe UI Variable".to_owned(),
@@ -2080,7 +2121,7 @@ impl SettingsViewState {
                 rows.push(combo_row(
                     SettingId::LanPort,
                     t("settings.lan.tcp_port"),
-                    "",
+                    t("settings.lan.tcp_port_hint"),
                     s.lan_tcp_port.to_string(),
                     &["53318", "53319", "53320", "53330", "53350"],
                     None,
@@ -2490,6 +2531,7 @@ impl SettingsViewState {
                 | SettingRowKind::ActionButton { desc, disabled_reason, .. } => {
                     !desc.is_empty() || disabled_reason.is_some()
                 }
+                SettingRowKind::Slider { desc, .. } => !desc.is_empty(),
                 SettingRowKind::TextWithBrowse { desc, .. }
                 | SettingRowKind::DatePickerButton { desc, .. } => !desc.is_empty(),
                 _ => false,
@@ -2518,6 +2560,17 @@ impl SettingsViewState {
             match &kind {
                 SettingRowKind::Toggle { .. } => {
                     let ctrl_w = 104.0f32;
+                    let ctrl_h = 28.0f32;
+                    let cy = (card_rect.top + card_rect.bottom) * 0.5;
+                    control_rect = theme::rect(
+                        card_rect.right - 16.0 - ctrl_w,
+                        cy - ctrl_h * 0.5,
+                        card_rect.right - 16.0,
+                        cy + ctrl_h * 0.5,
+                    );
+                }
+                SettingRowKind::Slider { .. } => {
+                    let ctrl_w = 280.0f32.min((content_r - content_l) * 0.46);
                     let ctrl_h = 28.0f32;
                     let cy = (card_rect.top + card_rect.bottom) * 0.5;
                     control_rect = theme::rect(
@@ -3049,6 +3102,26 @@ impl SettingsViewState {
             }
         }
         self.pressed_id = self.hovered_id;
+        // Liquid Glass strength slider: press anywhere on the track to set, then drag.
+        if self.open_dropdown.is_none()
+            && theme::contains(self.last_snapshot.content_viewport, dip_x, dip_y)
+        {
+            let y_content = dip_y + self.scroll_current;
+            for row in self.last_snapshot.rows.iter() {
+                if let SettingRowKind::Slider { id, .. } = &row.kind {
+                    if theme::contains(row.control_rect, dip_x, y_content) {
+                        self.active_slider = Some(*id);
+                        self.focused_id = Some(*id);
+                        self.focus_zone = FocusZone::Content;
+                        let width = theme::width(row.control_rect).max(1.0);
+                        let value =
+                            ((dip_x - row.control_rect.left) / width).clamp(0.0, 1.0);
+                        settings.glass_strength = value;
+                        return SettingsAction::SetGlassStrength(value);
+                    }
+                }
+            }
+        }
         if self.open_dropdown.is_none()
             && theme::contains(self.last_snapshot.content_viewport, dip_x, dip_y)
         {
@@ -3108,6 +3181,19 @@ impl SettingsViewState {
         dip_y: f32,
         settings: &mut Settings,
     ) -> (bool, SettingsAction) {
+        if let Some(id) = self.active_slider {
+            if let Some(row) = self
+                .last_snapshot
+                .rows
+                .iter()
+                .find(|row| matches!(&row.kind, SettingRowKind::Slider { id: rid, .. } if *rid == id))
+            {
+                let width = theme::width(row.control_rect).max(1.0);
+                let value = ((dip_x - row.control_rect.left) / width).clamp(0.0, 1.0);
+                settings.glass_strength = value;
+                return (true, SettingsAction::SetGlassStrength(value));
+            }
+        }
         if self.scrollbar_dragging && self.scroll_max > 1.0 {
             let thumb_h = theme::height(self.last_snapshot.scrollbar_thumb).max(28.0);
             let track_h = (theme::height(self.last_snapshot.scrollbar_track) - thumb_h).max(1.0);
@@ -3149,6 +3235,13 @@ impl SettingsViewState {
 
     pub fn on_mouse_up(&mut self, settings: &mut Settings) -> SettingsAction {
         self.pressed_id = None;
+        if self.active_slider.take().is_some() {
+            return SettingsAction::Changed {
+                render_mode_changed: false,
+                language_changed: false,
+                theme_changed: false,
+            };
+        }
         if self.scrollbar_dragging {
             self.scrollbar_dragging = false;
             return SettingsAction::None;
@@ -3682,6 +3775,7 @@ impl SettingsViewState {
             SettingId::PostCommand => settings.post_command = trimmed.to_owned(),
             SettingId::WebhookUrl => settings.webhook_url = trimmed.to_owned(),
             SettingId::LogPath => settings.log_path = trimmed.to_owned(),
+            SettingId::BackgroundImage => settings.background_image = trimmed.to_owned(),
             SettingId::UpdateFeedUrl => settings.update_feed_url = trimmed.to_owned(),
             SettingId::ParallelDrives => settings.parallel_drives = trimmed.to_ascii_uppercase(),
             SettingId::DriveGroups => settings.drive_groups = trimmed.to_ascii_uppercase(),
@@ -4333,6 +4427,7 @@ impl SettingsViewState {
             SettingId::ExcludeFilesBrowse => return SettingsAction::BrowseExcludeFiles,
             SettingId::ExcludeFoldersBrowse => return SettingsAction::BrowseExcludeFolders,
             SettingId::LogPathBrowse => return SettingsAction::BrowseLogPath,
+            SettingId::BackgroundImageBrowse => return SettingsAction::BrowseBackgroundImage,
             SettingId::OpenLogDir => return SettingsAction::OpenLogDir,
             SettingId::WebhookTest => return SettingsAction::TestWebhook,
             SettingId::ShellInstall => return SettingsAction::ShellInstall,
@@ -4492,6 +4587,7 @@ impl SettingsViewState {
             SettingId::DefenderBypass => settings.defender_bypass = !settings.defender_bypass,
             SettingId::LargeFetch => settings.large_fetch = !settings.large_fetch,
             SettingId::AutoCheckUpdates => settings.check_for_updates = !settings.check_for_updates,
+            SettingId::WindowGlass => settings.window_glass = !settings.window_glass,
             SettingId::LanUdpFallbackTcp => settings.lan_udp_fallback_tcp = !settings.lan_udp_fallback_tcp,
             SettingId::LanEnabled => settings.lan_multicast_enable = !settings.lan_multicast_enable,
             SettingId::LanFilterVirtualNic => settings.lan_filter_virtual_nic = !settings.lan_filter_virtual_nic,

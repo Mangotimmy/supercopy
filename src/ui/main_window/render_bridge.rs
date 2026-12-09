@@ -223,6 +223,32 @@ impl MainWindow {
         model.is_loading = self.startup_preparing;
         model.loading_angle = self.startup_started.elapsed().as_secs_f32() * 5.0;
         model.sidebar_tab = self.fluent_sidebar_tab;
+        model.jobs_selected = self.jobs_selected;
+        model.jobs = self
+            .jobs
+            .iter()
+            .map(|job| {
+                let source_count = job
+                    .source
+                    .split([';', '\n', '\r'])
+                    .filter(|part| !part.trim().is_empty())
+                    .count();
+                let source_text = source_count.to_string();
+                crate::ui::renderer::JobRowModel {
+                    name: job.name.clone(),
+                    detail: crate::ui::i18n::fill_template(
+                        crate::ui::i18n::tf("jobs.detail"),
+                        &[source_text.as_str(), job.destination.as_str()],
+                    ),
+                    schedule: if job.schedule.trim().is_empty() {
+                        crate::ui::i18n::tf("jobs.unscheduled").to_string()
+                    } else {
+                        job.schedule.clone()
+                    },
+                    running: false,
+                }
+            })
+            .collect();
         model.search_query = self.search_query.clone();
         model.search_open = self.search_open;
         model.search_selected = self.search_selected;
@@ -327,6 +353,8 @@ impl MainWindow {
         model.modal_share_status = self.modal_share_status.clone();
         model.modal_share_copied = self.modal_share_copied;
         model.modal_share_qr = self.modal_share_qr.clone();
+        model.modal_share_url = self.modal_share_url.clone();
+        model.modal_share_url_private = self.modal_share_url_private;
         model.modal_share_skip_cache = self.modal_share_skip_cache;
         model.modal_share_clipboard_sync = self.modal_share_clipboard_sync;
         model.modal_input_text = self.modal_input_text.clone();
@@ -365,6 +393,8 @@ impl MainWindow {
         model.completion_flash_t = self.completion_flash_t;
         model.history_removing_rows = self.history_removing_rows.clone();
         model.developer_mode = self.settings.developer_mode;
+        model.window_glass = self.settings.window_glass;
+        model.glass_strength = self.settings.glass_strength.clamp(0.0, 1.0);
         model.hud_pos = self.hud_pos;
         model.history_rows = self.history_rows.clone();
         model.selected_history_row = self.selected_history_row;
@@ -900,15 +930,24 @@ impl MainWindow {
     fn build_lan_view_model(&self) -> crate::ui::renderer::LanTransferViewModel {
         use crate::ui::renderer::{LanOfferViewModel, LanPeerRowModel, LanTransferViewModel};
         let trusted = crate::net_transfer::engine::load_trusted_peers();
-        let local_ips_text = if self.lan_ws.local_ips.is_empty() {
-            crate::ui::i18n::tf("lan.no_nic").to_string()
-        } else {
-            self.lan_ws
+        let local_ips_text = {
+            // Never show 127.0.0.1 as this PC's LAN address: a friend cannot reach it and the
+            // shipped build looked "connected" while advertising loopback.
+            let usable: Vec<&std::net::Ipv4Addr> = self
+                .lan_ws
                 .local_ips
                 .iter()
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+                .filter(|ip| !ip.is_loopback())
+                .collect();
+            if usable.is_empty() {
+                crate::ui::i18n::tf("lan.no_nic").to_string()
+            } else {
+                usable
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         };
         let peers = self
             .lan_ws

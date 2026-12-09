@@ -5,6 +5,8 @@
 //! the worker->UI `PostMessage` bridge; `dialogs`/`settings_dialog` own every modal surface.
 
 pub mod accessibility;
+pub mod background;
+pub mod liquid_glass;
 pub mod d2d_backend;
 pub mod dark_controls;
 pub mod dialogs;
@@ -31,6 +33,7 @@ pub mod settings_dialog;
 pub mod settings_view;
 pub mod sfx_window;
 pub mod shell_icons;
+pub mod text_fit;
 pub mod theme;
 pub mod welcome_wizard;
 pub mod whats_new_dialog;

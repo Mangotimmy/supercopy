@@ -2996,13 +2996,21 @@ impl Shared {
 
     fn progress(&self) -> CopyProgress {
         let (speed, eta) = self.calculate_speed_and_eta();
+        let total = self.total_bytes.load(Ordering::SeqCst);
+        let completed = self.completed_bytes.load(Ordering::SeqCst);
         CopyProgress {
             total_files: self.total_files.load(Ordering::SeqCst),
             completed_files: self.completed_files.load(Ordering::SeqCst),
             failed_files: self.failed_files.load(Ordering::SeqCst),
             skipped_files: self.skipped_files.load(Ordering::SeqCst),
-            total_bytes: self.total_bytes.load(Ordering::SeqCst),
-            completed_bytes: self.completed_bytes.load(Ordering::SeqCst),
+            total_bytes: total,
+            // Safety net for the UI/log: verification I/O must never make the progress counter
+            // exceed the planned total (that produced "20.3 GB / 10.1 GB").
+            completed_bytes: if total > 0 {
+                completed.min(total)
+            } else {
+                completed
+            },
             current_speed_bps: speed,
             eta_seconds: eta,
             ..CopyProgress::default()
@@ -6927,7 +6935,10 @@ impl Shared {
             verify_file_checksum_cancellable(source, destination, algo, &self.cancel_requested)
         };
         if verify_res.is_ok() && rate_includes_verify {
-            self.completed_bytes.fetch_add(item.size, Ordering::SeqCst);
+            // Verification I/O feeds the SPEED window only. Adding `item.size` to
+            // `completed_bytes` here made the progress counter exceed the total (a verified
+            // 10.1 GB move reported "20.3 GB / 10.1 GB") and was written to the run log as well.
+            self.record_speed_sample(item.size);
         }
         match verify_res {
             Ok(hash) => {
@@ -10915,5 +10926,46 @@ mod tests {
                 "the transfer log leaked '{secret}': {contents}"
             );
         }
+    }
+    /// Regression: verification I/O must never be added to `completed_bytes`. With
+    /// `rateIncludesVerify` on, a verified copy used to report twice the total
+    /// (`20.3 GB / 10.1 GB`) in the card, JSON progress and the run log.
+    #[test]
+    fn verify_io_never_inflates_completed_bytes_past_the_total() {
+        let temp = TestDir::new("engine_verify_bytes");
+        let source = temp.join("verify_source.bin");
+        let destination = temp.join("verify_destination.bin");
+        let size = 6 * 1024 * 1024usize;
+        write_pattern(&source, size);
+
+        let options = CopyOptions {
+            workers: 1,
+            verify: true,
+            verify_perfect: false,
+            rate_includes_verify: true,
+            ..CopyOptions::default()
+        };
+        let mut engine = CopyEngine::new();
+        assert!(engine.start(
+            &[make_item(
+                11,
+                &source,
+                &destination,
+                size as u64,
+                JobKind::Copy
+            )],
+            &options
+        ));
+        engine.wait();
+
+        assert_eq!(engine.state(), EngineState::Completed);
+        assert!(file_exists(&destination));
+        let progress = engine.progress();
+        assert_eq!(progress.total_bytes, size as u64);
+        assert_eq!(
+            progress.completed_bytes, size as u64,
+            "verification I/O must not inflate the completed byte counter"
+        );
+        assert!(progress.completed_bytes <= progress.total_bytes);
     }
 }

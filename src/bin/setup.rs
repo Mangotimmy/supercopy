@@ -842,12 +842,14 @@ fn perform_install_logged(
     if launch_after {
         let verb = to_wide("open");
         let exe_w = to_wide(&target_exe.to_string_lossy());
+        // First launch after setup: show the quick tour (ignored once it has been completed).
+        let args_w = to_wide("--show-tour");
         unsafe {
             let _ = ShellExecuteW(
                 owner,
                 PCWSTR::from_raw(verb.as_ptr()),
                 PCWSTR::from_raw(exe_w.as_ptr()),
-                PCWSTR::null(),
+                PCWSTR::from_raw(args_w.as_ptr()),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
@@ -1388,11 +1390,12 @@ unsafe fn setup_wnd_proc_inner(
                             if let Some(exe) = &st.installed_exe {
                                 let open = to_wide("open");
                                 let exe_w = to_wide(&exe.to_string_lossy());
+                                let args_w = to_wide("--show-tour");
                                 let _ = ShellExecuteW(
                                     hwnd,
                                     PCWSTR::from_raw(open.as_ptr()),
                                     PCWSTR::from_raw(exe_w.as_ptr()),
-                                    PCWSTR::null(),
+                                    PCWSTR::from_raw(args_w.as_ptr()),
                                     PCWSTR::null(),
                                     SW_SHOWNORMAL,
                                 );
