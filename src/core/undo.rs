@@ -5,7 +5,7 @@
 //! dry-run simulation).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::journal::{extract_json_string, json_escape};
@@ -33,6 +33,8 @@ pub struct UndoReport {
 /// Append-only transaction writer for reversible operations.
 pub struct UndoLog {
     path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    pending_writes: usize,
 }
 
 impl UndoLog {
@@ -45,9 +47,21 @@ impl UndoLog {
                     .map_err(|e| format!("undo: cannot create directory '{}': {e}", parent.display()))?;
             }
         }
-        File::create(&path)
+        let file = File::create(&path)
             .map_err(|e| format!("undo: cannot create '{}': {e}", path.display()))?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+            pending_writes: 0,
+        })
+    }
+
+    /// Flushes any buffered undo records to disk.
+    pub fn flush(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+        self.pending_writes = 0;
     }
 
     /// Default path `%APPDATA%\SuperCopy\undo_last.jsonl`.
@@ -73,14 +87,23 @@ impl UndoLog {
                 json_escape(to)
             ),
         };
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("undo: cannot open '{}': {e}", self.path.display()))?;
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("undo: write failed: {e}"))?;
-        let _ = file.flush();
+        if self.writer.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|e| format!("undo: cannot open '{}': {e}", self.path.display()))?;
+            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        if let Some(ref mut w) = self.writer {
+            w.write_all(line.as_bytes())
+                .map_err(|e| format!("undo: write failed: {e}"))?;
+            self.pending_writes += 1;
+            if self.pending_writes >= 256 {
+                let _ = w.flush();
+                self.pending_writes = 0;
+            }
+        }
         Ok(())
     }
 
@@ -122,6 +145,13 @@ impl UndoLog {
             }
         }
         Ok(actions)
+    }
+}
+
+impl Drop for UndoLog {
+    fn drop(&mut self) {
+        self.flush();
+        self.writer = None;
     }
 }
 
@@ -175,7 +205,8 @@ pub fn rollback_transaction(log_path: impl AsRef<Path>, dry_run: bool) -> Result
                     report.skipped += 1;
                     continue;
                 }
-                if file_exists(&from) {
+                let is_case_only = from.eq_ignore_ascii_case(&to) && from != to;
+                if !is_case_only && file_exists(&from) {
                     report
                         .errors
                         .push(format!("cannot restore '{}': path already exists", from));

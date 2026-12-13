@@ -764,7 +764,14 @@ unsafe fn pick_remote_or_unc_location(
         let chosen = if cmd == 5999 {
             Some("\\\\server\\share".to_string())
         } else if cmd >= 5000 && ((cmd - 5000) as usize) < sites.len() {
-            Some(sites[(cmd - 5000) as usize].to_url(None))
+            let site = &sites[(cmd - 5000) as usize];
+            crate::ui::remote_folder_picker::pick_remote_folder_modal(
+                owner,
+                site,
+                None,
+                is_dark,
+                dpi,
+            )
         } else {
             None
         };
@@ -1155,7 +1162,7 @@ unsafe fn handle_job_dlg_msg(
                     let time = get_time_value(state.time_edit);
 
                     if name.is_empty() || source.is_empty() || dest.is_empty() {
-                        set_text(state.status_label, "Error: Name, Source, and Dest cannot be empty.");
+                        set_text(state.status_label, t("job.err.required_fields"));
                         return LRESULT(0);
                     }
 
@@ -1188,7 +1195,10 @@ unsafe fn handle_job_dlg_msg(
                     let _ = save_jobs(&state.jobs);
                     refresh_list(state);
                     update_schedule_hint(state);
-                    set_text(state.status_label, &format!("Job '{}' saved successfully.", name));
+                    set_text(
+                        state.status_label,
+                        &crate::ui::i18n::fill_template(t("job.status.saved"), &[&name]),
+                    );
                 }
                 ID_BTN_LOAD => {
                     let sel = SendMessageW(state.list_box, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
@@ -1196,7 +1206,7 @@ unsafe fn handle_job_dlg_msg(
                         state.loaded_job = Some(job.clone());
                         let _ = DestroyWindow(hwnd);
                     } else {
-                        set_text(state.status_label, "Please select a job from the list to load.");
+                        set_text(state.status_label, t("job.status.select_to_load"));
                     }
                 }
                 ID_BTN_DELETE => {
@@ -1205,7 +1215,10 @@ unsafe fn handle_job_dlg_msg(
                         let removed = state.jobs.remove(sel);
                         let _ = save_jobs(&state.jobs);
                         refresh_list(state);
-                        let status_msg = format!("Job '{}' deleted.", removed.name);
+                        let status_msg = crate::ui::i18n::fill_template(
+                            t("job.status.deleted"),
+                            &[&removed.name],
+                        );
                         let removed_name = removed.name;
                         set_text(state.status_label, &status_msg);
                         start_scheduler_work(state, None, move || {

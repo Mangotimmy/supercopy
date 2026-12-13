@@ -2832,6 +2832,7 @@ fn fill_lan_transport_mode_combo(combo: HWND, current_mode: &str) {
         return;
     }
     let items = [
+        t("settings.lan.mode_duplex"),
         t("settings.lan.mode_auto"),
         t("settings.lan.mode_udp"),
         t("settings.lan.mode_tcp"),
@@ -2843,8 +2844,9 @@ fn fill_lan_transport_mode_combo(combo: HWND, current_mode: &str) {
             SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
         }
         let idx = match current_mode {
-            "udp" => 1,
-            "tcp" => 2,
+            "auto" => 1,
+            "udp" => 2,
+            "tcp" => 3,
             _ => 0,
         };
         SendMessageW(combo, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
@@ -3567,9 +3569,10 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
     // Phase 4: P2P LAN & RUDP 20 Detailed Settings (PAGE_LAN_P2P)
     if let Some(m_idx) = read_combo(context.lan_transport_mode) {
         result.lan_transport_mode = match m_idx {
-            1 => "udp".to_owned(),
-            2 => "tcp".to_owned(),
-            _ => "auto".to_owned(),
+            1 => "auto".to_owned(),
+            2 => "udp".to_owned(),
+            3 => "tcp".to_owned(),
+            _ => "duplex".to_owned(),
         };
     }
     if is_live_hwnd(context.lan_udp_fallback_tcp) {
@@ -3937,7 +3940,7 @@ fn mark_inert_controls(context: &DialogContext) {
         // No consumer anywhere: the remote protocols use the site's own timeout.
         (context.timeout, t("settings.inert.network_timeout")),
         // The tray balloon path ignores the finish-minimized condition.
-        (context.balloon_notify, t("settings.inert.balloon_notify")),
+    // Balloon notify is now wired in `MainWindow::notify_transfer_complete`.
         // Forwarded to CopyOptions but never read by the engine.
         (
             context.delete_dirs_with_filter,

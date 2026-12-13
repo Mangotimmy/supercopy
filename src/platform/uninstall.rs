@@ -8,8 +8,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
 
 use crate::core::path_utils::to_wide;
@@ -21,23 +26,84 @@ use crate::platform::shell::ShellIntegration;
 pub const UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SuperCopy";
 
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        s.filter(|p| !p.trim().is_empty()).map(PathBuf::from)
+    }
+}
+
 /// Desktop shortcut created by the installer (when the option is on).
+/// Uses `SHGetKnownFolderPath(FOLDERID_Desktop)` so OneDrive Known Folder Move is respected.
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|profile| PathBuf::from(profile).join("Desktop").join("SuperCopy.lnk"))
+    known_folder_path(&FOLDERID_Desktop)
+        .or_else(|| std::env::var("USERPROFILE").ok().map(|p| PathBuf::from(p).join("Desktop")))
+        .map(|dir| dir.join("SuperCopy.lnk"))
 }
 
 /// Start Menu shortcut created by the installer (when the option is on).
 pub fn start_menu_shortcut_path() -> Option<PathBuf> {
-    std::env::var("APPDATA").ok().map(|appdata| {
-        PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("SuperCopy.lnk")
-    })
+    known_folder_path(&FOLDERID_Programs)
+        .or_else(|| {
+            std::env::var("APPDATA").ok().map(|appdata| {
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+            })
+        })
+        .map(|dir| dir.join("SuperCopy.lnk"))
+}
+
+/// Removes stale/duplicate `SuperCopy*.lnk` shortcuts across Per-User, OneDrive, and All-Users
+/// Desktop and Start Menu roots so re-installing or upgrading never leaves multiple `.lnk` copies.
+pub fn cleanup_duplicate_shortcuts() -> usize {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = known_folder_path(&FOLDERID_Desktop) {
+        dirs.push(p);
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join("Desktop"));
+    }
+    if let Some(p) = known_folder_path(&FOLDERID_PublicDesktop) {
+        dirs.push(p);
+    }
+    if let Some(p) = known_folder_path(&FOLDERID_Programs) {
+        dirs.push(p.join("SuperCopy"));
+        dirs.push(p);
+    }
+    if let Some(p) = known_folder_path(&FOLDERID_CommonPrograms) {
+        dirs.push(p.join("SuperCopy"));
+        dirs.push(p);
+    }
+
+    let mut removed = 0usize;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for dir in dirs {
+        let key = dir.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("supercopy") && lower.ends_with(".lnk") {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// Outcome of an uninstall run.
@@ -191,6 +257,8 @@ pub fn perform() -> UninstallReport {
     }
 
     if registered {
+        let cleaned = cleanup_duplicate_shortcuts();
+        let _ = writeln!(report.log, "duplicate_shortcuts_cleaned={cleaned}");
         for (label, path) in [
             ("desktop", desktop_shortcut_path()),
             ("start_menu", start_menu_shortcut_path()),

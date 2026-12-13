@@ -136,12 +136,24 @@ impl WebRemoteServer {
         let pin_bg = pin.clone();
         let dir_bg = receive_dir.clone();
 
+        let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_CONCURRENT_CLIENTS: usize = 32;
+
         let thread = thread::Builder::new()
             .name("sc-web-remote".into())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _addr)) => {
+                        Ok((mut stream, _addr)) => {
+                            if active_clients.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                            active_clients.fetch_add(1, Ordering::Relaxed);
+                            let clients_c = Arc::clone(&active_clients);
                             let st = Arc::clone(&status_bg);
                             let cm = Arc::clone(&cmds_bg);
                             let stop_c = Arc::clone(&stop_bg);
@@ -152,6 +164,7 @@ impl WebRemoteServer {
                                 .name("sc-web-req".into())
                                 .spawn(move || {
                                     handle_client(stream, &p, &d, st, cm, stop_c, cb);
+                                    clients_c.fetch_sub(1, Ordering::Relaxed);
                                 });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

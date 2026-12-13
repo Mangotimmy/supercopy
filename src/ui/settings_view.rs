@@ -913,7 +913,7 @@ impl SettingsViewState {
                     t("settings.misc.balloon_notify"),
                     "",
                     s.balloon_notify_finish_minimized,
-                    Some(t("settings.inert.balloon_notify").to_owned()),
+                    None,
                 ));
                 rows.push(SettingRowKind::Section(
                     t("settings.misc.speed_checkboxes_title").to_owned(),
@@ -2100,13 +2100,15 @@ impl SettingsViewState {
                     t("settings.lan.transport_mode"),
                     "",
                     vec![
+                        t("settings.lan.mode_duplex").to_owned(),
                         t("settings.lan.mode_auto").to_owned(),
                         t("settings.lan.mode_udp").to_owned(),
                         t("settings.lan.mode_tcp").to_owned(),
                     ],
                     match s.lan_transport_mode.as_str() {
-                        "udp" => 1,
-                        "tcp" => 2,
+                        "auto" => 1,
+                        "udp" => 2,
+                        "tcp" => 3,
                         _ => 0,
                     },
                     None,
@@ -3442,6 +3444,18 @@ impl SettingsViewState {
                                 break;
                             }
                         }
+                        SettingRowKind::Slider { id, .. } => {
+                            let hit_rect = theme::rect(
+                                row.control_rect.left - 8.0,
+                                row.control_rect.top - 6.0,
+                                row.control_rect.right + 8.0,
+                                row.control_rect.bottom + 6.0,
+                            );
+                            if theme::contains(hit_rect, dip_x, y_content) {
+                                self.hovered_id = Some(*id);
+                                break;
+                            }
+                        }
                         SettingRowKind::PresetGrid { .. } => {
                             let ids = [
                                 SettingId::PresetBalanced,
@@ -4210,9 +4224,10 @@ impl SettingsViewState {
             }
             SettingId::LanTransportMode => {
                 settings.lan_transport_mode = match choice {
-                    1 => "udp",
-                    2 => "tcp",
-                    _ => "auto",
+                    1 => "auto",
+                    2 => "udp",
+                    3 => "tcp",
+                    _ => "duplex",
                 }
                 .to_owned();
             }

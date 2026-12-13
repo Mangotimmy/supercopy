@@ -96,6 +96,44 @@ impl JobQueue {
         state.items.pop_front()
     }
 
+    /// Pops up to `max_items` ready items in a single `Mutex` acquisition, waiting only when the
+    /// queue is empty. Cuts lock traffic by `max_items`x on 100k+ small-file workloads.
+    pub fn pop_batch(&self, max_items: usize, cancel_flag: &AtomicBool, out: &mut Vec<JobItem>) -> bool {
+        out.clear();
+        let cap = max_items.max(1);
+        let mut state = self.lock();
+        loop {
+            if !state.items.is_empty() || state.shutdown || state.sealed {
+                break;
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
+        if cancel_flag.load(Ordering::SeqCst) || state.shutdown || state.items.is_empty() {
+            return false;
+        }
+
+        for _ in 0..cap {
+            if let Some(item) = state.items.pop_front() {
+                let is_dir = item.is_directory;
+                out.push(item);
+                // Keep directory items solo so parallel workers don't reorder parent creation.
+                if is_dir {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        !out.is_empty()
+    }
+
     /// Non-blocking variant: returns the next item when one is already queued without consulting
     /// the cancellation/shutdown state (`None` when the queue is empty).
     pub fn try_pop(&self) -> Option<JobItem> {

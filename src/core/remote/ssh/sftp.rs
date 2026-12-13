@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::wire::{self, Reader};
 use super::{HostKeyPolicy, HostKeyPrompter, SshOptions, SshSession};
@@ -804,11 +804,14 @@ impl SftpSession {
         ((self.buffer_size_kb as usize) * 1024).clamp(8 * 1024, 32 * 1024)
     }
 
-    fn wait_if_paused(pause: Option<HANDLE>) {
+    fn wait_if_paused(pause: Option<HANDLE>, cancel: &AtomicBool) {
         if let Some(pause) = pause {
             if !pause.is_invalid() {
-                unsafe {
-                    WaitForSingleObject(pause, INFINITE);
+                while !cancel.load(Ordering::SeqCst) {
+                    let r = unsafe { WaitForSingleObject(pause, 50) };
+                    if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                        break;
+                    }
                 }
             }
         }
@@ -854,7 +857,10 @@ impl SftpSession {
                 let _ = std::fs::remove_file(local_path);
                 return Err("Operation cancelled".to_string());
             }
-            Self::wait_if_paused(pause);
+            Self::wait_if_paused(pause, cancel);
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Operation cancelled".to_string());
+            }
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.close_handle(&handle, remote_path);
                 drop(file);
@@ -931,7 +937,10 @@ impl SftpSession {
                 let _ = self.remove_file(remote_path);
                 return Err("Operation cancelled".to_string());
             }
-            Self::wait_if_paused(pause);
+            Self::wait_if_paused(pause, cancel);
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Operation cancelled".to_string());
+            }
             if cancel.load(Ordering::SeqCst) {
                 let _ = self.close_handle(&handle, remote_path);
                 let _ = self.remove_file(remote_path);

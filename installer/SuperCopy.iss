@@ -2,7 +2,7 @@
 ; Builds a native, self-contained, 64-bit installer for Windows 7 SP1 through Windows 11.
 
 #define MyAppName "SuperCopy"
-#define MyAppVersion "1.0.29"
+#define MyAppVersion "1.0.30"
 #define MyAppPublisher "SuperCopy Authors"
 #define MyAppURL "https://github.com/supercopy/supercopy"
 #define MyAppExeName "SuperCopy.exe"
@@ -37,6 +37,13 @@ Name: "contextmenu"; Description: "Add 'Copy with SuperCopy' to Windows Explorer
 [Files]
 Source: "..\dist\SuperCopy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: isreadme ignoreversion
+
+[InstallDelete]
+; Clean up any stale or duplicate shortcuts from previous per-user / per-machine / OneDrive installs
+Type: files; Name: "{userdesktop}\SuperCopy*.lnk"
+Type: files; Name: "{commondesktop}\SuperCopy*.lnk"
+Type: files; Name: "{userprograms}\SuperCopy*.lnk"
+Type: files; Name: "{commonprograms}\SuperCopy*.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "SuperCopy.Desktop"

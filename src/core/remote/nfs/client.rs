@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::protocol::{
     encode_create_args, encode_dirop_args, encode_getattr_args, encode_mkdir_args,
@@ -447,12 +447,15 @@ impl NfsSession {
         Ok(result)
     }
 
-    fn wait_if_paused(pause: Option<HANDLE>) {
+    fn wait_if_paused(pause: Option<HANDLE>, cancel: &AtomicBool) {
         if let Some(pause) = pause {
             if !pause.is_invalid() {
-                // SAFETY: the handle is a valid Win32 pause event owned by the caller.
-                unsafe {
-                    WaitForSingleObject(pause, INFINITE);
+                while !cancel.load(Ordering::SeqCst) {
+                    // SAFETY: the handle is a valid Win32 pause event owned by the caller.
+                    let r = unsafe { WaitForSingleObject(pause, 50) };
+                    if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                        break;
+                    }
                 }
             }
         }
@@ -498,7 +501,12 @@ impl NfsSession {
                 discard_local_file(local_path, pre_existed);
                 return Err("Operation cancelled".to_string());
             }
-            Self::wait_if_paused(pause);
+            Self::wait_if_paused(pause, cancel);
+            if cancel.load(Ordering::SeqCst) {
+                drop(file);
+                discard_local_file(local_path, pre_existed);
+                return Err("Operation cancelled".to_string());
+            }
             let read = match self.read_chunk(&handle, offset, chunk_size, remote_path) {
                 Ok(read) => read,
                 Err(error) => {
@@ -576,7 +584,11 @@ impl NfsSession {
                 discard_remote_file(self, remote_path, remote_pre_existed);
                 return Err("Operation cancelled".to_string());
             }
-            Self::wait_if_paused(pause);
+            Self::wait_if_paused(pause, cancel);
+            if cancel.load(Ordering::SeqCst) {
+                discard_remote_file(self, remote_path, remote_pre_existed);
+                return Err("Operation cancelled".to_string());
+            }
             let read = match source.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => read,

@@ -26,6 +26,7 @@ pub mod list_editor_dialog;
 pub mod main_window;
 pub mod mount_dialog;
 pub mod mounts;
+pub mod remote_folder_picker;
 pub mod remote_protocol_ui;
 pub mod renderer;
 pub mod search;

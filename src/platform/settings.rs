@@ -325,7 +325,7 @@ pub struct Settings {
     pub glass_strength: f32,
 
     // ---- Phase 4: Native Win32 P2P LAN & RUDP 20 Detailed Settings ----
-    /// 1. Default LAN transport protocol mode: "auto" (UDP RUDP preferred), "udp" (RUDP), "tcp".
+    /// 1. Default LAN/WAN transport protocol mode: "duplex" (Single Full-Duplex Stream), "auto", "udp", "tcp".
     pub lan_transport_mode: String,
     /// 2. Automatically fall back to multi-stream TCP if UDP RUDP handshake/packets are blocked.
     pub lan_udp_fallback_tcp: bool,
@@ -647,7 +647,7 @@ impl Default for Settings {
             window_glass: false,
             background_image: String::new(),
             glass_strength: 0.55,
-            lan_transport_mode: "auto".to_owned(),
+            lan_transport_mode: "duplex".to_owned(),
             lan_udp_fallback_tcp: true,
             lan_tcp_port: 53318,
             lan_share_code_port: 53319,
@@ -767,8 +767,8 @@ impl Settings {
         if self.shortcut_edit_path.trim().is_empty() {
             self.shortcut_edit_path = "Ctrl+L".to_owned();
         }
-        if !["auto", "udp", "tcp"].contains(&self.lan_transport_mode.as_str()) {
-            self.lan_transport_mode = "auto".to_owned();
+        if !["duplex", "auto", "udp", "tcp"].contains(&self.lan_transport_mode.as_str()) {
+            self.lan_transport_mode = "duplex".to_owned();
         }
         if !["ask", "trusted", "auto"].contains(&self.lan_receive_confirm.as_str()) {
             self.lan_receive_confirm = if self.lan_auto_accept_trusted {

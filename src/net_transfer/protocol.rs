@@ -48,6 +48,10 @@ pub enum MsgType {
     SessionPong = 0x0D,
     /// `0x0E` — Peer is closing the persistent session; the other side may release the code.
     SessionClose = 0x0E,
+    /// `0x0F` — LAN initiator upgrades a single TCP connection to a persistent full-duplex session.
+    DuplexStreamOpen = 0x0F,
+    /// `0x10` — LAN responder accepts upgrade into a persistent full-duplex session.
+    DuplexStreamReady = 0x10,
 }
 
 impl MsgType {
@@ -68,6 +72,8 @@ impl MsgType {
             0x0C => Some(Self::SessionPing),
             0x0D => Some(Self::SessionPong),
             0x0E => Some(Self::SessionClose),
+            0x0F => Some(Self::DuplexStreamOpen),
+            0x10 => Some(Self::DuplexStreamReady),
             _ => None,
         }
     }
@@ -352,6 +358,47 @@ pub struct ResumeOffset {
     pub offset: u64,
 }
 
+/// Hand-written JSON payload for `MsgType::DuplexStreamOpen (0x0F)` and `DuplexStreamReady (0x10)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplexStreamHello {
+    pub session_token: String,
+    pub hostname: String,
+    pub pin: String,
+    pub duplex: bool,
+    pub transport_mode: String,
+}
+
+impl DuplexStreamHello {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"session_token\":\"{}\",\"hostname\":\"{}\",\"pin\":\"{}\",\"duplex\":{},\"transport_mode\":\"{}\"}}",
+            json_escape(&self.session_token),
+            json_escape(&self.hostname),
+            json_escape(&self.pin),
+            if self.duplex { 1 } else { 0 },
+            json_escape(&self.transport_mode),
+        )
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let session_token =
+            extract_json_str(json, "session_token").unwrap_or_default();
+        let hostname =
+            extract_json_str(json, "hostname").unwrap_or_else(|| "Peer".to_string());
+        let pin = extract_json_str(json, "pin").unwrap_or_default();
+        let duplex = extract_json_u64(json, "duplex").unwrap_or(0) != 0;
+        let transport_mode =
+            extract_json_str(json, "transport_mode").unwrap_or_default();
+        Ok(Self {
+            session_token,
+            hostname,
+            pin,
+            duplex,
+            transport_mode,
+        })
+    }
+}
+
 /// Hand-written JSON payload for `MsgType::ManifestAccept (0x03)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestAccept {
@@ -407,11 +454,9 @@ fn extract_json_str(src: &str, key: &str) -> Option<String> {
 }
 
 fn extract_json_u64(src: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\"");
+    let pat = format!("\"{key}\":");
     let pos = src.find(&pat)?;
-    let after_key = &src[pos + pat.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
+    let rest = src[pos + pat.len()..].trim_start();
     let digits: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -729,5 +774,21 @@ mod tests {
         assert!(sanitize_relative_path("/etc/passwd").is_err());
         assert!(sanitize_relative_path("\\\\server\\share\\file").is_err());
         assert!(sanitize_relative_path("C:\\Windows\\System32\\cmd.exe").is_err());
+    }
+
+    #[test]
+    fn duplex_stream_hello_roundtrip_and_msg_types() {
+        assert_eq!(MsgType::from_u8(0x0F), Some(MsgType::DuplexStreamOpen));
+        assert_eq!(MsgType::from_u8(0x10), Some(MsgType::DuplexStreamReady));
+        let hello = DuplexStreamHello {
+            session_token: "dup-123".to_string(),
+            hostname: "STUDIO-PC".to_string(),
+            pin: "7412".to_string(),
+            duplex: true,
+            transport_mode: "duplex".to_string(),
+        };
+        let json = hello.to_json();
+        let parsed = DuplexStreamHello::from_json(&json).expect("parse duplex hello");
+        assert_eq!(parsed, hello);
     }
 }

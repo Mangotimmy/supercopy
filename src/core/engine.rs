@@ -1436,6 +1436,8 @@ struct Shared {
     completed_files: AtomicU64,
     failed_files: AtomicU64,
     skipped_files: AtomicU64,
+    skipped_bytes: AtomicU64,
+    worker_count_total: std::sync::atomic::AtomicUsize,
     total_bytes: AtomicU64,
     completed_bytes: AtomicU64,
     options: Mutex<CopyOptions>,
@@ -2101,6 +2103,9 @@ impl Shared {
             if VolumeProbeCache::root_matches(cached_src, source)
                 && VolumeProbeCache::root_matches(cached_dst, destination)
             {
+                if self.worker_count_total.load(Ordering::Relaxed) <= *limit {
+                    return None;
+                }
                 return gate.acquire(*limit, &self.cancel_requested);
             }
         }
@@ -2673,7 +2678,10 @@ impl Shared {
     }
 
     fn pause_internal(&self) {
-        if !self.is_running.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst) {
+        if !self.is_running.load(Ordering::SeqCst)
+            || self.is_paused.load(Ordering::SeqCst)
+            || self.cancel_requested.load(Ordering::SeqCst)
+        {
             return;
         }
         if self.pause_event.is_valid() {
@@ -2681,6 +2689,21 @@ impl Shared {
         }
         self.is_paused.store(true, Ordering::SeqCst);
         self.state_machine.transition_to(EngineState::Paused);
+    }
+
+    #[inline]
+    fn record_skipped_file(&self, size: u64) {
+        self.skipped_files.fetch_add(1, Ordering::SeqCst);
+        if size > 0 {
+            self.skipped_bytes.fetch_add(size, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn effective_total_bytes(&self) -> u64 {
+        let total = self.total_bytes.load(Ordering::SeqCst);
+        let skipped = self.skipped_bytes.load(Ordering::SeqCst);
+        total.saturating_sub(skipped)
     }
 
     fn resume_internal(&self) {
@@ -2873,9 +2896,15 @@ impl Shared {
             }
         }
         if self.has_item_status_callback.load(Ordering::Acquire) {
-            let callback = self.lock_callbacks().item_status.clone();
-            if let Some(callback) = callback {
-                let _ = catch_unwind(AssertUnwindSafe(|| callback(item)));
+            let suppress_intermediate = self.total_files.load(Ordering::Relaxed) > 1_000
+                && !item.is_directory
+                && item.size <= 256 * 1024
+                && matches!(item.state, ItemState::Queued | ItemState::Copying);
+            if !suppress_intermediate {
+                let callback = self.lock_callbacks().item_status.clone();
+                if let Some(callback) = callback {
+                    let _ = catch_unwind(AssertUnwindSafe(|| callback(item)));
+                }
             }
         }
     }
@@ -2986,7 +3015,7 @@ impl Shared {
         }
         speed_bps = total_bytes_in_window as f64 * 1000.0 / elapsed_ms as f64;
 
-        let total = self.total_bytes.load(Ordering::SeqCst);
+        let total = self.effective_total_bytes();
         let completed = self.completed_bytes.load(Ordering::SeqCst);
         if total > completed && speed_bps > 1.0 {
             eta_seconds = (total - completed) as f64 / speed_bps;
@@ -2996,7 +3025,7 @@ impl Shared {
 
     fn progress(&self) -> CopyProgress {
         let (speed, eta) = self.calculate_speed_and_eta();
-        let total = self.total_bytes.load(Ordering::SeqCst);
+        let total = self.effective_total_bytes();
         let completed = self.completed_bytes.load(Ordering::SeqCst);
         CopyProgress {
             total_files: self.total_files.load(Ordering::SeqCst),
@@ -3043,13 +3072,15 @@ impl Shared {
         }
 
         let (speed, eta) = self.calculate_speed_and_eta();
+        let total = self.effective_total_bytes();
+        let completed = self.completed_bytes.load(Ordering::SeqCst);
         let progress = CopyProgress {
             total_files: self.total_files.load(Ordering::SeqCst),
             completed_files: self.completed_files.load(Ordering::SeqCst),
             failed_files: self.failed_files.load(Ordering::SeqCst),
             skipped_files: self.skipped_files.load(Ordering::SeqCst),
-            total_bytes: self.total_bytes.load(Ordering::SeqCst),
-            completed_bytes: self.completed_bytes.load(Ordering::SeqCst),
+            total_bytes: total,
+            completed_bytes: if total > 0 { completed.min(total) } else { completed },
             current_speed_bps: speed,
             eta_seconds: eta,
             current_file_id,
@@ -3760,7 +3791,7 @@ impl Shared {
                         &file_name,
                         src_size,
                         total_hash_bytes,
-                        true,
+                        false,
                         &mut streamed_bytes,
                     )?;
                     if crate::core::simd::compare_blocks_simd(&src_hash, &dst_hash).is_some() {
@@ -3864,7 +3895,15 @@ impl Shared {
         } else {
             is_same_path_syntactic(&item.source, &item.destination)
         };
-        if same_file {
+        // Allow NTFS case-only Move/Rename (`foo.txt` -> `FOO.txt`) without failing as same_file.
+        let is_case_only_move = (item.kind == JobKind::Move || options.transfer_mode.is_move())
+            && same_file
+            && {
+                let norm_s = crate::core::path_utils::normalize_path(&item.source, false);
+                let norm_d = crate::core::path_utils::normalize_path(&item.destination, false);
+                norm_s != norm_d && norm_s.eq_ignore_ascii_case(&norm_d)
+            };
+        if same_file && !is_case_only_move {
             if options.modified_name_same_dir {
                 let parent = get_parent_directory(&item.destination);
                 item.destination = crate::core::rename::generate_unique_renamed_path(
@@ -3891,19 +3930,19 @@ impl Shared {
         // Mode: Exist (Size/Date) or Exist (Newer) - Skip if destination does NOT exist!
         if !dest_exists && matches!(options.transfer_mode, TransferMode::ExistSizeDate | TransferMode::ExistNewer) {
             item.state = ItemState::Skipped;
-            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+            self.record_skipped_file(item.size);
             self.notify_item_status(&item);
             return;
         }
 
         // Mode-specific existence filtering when destination DOES exist:
-        if dest_exists {
+        if dest_exists && !is_case_only_move {
             if matches!(
                 options.transfer_mode,
                 TransferMode::DiffNoOverwrite | TransferMode::MoveNoOverwrite
             ) {
                 item.state = ItemState::Skipped;
-                self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                self.record_skipped_file(item.size);
                 self.notify_item_status(&item);
                 return;
             }
@@ -4023,7 +4062,7 @@ impl Shared {
                     | TransferMode::SyncSizeDate => {
                         if same_size_and_mtime {
                             item.state = ItemState::Skipped;
-                            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                            self.record_skipped_file(item.size);
                             self.notify_item_status(&item);
                             return;
                         }
@@ -4033,7 +4072,7 @@ impl Shared {
                     | TransferMode::SyncNewer => {
                         if !source_is_newer {
                             item.state = ItemState::Skipped;
-                            self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                            self.record_skipped_file(item.size);
                             self.notify_item_status(&item);
                             return;
                         }
@@ -4083,6 +4122,11 @@ impl Shared {
                 &options.rename_template,
             );
             if item.destination != prev_dest {
+                if options.transfer_mode.is_sync() {
+                    if let Ok(mut sync_guard) = self.sync_items.lock() {
+                        sync_guard.push(item.clone());
+                    }
+                }
                 dest_meta = probe_file_attributes_ex(&item.destination);
                 dest_exists = dest_meta
                     .as_ref()
@@ -4465,7 +4509,8 @@ impl Shared {
             && !options.verify
             && !is_no_overwrite
             && !Self::direct_io_eligible(&item, options)
-            && !self.volume_probe_cache.is_network(&item.destination)
+            && (!self.volume_probe_cache.is_network(&item.destination)
+                || (!dest_exists && !options.preserve_ads))
         {
             if self.execute_small_file_copy(
                 &mut item,
@@ -4661,6 +4706,9 @@ impl Shared {
             if !success {
                 break;
             }
+            if item.size > 0 && total_written == item.size {
+                break;
+            }
         }
 
         if success && self.cancel_requested.load(Ordering::Acquire) {
@@ -4741,13 +4789,16 @@ impl Shared {
         self.record_speed_sample(total_written);
 
         self.notify_item_status(item);
-        self.trigger_progress(
-            false,
-            item.id,
-            &get_file_name(&item.source),
-            total_written,
-            total_written,
-        );
+        let now_ns = self.clock_origin.elapsed().as_nanos() as i64;
+        if now_ns - self.last_progress_report_ns.load(Ordering::Relaxed) >= PROGRESS_THROTTLE_NS {
+            self.trigger_progress(
+                false,
+                item.id,
+                &get_file_name(&item.source),
+                total_written,
+                total_written,
+            );
+        }
         DirectSmallFileOutcome::Finished
     }
 
@@ -8758,7 +8809,24 @@ impl Shared {
             );
         }
 
+        dest_roots.sort_by_key(|r| r.len());
+        let mut top_roots: Vec<String> = Vec::with_capacity(dest_roots.len());
+        let mut top_root_keys: Vec<String> = Vec::with_capacity(dest_roots.len());
         for root in dest_roots {
+            let key = canonical_path_key(&root);
+            let has_ancestor = top_root_keys.iter().any(|anc| {
+                key == *anc
+                    || (key.len() > anc.len()
+                        && key.starts_with(anc.as_str())
+                        && matches!(key.as_bytes().get(anc.len()), Some(b'\\' | b'/')))
+            });
+            if !has_ancestor {
+                top_root_keys.push(key);
+                top_roots.push(root);
+            }
+        }
+
+        for root in top_roots {
             if self.cancel_requested.load(Ordering::SeqCst) {
                 return;
             }
@@ -8907,6 +8975,7 @@ impl Shared {
         self.completed_files.store(0, Ordering::SeqCst);
         self.failed_files.store(0, Ordering::SeqCst);
         self.skipped_files.store(0, Ordering::SeqCst);
+        self.skipped_bytes.store(0, Ordering::SeqCst);
         self.completed_bytes.store(0, Ordering::SeqCst);
         let total_bytes: u64 = items.iter().map(|item| item.size).sum();
         self.total_bytes.store(total_bytes, Ordering::SeqCst);
@@ -8993,6 +9062,8 @@ impl CopyEngine {
                 completed_files: AtomicU64::new(0),
                 failed_files: AtomicU64::new(0),
                 skipped_files: AtomicU64::new(0),
+                skipped_bytes: AtomicU64::new(0),
+                worker_count_total: std::sync::atomic::AtomicUsize::new(0),
                 total_bytes: AtomicU64::new(0),
                 completed_bytes: AtomicU64::new(0),
                 options: Mutex::new(CopyOptions::default()),
@@ -9279,6 +9350,9 @@ impl CopyEngine {
                 self.shared.volume_probe_cache.facts_for(path),
             )
         });
+        self.shared
+            .worker_count_total
+            .store(worker_count, Ordering::Relaxed);
 
         crate::platform::console::log_event(
             "ENGINE",
@@ -9603,6 +9677,7 @@ impl CopyEngine {
         self.shared.completed_files.store(0, Ordering::SeqCst);
         self.shared.failed_files.store(0, Ordering::SeqCst);
         self.shared.skipped_files.store(0, Ordering::SeqCst);
+        self.shared.skipped_bytes.store(0, Ordering::SeqCst);
         self.shared.total_bytes.store(0, Ordering::SeqCst);
         self.shared.completed_bytes.store(0, Ordering::SeqCst);
         self.shared
@@ -9758,27 +9833,31 @@ fn worker_thread_loop(shared: Arc<Shared>) {
             let mut buffer = vec![0u8; options.io_chunk_bytes()];
             let mut scratch = WorkerScratch::default();
 
+            let mut batch: Vec<JobItem> = Vec::with_capacity(32);
             while !shared.cancel_requested.load(Ordering::SeqCst) {
-                let Some(item) = shared.queue.pop(&shared.cancel_requested) else {
-                    break;
-                };
-                if shared.cancel_requested.load(Ordering::SeqCst) {
+                if !shared.queue.pop_batch(32, &shared.cancel_requested, &mut batch) {
                     break;
                 }
-                let _drive_guard = if options.disk_aware_queue {
-                    match shared.acquire_queue_gate_cached(
-                        &item.source,
-                        &item.destination,
-                        &options,
-                        &mut scratch,
-                    ) {
-                        Some(guard) => Some(guard),
-                        None => break,
+                for item in batch.drain(..) {
+                    if shared.cancel_requested.load(Ordering::SeqCst) {
+                        break;
                     }
-                } else {
-                    None
-                };
-                shared.process_item(item, &mut buffer, &options, &mut scratch);
+                    let _drive_guard = if options.disk_aware_queue {
+                        let guard = shared.acquire_queue_gate_cached(
+                            &item.source,
+                            &item.destination,
+                            &options,
+                            &mut scratch,
+                        );
+                        if guard.is_none() && shared.cancel_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                        guard
+                    } else {
+                        None
+                    };
+                    shared.process_item(item, &mut buffer, &options, &mut scratch);
+                }
             }
         }
     }));

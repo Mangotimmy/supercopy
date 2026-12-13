@@ -2672,6 +2672,15 @@ pub struct WanShareSenderHandle {
     wave_max_files: Arc<AtomicUsize>,
     /// Outbound Cross-Network Clipboard Portal channel (UTF-8 text / lossless PNG).
     clipboard_tx: mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>,
+    /// Folder where files pushed by the connected peer (Peer → Host, full-duplex) are stored.
+    receive_dir: Arc<Mutex<PathBuf>>,
+}
+
+/// Default folder for files a full-duplex peer pushes back to the host.
+fn default_share_receive_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Downloads").join("SuperCopy"))
+        .unwrap_or_else(|| std::env::temp_dir().join("SuperCopy"))
 }
 
 /// How a browser that scans the share QR reaches the same-port HTTP fallback.
@@ -2709,6 +2718,21 @@ impl WanShareSenderHandle {
     /// Returns `true` when this session enforces `v3` E2EE mutual auth + AES-256-GCM.
     pub fn is_e2ee(&self) -> bool {
         self.e2ee_enabled
+    }
+
+    /// Sets the folder used for files the peer sends back over the full-duplex stream.
+    pub fn set_receive_dir(&self, dir: PathBuf) {
+        if let Ok(mut slot) = self.receive_dir.lock() {
+            *slot = dir;
+        }
+    }
+
+    /// Folder used for files the peer sends back over the full-duplex stream.
+    pub fn receive_dir(&self) -> PathBuf {
+        self.receive_dir
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_else(|_| default_share_receive_dir())
     }
 
     /// Chooses a **browser-reachable** URL for the same-port HTTP download fallback.
@@ -2880,6 +2904,8 @@ fn start_persistent_share_sender_inner(
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(ShareSessionState::WaitingForPeer));
+    let receive_dir = Arc::new(Mutex::new(default_share_receive_dir()));
+    let local_transport_mode = lan_cfg.transport_mode.clone();
 
     // The NAT pipeline discovers LAN/VPN candidates itself. `advertise_ips` is a test/CLI
     // override; when NAT is disabled it becomes the complete candidate list (loopback tests).
@@ -3106,6 +3132,8 @@ fn start_persistent_share_sender_inner(
             let cf_proc_worker = Arc::clone(&cloudflare_proc);
             let skip_cache_worker = Arc::clone(&skip_build_caches);
             let wave_max_worker = Arc::clone(&wave_max_files);
+            let receive_dir_worker = Arc::clone(&receive_dir);
+            let mode_worker = local_transport_mode.clone();
             std::thread::spawn(move || {
                 run_persistent_tcp_worker(
                     listener,
@@ -3123,6 +3151,8 @@ fn start_persistent_share_sender_inner(
                     tunnel_token,
                     cf_proc_worker,
                     on_status_bg,
+                    receive_dir_worker,
+                    mode_worker,
                 );
             });
             Ok(WanShareSenderHandle {
@@ -3148,6 +3178,7 @@ fn start_persistent_share_sender_inner(
                 e2ee_enabled: session_secret.is_some(),
                 wave_max_files,
                 clipboard_tx,
+                receive_dir: Arc::clone(&receive_dir),
             })
         }
         ShareTransportMode::Udp => {
@@ -3237,6 +3268,7 @@ fn start_persistent_share_sender_inner(
                 e2ee_enabled: false,
                 wave_max_files,
                 clipboard_tx,
+                receive_dir: Arc::clone(&receive_dir),
             })
         }
     }
@@ -3399,10 +3431,16 @@ struct V3SessionCleanupGuard {
     clip_tx: Arc<
         Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
     >,
+    batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>>,
+    duplex_live: Arc<AtomicBool>,
 }
 
 impl Drop for V3SessionCleanupGuard {
     fn drop(&mut self) {
+        self.duplex_live.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.batch_tx.lock() {
+            *slot = None;
+        }
         if let Ok(mut slot) = self.data_tx.lock() {
             *slot = None;
         }
@@ -3430,6 +3468,8 @@ fn run_persistent_tcp_worker(
     tunnel_cancel: Option<CancellationToken>,
     cloudflare_proc: Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+    receive_dir: Arc<Mutex<PathBuf>>,
+    local_mode: String,
 ) {
     let _ = listener.set_nonblocking(true);
     // Shared queue for the next batch. The UI appends through `batch_rx`; the accept loop moves
@@ -3456,6 +3496,11 @@ fn run_persistent_tcp_worker(
     let active_v3_clip_tx: Arc<
         Mutex<Option<mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
     > = Arc::new(Mutex::new(None));
+    // Single full-duplex stream: outbound batches go straight into the live duplex session.
+    let active_v3_batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>> =
+        Arc::new(Mutex::new(None));
+    let duplex_live = Arc::new(AtomicBool::new(false));
+    let local_duplex = local_mode == "duplex";
 
     loop {
         let wd_status = watchdog.evaluate();
@@ -3488,6 +3533,22 @@ fn run_persistent_tcp_worker(
                 }
                 if let Ok(mut all) = shared_paths.lock() {
                     all.extend(paths);
+                }
+            }
+        }
+        if duplex_live.load(Ordering::Acquire) {
+            let tx_opt = active_v3_batch_tx.lock().ok().and_then(|s| s.clone());
+            if let Some(tx) = tx_opt {
+                let drained = pending_paths
+                    .lock()
+                    .map(|mut q| std::mem::take(&mut *q))
+                    .unwrap_or_default();
+                if !drained.is_empty() {
+                    if let Err(back) = tx.send(drained) {
+                        if let Ok(mut q) = pending_paths.lock() {
+                            q.extend(back.0);
+                        }
+                    }
                 }
             }
         }
@@ -3573,6 +3634,8 @@ fn run_persistent_tcp_worker(
                             drop(stream);
                             continue;
                         }
+                        // Clear any stale peer_reset requested while no peer was connected.
+                        peer_reset.store(false, Ordering::SeqCst);
                         let mut codec = match crate::net_transfer::v3_session::accept_v3_host_codec(
                             &mut stream,
                             session_id,
@@ -3612,11 +3675,26 @@ fn run_persistent_tcp_worker(
                         if let Ok(mut slot) = active_v3_clip_tx.lock() {
                             *slot = Some(sclip_tx);
                         }
+                        let (dbatch_tx, dbatch_rx) = mpsc::channel::<Vec<PathBuf>>();
+                        if local_duplex {
+                            if let Ok(mut slot) = active_v3_batch_tx.lock() {
+                                *slot = Some(dbatch_tx.clone());
+                            }
+                        }
                         let cleanup = V3SessionCleanupGuard {
                             active: Arc::clone(&active),
                             data_tx: Arc::clone(&active_v3_data_tx),
                             clip_tx: Arc::clone(&active_v3_clip_tx),
+                            batch_tx: Arc::clone(&active_v3_batch_tx),
+                            duplex_live: Arc::clone(&duplex_live),
                         };
+                        let live_s = Arc::clone(&duplex_live);
+                        let recv_dir = receive_dir
+                            .lock()
+                            .map(|d| d.clone())
+                            .unwrap_or_else(|_| default_share_receive_dir());
+                        let _ = std::fs::create_dir_all(&recv_dir);
+                        let mode_s = local_mode.clone();
                         let state_s = Arc::clone(&state);
                         let cancel_s = Arc::clone(&cancel);
                         let reset_s = Arc::clone(&peer_reset);
@@ -3629,21 +3707,46 @@ fn run_persistent_tcp_worker(
                             .name("sc-v3-session".into())
                             .spawn(move || {
                                 let _guard = cleanup;
-                                crate::net_transfer::v3_session::serve_v3_encrypted_peer(
-                                    &mut stream,
-                                    &mut codec,
-                                    session_id,
-                                    &pending_s,
-                                    &data_rx,
-                                    Some(&sclip_rx),
-                                    &state_s,
-                                    &cancel_s,
-                                    &reset_s,
-                                    &skip_s,
-                                    &wd_s,
-                                    wave_limit,
-                                    status_s.as_ref(),
-                                );
+                                if local_duplex {
+                                    crate::net_transfer::v3_session::serve_v3_encrypted_peer_duplex(
+                                        stream,
+                                        codec,
+                                        session_id,
+                                        &pending_s,
+                                        &data_rx,
+                                        sclip_rx,
+                                        true,
+                                        &mode_s,
+                                        recv_dir,
+                                        dbatch_rx,
+                                        &dbatch_tx,
+                                        &live_s,
+                                        &state_s,
+                                        &cancel_s,
+                                        &reset_s,
+                                        &skip_s,
+                                        wd_s,
+                                        wave_limit,
+                                        status_s,
+                                    );
+                                } else {
+                                    drop(dbatch_rx);
+                                    crate::net_transfer::v3_session::serve_v3_encrypted_peer(
+                                        &mut stream,
+                                        &mut codec,
+                                        session_id,
+                                        &pending_s,
+                                        &data_rx,
+                                        Some(&sclip_rx),
+                                        &state_s,
+                                        &cancel_s,
+                                        &reset_s,
+                                        &skip_s,
+                                        &wd_s,
+                                        wave_limit,
+                                        status_s.as_ref(),
+                                    );
+                                }
                             });
                         continue;
                     }
@@ -4229,6 +4332,115 @@ pub fn receive_via_share_code_persistent_with_clipboard(
     >,
     on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
 ) -> Result<(), String> {
+    receive_via_share_code_persistent_full(
+        share_code,
+        dest_dir,
+        lan_cfg,
+        cancel,
+        outbound_clipboard_rx,
+        None,
+        on_status,
+    )
+}
+
+/// Moves items from a long-lived shared receiver into a per-connection channel until the
+/// connection ends (`stop`), so reconnect attempts keep reusing the caller's single channel.
+fn spawn_channel_forwarder<T: Send + 'static>(
+    shared: Arc<Mutex<mpsc::Receiver<T>>>,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("sc-duplex-fwd".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                let item = match shared.lock() {
+                    Ok(guard) => guard.recv_timeout(Duration::from_millis(100)),
+                    Err(_) => break,
+                };
+                match item {
+                    Ok(value) => {
+                        if tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    rx
+}
+
+/// One `v3` connection attempt that runs the **single full-duplex stream** when the host agrees
+/// (`"duplex":1`), falling back to the legacy receiver inside `receive_v3_encrypted_stream_duplex`.
+#[allow(clippy::too_many_arguments)]
+fn receive_tcp_attempt_duplex(
+    payload: &ShareCodePayload,
+    dest_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    parallel_streams: usize,
+    local_mode: &str,
+    shared_batch: Option<&Arc<Mutex<mpsc::Receiver<Vec<PathBuf>>>>>,
+    shared_clip: Option<
+        &Arc<Mutex<mpsc::Receiver<crate::net_transfer::clipboard_portal::ClipboardPayload>>>,
+    >,
+    on_status: &Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) -> Result<u64, String> {
+    let secret = payload
+        .session_secret
+        .ok_or_else(|| "Full-duplex stream requires an encrypted v3 share code".to_string())?;
+    let (stream, codec, winner) = race_tcp_connect_and_handshake_v3(
+        &payload.endpoints,
+        payload.session_id,
+        &secret,
+        DEFAULT_HANDSHAKE_RACE_TIMEOUT,
+        cancel,
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let batch_rx = shared_batch
+        .map(|shared| spawn_channel_forwarder(Arc::clone(shared), Arc::clone(&stop), Arc::clone(cancel)));
+    let clip_rx = shared_clip
+        .map(|shared| spawn_channel_forwarder(Arc::clone(shared), Arc::clone(&stop), Arc::clone(cancel)));
+    let result = crate::net_transfer::v3_session::receive_v3_encrypted_stream_duplex(
+        stream,
+        codec,
+        winner,
+        payload.session_id,
+        secret,
+        parallel_streams,
+        dest_dir,
+        true,
+        local_mode,
+        cancel,
+        DEFAULT_PERSISTENT_IDLE_HOLD,
+        batch_rx,
+        clip_rx,
+        Arc::clone(on_status),
+    );
+    stop.store(true, Ordering::SeqCst);
+    result
+}
+
+/// Full persistent receiver: like [`receive_via_share_code_persistent_with_clipboard`], plus an
+/// optional outbound batch channel so the receiving PC can **send files back** to the host over
+/// the same single full-duplex encrypted stream (`lan_cfg.transport_mode == "duplex"`).
+pub fn receive_via_share_code_persistent_full(
+    share_code: &str,
+    dest_dir: &Path,
+    lan_cfg: LanTransferConfig,
+    cancel: Arc<AtomicBool>,
+    outbound_clipboard_rx: Option<
+        mpsc::Receiver<crate::net_transfer::clipboard_portal::ClipboardPayload>,
+    >,
+    outbound_batch_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync> = Arc::new(on_status);
+    let duplex_local = lan_cfg.transport_mode == "duplex";
+    let shared_batch = outbound_batch_rx.map(|rx| Arc::new(Mutex::new(rx)));
+    let shared_clip = outbound_clipboard_rx.map(|rx| Arc::new(Mutex::new(rx)));
     let payload = match decode_share_code(share_code) {
         Ok(payload) => payload,
         Err(e) => {
@@ -4251,6 +4463,33 @@ pub fn receive_via_share_code_persistent_with_clipboard(
         .map_err(|e| format!("Failed to create destination folder: {e}"))?;
 
     let client_id = generate_client_instance_id();
+    let streams = lan_cfg.parallel_streams.clamp(1, 8) as usize;
+    let tcp_attempt = |p: &ShareCodePayload, attempt: u32| -> Result<u64, String> {
+        if duplex_local && p.session_secret.is_some() {
+            receive_tcp_attempt_duplex(
+                p,
+                dest_dir,
+                &cancel,
+                streams,
+                &lan_cfg.transport_mode,
+                shared_batch.as_ref(),
+                shared_clip.as_ref(),
+                &on_status,
+            )
+        } else {
+            let clip_guard = shared_clip.as_ref().and_then(|m| m.lock().ok());
+            receive_tcp_attempt(
+                p,
+                dest_dir,
+                &client_id,
+                &cancel,
+                streams,
+                attempt,
+                clip_guard.as_deref(),
+                on_status.as_ref(),
+            )
+        }
+    };
     let mut attempt: u32 = 0;
     let mut consecutive_refused: u32 = 0;
     let mut consecutive_failures: u32 = 0;
@@ -4261,16 +4500,7 @@ pub fn receive_via_share_code_persistent_with_clipboard(
             endpoints: payload.endpoints.len(),
         });
         let result = match payload.mode {
-            ShareTransportMode::Tcp => receive_tcp_attempt(
-                &payload,
-                dest_dir,
-                &client_id,
-                &cancel,
-                lan_cfg.parallel_streams.clamp(1, 8) as usize,
-                attempt,
-                outbound_clipboard_rx.as_ref(),
-                &on_status,
-            ),
+            ShareTransportMode::Tcp => tcp_attempt(&payload, attempt),
             ShareTransportMode::CloudflareTcp => {
                 if let Some(ref slug) = payload.tunnel_slug {
                     match crate::net_transfer::tunnel::start_cloudflare_receiver_bridge(slug) {
@@ -4278,16 +4508,7 @@ pub fn receive_via_share_code_persistent_with_clipboard(
                             let mut bridged = payload.clone();
                             bridged.mode = ShareTransportMode::Tcp;
                             bridged.endpoints.insert(0, local_ep);
-                            receive_tcp_attempt(
-                                &bridged,
-                                dest_dir,
-                                &client_id,
-                                &cancel,
-                                lan_cfg.parallel_streams.clamp(1, 8) as usize,
-                                attempt,
-                                outbound_clipboard_rx.as_ref(),
-                                &on_status,
-                            )
+                            tcp_attempt(&bridged, attempt)
                         }
                         Err(err) => Err(err),
                     }
@@ -4302,14 +4523,18 @@ pub fn receive_via_share_code_persistent_with_clipboard(
                 &lan_cfg,
                 &cancel,
                 attempt,
-                &on_status,
+                on_status.as_ref(),
             ),
         };
         match result {
             Ok(bytes) => {
                 consecutive_refused = 0;
                 consecutive_failures = 0;
-                on_status(ShareCodeEvent::BatchDone { bytes });
+                // A duplex session reports its own per-batch completions; only legacy waves
+                // emit the aggregate here.
+                if !duplex_local || bytes > 0 {
+                    on_status(ShareCodeEvent::BatchDone { bytes });
+                }
                 // Give the sender a moment, then reconnect for the next batch.
                 for _ in 0..5 {
                     if cancel.load(Ordering::Relaxed) {

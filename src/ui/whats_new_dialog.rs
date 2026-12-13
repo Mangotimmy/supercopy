@@ -53,25 +53,52 @@ unsafe fn draw_text_line(
     let _ = DrawTextW(hdc, &mut w, rc, flags);
 }
 
+const EMBEDDED_CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+
+/// Formats the embedded `CHANGELOG.md` into clean CRLF plain text for the Fluent scrollable view.
+fn format_changelog_for_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 128);
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.starts_with("# ") {
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            if !out.is_empty() {
+                out.push_str("\r\n");
+            }
+            out.push_str("━━ ");
+            out.push_str(rest.trim());
+            out.push_str(" ━━\r\n");
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+            out.push_str("\r\n[");
+            out.push_str(rest.trim());
+            out.push_str("]\r\n");
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            out.push_str("  • ");
+            out.push_str(rest);
+            out.push_str("\r\n");
+        } else if let Some(rest) = trimmed.strip_prefix("  - ") {
+            out.push_str("      ◦ ");
+            out.push_str(rest);
+            out.push_str("\r\n");
+        } else if !trimmed.is_empty() {
+            out.push_str(trimmed);
+            out.push_str("\r\n");
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Displays the Fluent scrollable "What's New" dialog after upgrading to a new SuperCopy version.
 pub fn show_whats_new_dialog(parent: HWND, is_dark: bool, dpi: u32) {
     let version = env!("CARGO_PKG_VERSION");
     let title = fill_template(tf("whats_new.title"), &[version]);
     let heading = fill_template(tf("whats_new.heading"), &[version]);
-    let items: [String; 7] = [
-        format!("• {}", t("whats_new.item_phone_remote")),
-        format!("• {}", t("whats_new.item_animations")),
-        format!("• {}", t("whats_new.item_fluent")),
-        format!("• {}", t("whats_new.item_shift_select")),
-        format!("• {}", t("whats_new.item_shortcuts")),
-        format!("• {}", t("whats_new.item_gpu_mode")),
-        format!("• {}", t("whats_new.item_installer")),
-    ];
-    let body = items.join("\r\n\r\n");
+    let body = format_changelog_for_display(EMBEDDED_CHANGELOG);
     let close_label = t("whats_new.close").to_string();
 
-    let width_dip = 560;
-    let height_dip = 460;
+    let width_dip = 620;
+    let height_dip = 520;
 
     run_fluent_modal(
         parent,

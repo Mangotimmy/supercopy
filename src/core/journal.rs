@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,8 @@ pub struct JournalEntry {
 pub struct ResumeJournal {
     path: PathBuf,
     completed: HashMap<String, JournalEntry>,
+    writer: Option<BufWriter<File>>,
+    pending_writes: usize,
 }
 
 impl ResumeJournal {
@@ -49,13 +51,25 @@ impl ResumeJournal {
         } else {
             HashMap::new()
         };
-        // Ensure file exists and is writable.
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(|e| format!("journal: cannot open '{}': {e}", path.display()))?;
-        Ok(Self { path, completed })
+        Ok(Self {
+            path,
+            completed,
+            writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+            pending_writes: 0,
+        })
+    }
+
+    /// Flushes any buffered checkpoint records to disk.
+    pub fn flush(&mut self) {
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+        self.pending_writes = 0;
     }
 
     /// Default per-job journal location under `%APPDATA%\SuperCopy\journals\<hash>.journal`.
@@ -140,24 +154,36 @@ impl ResumeJournal {
             entry.bytes_transferred,
             entry.completed_at_unix
         );
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("journal: cannot append '{}': {e}", self.path.display()))?;
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("journal: write failed: {e}"))?;
+        if self.writer.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|e| format!("journal: cannot append '{}': {e}", self.path.display()))?;
+            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        if let Some(ref mut w) = self.writer {
+            w.write_all(line.as_bytes())
+                .map_err(|e| format!("journal: write failed: {e}"))?;
+            self.pending_writes += 1;
+        }
         let key = item_checkpoint_key(&item.source, &item.destination);
         self.completed.insert(key, entry);
-        // Amortize physical disk sync_data() to every 64 items instead of stalling on every small file.
-        if self.completed.len() % 64 == 0 {
-            let _ = file.sync_data();
+        // Amortize flush + physical disk sync_data() to every 256 items instead of stalling on every small file.
+        if self.pending_writes >= 256 {
+            if let Some(ref mut w) = self.writer {
+                let _ = w.flush();
+                let _ = w.get_ref().sync_data();
+            }
+            self.pending_writes = 0;
         }
         Ok(())
     }
 
     /// Marks the run cleanly finished by deleting the journal file.
-    pub fn finish_and_remove(self) -> Result<(), String> {
+    pub fn finish_and_remove(mut self) -> Result<(), String> {
+        self.flush();
+        self.writer = None;
         if self.path.exists() {
             fs::remove_file(&self.path)
                 .map_err(|e| format!("journal: cannot remove '{}': {e}", self.path.display()))?;
@@ -179,6 +205,13 @@ impl ResumeJournal {
         }
         out.sort();
         out
+    }
+}
+
+impl Drop for ResumeJournal {
+    fn drop(&mut self) {
+        self.flush();
+        self.writer = None;
     }
 }
 

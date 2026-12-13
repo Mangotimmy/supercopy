@@ -1712,6 +1712,9 @@ pub fn show_fluent_form(
                         height_dip,
                     } => {
                         let lbl = to_wide(&field.label);
+                        // Allow 2 lines of wrapped subtitle text so long zh-TW / German prompts
+                        // (e.g. SMB share picker header) never clip mid-sentence.
+                        let label_h_dip = if field.label.chars().count() > 26 { 38 } else { 20 };
                         if let Ok(lh) = unsafe {
                             CreateWindowExW(
                                 WINDOW_EX_STYLE(0),
@@ -1721,7 +1724,7 @@ pub fn show_fluent_form(
                                 theme.px(pad),
                                 theme.px(cur_y),
                                 theme.px(content_w),
-                                theme.px(18),
+                                theme.px(label_h_dip),
                                 Some(&dlg),
                                 None,
                                 inst,
@@ -1732,7 +1735,7 @@ pub fn show_fluent_form(
                                 let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
                             }
                         }
-                        cur_y += 22;
+                        cur_y += label_h_dip + 6;
                         let cls = to_wide("LISTBOX");
                         let empty = to_wide("");
                         if let Ok(h) = unsafe {

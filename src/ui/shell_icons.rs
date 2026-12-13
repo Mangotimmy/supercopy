@@ -43,7 +43,8 @@ const MAX_CACHE_ENTRIES: usize = 512;
 /// Per-target Direct2D cache of Windows Shell icons keyed by `(is_large, key)`.
 #[derive(Default)]
 pub struct ShellIconCache {
-    bitmaps: HashMap<(bool, String), Option<ID2D1Bitmap>>,
+    bitmaps: HashMap<(bool, String), (u64, Option<ID2D1Bitmap>)>,
+    access_seq: u64,
     wic_factory: Option<IWICImagingFactory>,
     wic_init_tried: bool,
 }
@@ -52,6 +53,7 @@ impl ShellIconCache {
     pub fn new() -> Self {
         Self {
             bitmaps: HashMap::new(),
+            access_seq: 0,
             wic_factory: None,
             wic_init_tried: false,
         }
@@ -101,18 +103,21 @@ impl ShellIconCache {
             cache_key(name, is_dir)
         };
         let map_key = (large, key.clone());
-        if let Some(entry) = self.bitmaps.get(&map_key) {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        if let Some((last_used, entry)) = self.bitmaps.get_mut(&map_key) {
+            *last_used = seq;
             return entry.clone();
         }
         if self.bitmaps.len() >= MAX_CACHE_ENTRIES {
-            // Evict half the cache instead of wiping everything at once.
-            let drop_keys: Vec<(bool, String)> = self
+            // LRU eviction: drop the oldest half by access_seq so visible icons stay hot.
+            let mut by_age: Vec<(u64, (bool, String))> = self
                 .bitmaps
-                .keys()
-                .take(MAX_CACHE_ENTRIES / 2)
-                .cloned()
+                .iter()
+                .map(|(k, (ts, _))| (*ts, k.clone()))
                 .collect();
-            for k in drop_keys {
+            by_age.sort_unstable_by_key(|(ts, _)| *ts);
+            for (_, k) in by_age.into_iter().take(MAX_CACHE_ENTRIES / 2) {
                 self.bitmaps.remove(&k);
             }
         }
@@ -140,7 +145,7 @@ impl ShellIconCache {
         } else {
             load_shell_icon_bitmap(target, wic.as_ref(), &key, is_dir, large)
         };
-        self.bitmaps.insert(map_key, bmp.clone());
+        self.bitmaps.insert(map_key, (seq, bmp.clone()));
         bmp
     }
 }

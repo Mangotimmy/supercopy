@@ -158,3 +158,12 @@
 | **NonStop (Ignore Errs)** | **Page 6: NonStop 模式 (`non_stop`)** | 遇錯自動計入 `failed_files` 並記錄詳細日誌，傳輸佇列不中斷。 |
 | **Estimate FinishTime** | **Page 6: 預先掃描評估總量 (`estimate_mode`)** | 預先遞迴統計檔案數量與位元組總量，提供精確進度條與 ETA 估算。 |
 | **Drive Topology (Same/Diff HDD)** | **Page 6: 實體硬碟拓撲模式 (`hdd_mode`)** | `IOCTL_STORAGE_GET_DEVICE_NUMBER` 智慧判斷同碟尋道與跨碟並行管線。 |
+
+---
+
+## P2P 區網與外網串流傳輸 (`lan_transport_mode`)
+
+| 控制項名稱 (UI 標籤) | 內部欄位名稱 | 預設值與選項 | 功能與技術機制說明 |
+| :--- | :--- | :--- | :--- |
+| **傳輸協定模式**<br>`Transport protocol mode` | `lan_transport_mode` (`lanTransportMode`) | 預設：`duplex`<br>選單：`duplex`、`auto`、`udp`、`tcp` | • `duplex`（**單一全雙工串流，預設**）：WAN 與 LAN 皆透過單一 TCP Socket 進行雙向多工串流（控制、檔案與剪貼簿共享同連線），雙方可同時互傳並自動對舊版降級相容。<br>• `auto`：區網優先使用 UDP RUDP，阻擋時降級 TCP。<br>• `udp`：區網 RUDP 滑動視窗模式。<br>• `tcp`：傳統多執行緒多連線 TCP（WAN `SCW2`）。<br>詳見 [p2p-streaming-protocol.md](p2p-streaming-protocol.md)。 |
+

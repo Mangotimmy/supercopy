@@ -81,6 +81,9 @@ pub struct TransferLog {
     config: TransferLogConfig,
     line_count: usize,
     recent_lines: VecDeque<String>,
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    dirty_ring: bool,
+    pending_writes: usize,
 }
 
 impl TransferLog {
@@ -125,10 +128,19 @@ impl TransferLog {
         } else {
             (0, VecDeque::new())
         };
+        let writer = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&config.path)
+            .ok()
+            .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
         Some(Self {
             config,
             line_count,
             recent_lines,
+            writer,
+            dirty_ring: false,
+            pending_writes: 0,
         })
     }
 
@@ -194,6 +206,7 @@ impl TransferLog {
             escape(&mask_url_password(error))
         );
         self.append(&line);
+        self.flush();
     }
 
     /// Records a non-fatal ACL copy diagnostic (`log_acl_errors`).
@@ -206,6 +219,7 @@ impl TransferLog {
             escape(&mask_url_password(source)),
             escape(&mask_url_password(error))
         ));
+        self.flush();
     }
 
     /// Records a non-fatal alternate-stream diagnostic (`log_ads_errors`).
@@ -218,6 +232,7 @@ impl TransferLog {
             escape(&mask_url_password(source)),
             escape(&mask_url_password(error))
         ));
+        self.flush();
     }
 
     /// Records a non-fatal post-transfer warning (e.g. a Move source that could not be removed).
@@ -229,64 +244,110 @@ impl TransferLog {
             escape(&mask_url_password(source)),
             escape(&mask_url_password(message))
         ));
+        self.flush();
     }
 
-    /// Appends one line while strictly enforcing `history_count` on disk.
-    ///
-    /// When `history_count` fits in the in-memory ring buffer, trimming rewrites directly from
-    /// `recent_lines` via `BufWriter` without re-reading the file from disk.
+    /// Flushes buffered log lines and enforces `history_count` on disk.
+    pub fn flush(&mut self) {
+        let limit = self.config.history_count as usize;
+        if self.dirty_ring && limit > 0 && limit <= IN_MEMORY_HISTORY_CAP {
+            self.writer = None;
+            write_lines(&self.config.path, &self.recent_lines);
+            self.dirty_ring = false;
+            self.pending_writes = 0;
+            self.writer = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.config.path)
+                .ok()
+                .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
+            return;
+        }
+        if let Some(ref mut w) = self.writer {
+            let _ = w.flush();
+        }
+        self.pending_writes = 0;
+        if limit > 0 && self.line_count > limit {
+            self.writer = None;
+            trim_history(&self.config.path, limit);
+            self.line_count = limit;
+            self.writer = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.config.path)
+                .ok()
+                .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
+        }
+    }
+
+    /// Appends one line using a persistent `BufWriter<File>`, amortizing flushes and
+    /// `history_count` truncation instead of rewriting the entire file on every small file.
     fn append(&mut self, line: &str) {
         let limit = self.config.history_count as usize;
         if limit > 0 && limit <= IN_MEMORY_HISTORY_CAP {
-            if self.line_count < limit {
-                let Ok(mut file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.config.path)
-                else {
-                    return;
-                };
-                if writeln!(file, "{line}").is_ok() {
-                    self.recent_lines.push_back(line.to_owned());
-                    self.line_count = self.recent_lines.len();
+            if self.line_count < limit && !self.dirty_ring {
+                if self.writer.is_none() {
+                    self.writer = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.config.path)
+                        .ok()
+                        .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
+                }
+                if let Some(ref mut w) = self.writer {
+                    if writeln!(w, "{line}").is_ok() {
+                        self.recent_lines.push_back(line.to_owned());
+                        self.line_count = self.recent_lines.len();
+                        self.pending_writes += 1;
+                        if self.pending_writes >= 256 {
+                            let _ = w.flush();
+                            self.pending_writes = 0;
+                        }
+                    }
                 }
             } else {
                 while self.recent_lines.len() >= limit {
                     self.recent_lines.pop_front();
                 }
                 self.recent_lines.push_back(line.to_owned());
-                write_lines(&self.config.path, &self.recent_lines);
                 self.line_count = self.recent_lines.len();
+                self.dirty_ring = true;
+                self.pending_writes += 1;
+                if self.pending_writes >= 4096 {
+                    self.flush();
+                }
             }
             return;
         }
 
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.config.path)
-        else {
-            return;
-        };
-        if writeln!(file, "{line}").is_err() {
-            return;
+        if self.writer.is_none() {
+            self.writer = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.config.path)
+                .ok()
+                .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
         }
-        drop(file);
-        self.line_count = self.line_count.saturating_add(1);
-        if limit > 0 && self.line_count > limit {
-            trim_history(&self.config.path, limit);
-            self.line_count = limit;
+        if let Some(ref mut w) = self.writer {
+            if writeln!(w, "{line}").is_err() {
+                return;
+            }
+            self.line_count = self.line_count.saturating_add(1);
+            self.pending_writes += 1;
+            if limit > 0 && self.line_count >= limit.saturating_add(4096) {
+                self.flush();
+            } else if self.pending_writes >= 256 {
+                let _ = w.flush();
+                self.pending_writes = 0;
+            }
         }
     }
 }
 
 impl Drop for TransferLog {
     fn drop(&mut self) {
-        let limit = self.config.history_count as usize;
-        if limit > 0 && self.line_count > limit {
-            trim_history(&self.config.path, limit);
-            self.line_count = limit;
-        }
+        self.flush();
+        self.writer = None;
     }
 }
 

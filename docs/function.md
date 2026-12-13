@@ -125,8 +125,14 @@ the receiver races all endpoints in parallel and keeps the connection until the 
 - **Persistence & honesty**: the host may open the code before adding files; the peer connects,
   waits ("已連線，等待對方加入檔案…"), and receives the batch once it is queued. Every receive
   attempt, retry and failure is reported with the endpoints that were tried, and an invalid code is
-  rejected in the dialog instead of starting a session. There is no relay: direct WAN reachability
-  depends on a gateway mapping or a manual port forward, and IPv6 is not used.
+  rejected in the dialog instead of starting a session.
+- **Single Full-Duplex Multiplexed Stream (default `lanTransportMode = "duplex"`)**: both P2P WAN
+  (`Share Code v3` with AES-256-GCM E2EE) and P2P LAN negotiate `"duplex":1` during handshake and
+  multiplex control, bidirectional file transfers, and Clipboard Portal over **one** full-duplex TCP
+  socket (`TcpStream::try_clone()` Tx/Rx split). Both PCs can send and receive files simultaneously
+  without opening secondary sockets, while older SuperCopy peers automatically fall back to legacy
+  multi-stream TCP / `SCW2` or RUDP. See [p2p-streaming-protocol.md](p2p-streaming-protocol.md) for
+  the complete wire specification.
 
 ---
 

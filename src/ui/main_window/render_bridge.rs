@@ -1013,6 +1013,7 @@ impl MainWindow {
             .as_deref()
             .unwrap_or(self.settings.lan_transport_mode.as_str());
         let base_mode_label = match effective_mode {
+            "duplex" => crate::ui::i18n::t("lan.mode.duplex").to_string(),
             "tcp" => format!("{} · {}", crate::ui::i18n::t("lan.mode.tcp"), streams_txt),
             "udp" => format!(
                 "{} · {} · MTU {}",

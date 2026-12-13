@@ -776,6 +776,11 @@ fn perform_install_logged(
         let _ = writeln!(log, "uninstall_entry=skipped");
     }
 
+    // Clean up any stale/duplicate SuperCopy*.lnk shortcuts across Per-User, OneDrive,
+    // and All-Users Desktop/Start Menu before creating the single canonical shortcut.
+    let cleaned_shortcuts = supercopy::platform::uninstall::cleanup_duplicate_shortcuts();
+    let _ = writeln!(log, "duplicate_shortcuts_cleaned={cleaned_shortcuts}");
+
     if make_desktop {
         match supercopy::platform::uninstall::desktop_shortcut_path() {
             Some(lnk) => match create_shortcut(

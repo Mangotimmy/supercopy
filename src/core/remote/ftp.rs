@@ -15,7 +15,7 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::core::path_utils::to_wide;
 
@@ -3293,8 +3293,11 @@ impl<'a> FtpSession<'a> {
 
             if let Some(pause) = pause_handle {
                 if !pause.is_invalid() {
-                    unsafe {
-                        WaitForSingleObject(pause, INFINITE);
+                    while !cancel.load(Ordering::SeqCst) {
+                        let r = unsafe { WaitForSingleObject(pause, 50) };
+                        if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            break;
+                        }
                     }
                     if cancel.load(Ordering::SeqCst) {
                         drop(out);
@@ -3384,8 +3387,11 @@ impl<'a> FtpSession<'a> {
 
             if let Some(pause) = pause_handle {
                 if !pause.is_invalid() {
-                    unsafe {
-                        WaitForSingleObject(pause, INFINITE);
+                    while !cancel.load(Ordering::SeqCst) {
+                        let r = unsafe { WaitForSingleObject(pause, 50) };
+                        if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            break;
+                        }
                     }
                 }
             }
@@ -3605,8 +3611,11 @@ impl<'a> FtpSession<'a> {
             }
             if let Some(pause) = pause_handle {
                 if !pause.is_invalid() {
-                    unsafe {
-                        WaitForSingleObject(pause, INFINITE);
+                    while !cancel.load(Ordering::SeqCst) {
+                        let r = unsafe { WaitForSingleObject(pause, 50) };
+                        if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            break;
+                        }
                     }
                 }
             }

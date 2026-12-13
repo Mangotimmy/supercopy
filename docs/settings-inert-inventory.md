@@ -31,7 +31,7 @@ test.
 | `network_timeout_ms` | `settings.rs:70` | `ID_TIMEOUT` (1016) — Transfer | No consumer: FTP/WebDAV/SFTP use the site's advanced timeout, local copies have no network timeout. No wire task exists. | disabled + reason `settings.inert.network_timeout` |
 | `delete_dirs_with_filter` | `settings.rs:256` | `ID_DELETE_DIRS_WITH_FILTER` (1092) — Filters | Forwarded to `CopyOptions` (`Select-String -Path src\ui\main_window\mod.rs -Pattern 'options.delete_dirs_with_filter'`) but the engine never reads it, so filtered Delete mode does not remove directories. | disabled + reason `settings.inert.delete_dirs_filter` |
 | `shell_hook_default_dd` | `settings.rs:288` | `ID_SHELL_HOOK_DEFAULT_DD` (1118) — Integration | Read by `shell.rs` only to print an honest note: taking over Explorer's default drop handling needs the shell-extension DLL's `IDropTarget`, which this build does not ship. | disabled + reason `settings.inert.hook_default_dd` |
-| `balloon_notify_finish_minimized` | `settings.rs:295` | `ID_BALLOON_NOTIFY` (1125) — General | No consumer: the tray balloon path does not read the finish-minimized condition. | disabled + reason `settings.inert.balloon_notify` |
+| `balloon_notify_finish_minimized` | `settings.rs:308` | `ID_BALLOON_NOTIFY` (1125) — General | Wired in `MainWindow::notify_transfer_complete` when minimized (`IsIconic` / hidden to tray). | enabled (wired) |
 
 `network_timeout_ms` and `balloon_notify_finish_minimized` have **zero** references outside
 `settings.rs`/`settings_dialog.rs`; `delete_dirs_with_filter` has exactly the one forwarding write;

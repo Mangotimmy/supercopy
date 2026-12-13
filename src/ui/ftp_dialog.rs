@@ -1111,14 +1111,17 @@ fn idx_to_protocol(idx: usize) -> &'static str {
                     let accept_untrusted = state.untrusted_checked;
 
                     if name.is_empty() || host.is_empty() {
-                        set_text(state.status_label, "Error: Site Name and Host cannot be empty.");
+                        set_text(state.status_label, t("site.err.required_fields"));
                         return LRESULT(0);
                     }
 
                     let enc_pass = match encrypt_password(&pass) {
                         Ok(p) => p,
                         Err(e) => {
-                            set_text(state.status_label, &format!("Error: cannot encrypt password: {}", e));
+                            set_text(
+                                state.status_label,
+                                &crate::ui::i18n::fill_template(t("site.err.encrypt_failed"), &[&e]),
+                            );
                             return LRESULT(0);
                         }
                     };
@@ -1163,7 +1166,10 @@ fn idx_to_protocol(idx: usize) -> &'static str {
                         let removed = state.sites.remove(sel);
                         let _ = save_sites(&state.sites);
                         refresh_site_list(state);
-                        set_text(state.status_label, &format!("Site '{}' deleted.", removed.name));
+                        set_text(
+                            state.status_label,
+                            &crate::ui::i18n::fill_template(t("site.status.deleted"), &[&removed.name]),
+                        );
                     }
                 }
                 ID_BTN_CONNECT => {
@@ -1330,7 +1336,10 @@ fn idx_to_protocol(idx: usize) -> &'static str {
                     let client = match FtpClient::new() {
                         Ok(c) => c,
                         Err(e) => {
-                            set_text(state.status_label, &format!("WinINet error: {}", e));
+                            set_text(
+                                state.status_label,
+                                &crate::ui::i18n::fill_template(t("site.err.wininet"), &[&e]),
+                            );
                             return LRESULT(0);
                         }
                     };

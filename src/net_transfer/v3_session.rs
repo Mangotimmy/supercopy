@@ -302,6 +302,7 @@ pub struct V3PeerHello {
     pub hostname: String,
     pub transport_mode: String,
     pub relay_mode: String,
+    pub duplex: bool,
 }
 
 fn hello_json_escape(s: &str) -> String {
@@ -319,11 +320,9 @@ fn hello_json_escape(s: &str) -> String {
 }
 
 fn hello_extract_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
+    let pat = format!("\"{key}\":");
     let pos = json.find(&pat)?;
-    let after = &json[pos + pat.len()..];
-    let colon = after.find(':')?;
-    let rest = after[colon + 1..].trim_start();
+    let rest = json[pos + pat.len()..].trim_start();
     if !rest.starts_with('"') {
         return None;
     }
@@ -344,12 +343,21 @@ fn hello_extract_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
+fn hello_extract_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let pos = json.find(&pat)?;
+    let rest = json[pos + pat.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
 pub fn encode_v3_hello_frame(hello: &V3PeerHello) -> Vec<u8> {
     format!(
-        "HELLO:{{\"hostname\":\"{}\",\"transport_mode\":\"{}\",\"relay_mode\":\"{}\"}}",
+        "HELLO:{{\"hostname\":\"{}\",\"transport_mode\":\"{}\",\"relay_mode\":\"{}\",\"duplex\":{}}}",
         hello_json_escape(&hello.hostname),
         hello_json_escape(&hello.transport_mode),
         hello_json_escape(&hello.relay_mode),
+        if hello.duplex { 1 } else { 0 },
     )
     .into_bytes()
 }
@@ -361,7 +369,320 @@ pub fn decode_v3_hello_frame(body: &[u8]) -> Option<V3PeerHello> {
         hostname: hello_extract_str(json, "hostname").unwrap_or_default(),
         transport_mode: hello_extract_str(json, "transport_mode").unwrap_or_default(),
         relay_mode: hello_extract_str(json, "relay_mode").unwrap_or_default(),
+        duplex: hello_extract_u64(json, "duplex").unwrap_or(0) != 0,
     })
+}
+
+/// Bridges [`crate::net_transfer::duplex_session::DuplexEvent`] to [`ShareCodeEvent`].
+fn map_duplex_event_to_share(
+    ev: crate::net_transfer::duplex_session::DuplexEvent,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) {
+    use crate::net_transfer::duplex_session::DuplexEvent;
+    match ev {
+        DuplexEvent::BatchStarted {
+            sending,
+            title,
+            file_count,
+            ..
+        } => {
+            if !sending {
+                on_status(ShareCodeEvent::ReceivingFile {
+                    name: title,
+                    index: 1,
+                    total: file_count.max(1),
+                });
+            }
+        }
+        DuplexEvent::Progress {
+            sending,
+            current_file,
+            bytes_transferred,
+            total_bytes,
+            bytes_per_sec,
+            eta_seconds,
+        } => on_status(ShareCodeEvent::TransferProgress {
+            sending,
+            current_file,
+            bytes_transferred,
+            total_bytes,
+            bytes_per_sec,
+            eta_seconds,
+        }),
+        DuplexEvent::FileDone {
+            sending,
+            name,
+            verified,
+        } => {
+            if !sending {
+                on_status(ShareCodeEvent::FileDone { name, verified });
+            }
+        }
+        DuplexEvent::BatchDone { sending, bytes, .. } => {
+            if sending {
+                on_status(ShareCodeEvent::SenderBatchDone { bytes });
+            } else {
+                on_status(ShareCodeEvent::BatchDone { bytes });
+            }
+        }
+        DuplexEvent::BatchFailed { sending, detail } => {
+            if sending {
+                on_status(ShareCodeEvent::SenderBatchFailed { detail });
+            } else {
+                on_status(ShareCodeEvent::Failed {
+                    kind: crate::net_transfer::share_code::classify_failure(&detail),
+                    detail,
+                });
+            }
+        }
+        DuplexEvent::ClipboardReceived { payload } => {
+            on_status(ShareCodeEvent::ClipboardReceived { payload });
+        }
+        DuplexEvent::ClipboardSent { is_image, bytes } => {
+            on_status(ShareCodeEvent::ClipboardSent { is_image, bytes });
+        }
+        DuplexEvent::Disconnected { .. } => {}
+    }
+}
+
+/// Runs the Host side of an authenticated `v3` connection, automatically upgrading to the
+/// **Single Full-Duplex Multiplexed Stream** when both peers advertise `"duplex":1` and
+/// `local_duplex` is enabled; falls back cleanly to legacy `serve_v3_encrypted_peer` otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_v3_encrypted_peer_duplex(
+    stream: TcpStream,
+    mut codec: EncryptedFrameCodec,
+    session_id: u32,
+    pending_paths: &Arc<Mutex<Vec<PathBuf>>>,
+    data_stream_rx: &mpsc::Receiver<AcceptedDataStream>,
+    clipboard_rx: mpsc::Receiver<ClipboardPayload>,
+    local_duplex: bool,
+    local_transport_mode: &str,
+    dest_dir: PathBuf,
+    outbound_batch_rx: mpsc::Receiver<Vec<PathBuf>>,
+    outbound_batch_tx: &mpsc::Sender<Vec<PathBuf>>,
+    duplex_live: &Arc<AtomicBool>,
+    state: &Arc<Mutex<ShareSessionState>>,
+    cancel: &Arc<AtomicBool>,
+    peer_reset: &Arc<AtomicBool>,
+    skip_build_caches: &Arc<AtomicBool>,
+    watchdog: Arc<AutoCloseWatchdog>,
+    wave_max_files: usize,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) {
+    let mut stream = stream;
+    watchdog.mark_connected();
+    let local_hello = V3PeerHello {
+        hostname: local_hostname(),
+        transport_mode: local_transport_mode.to_string(),
+        relay_mode: "v3".to_string(),
+        duplex: local_duplex,
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = codec.write_frame(
+        &mut stream,
+        EncryptedFrameKind::Control,
+        &encode_v3_hello_frame(&local_hello),
+    );
+    let _ = stream.flush();
+
+    let mut peer_hello = V3PeerHello::default();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+    let mut probe = [0u8; 1];
+    if matches!(stream.peek(&mut probe), Ok(n) if n > 0) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        if let Ok((_, body)) = codec.read_frame(&mut stream) {
+            if let Some(parsed) = decode_v3_hello_frame(&body) {
+                peer_hello = parsed;
+            }
+        }
+    }
+
+    let peer_name = peer_hello.hostname.clone();
+    let peer_mode = peer_hello.transport_mode.clone();
+
+    if local_duplex && peer_hello.duplex {
+        on_status(ShareCodeEvent::SenderPeerConnected {
+            peer_name: peer_name.clone(),
+            peer_mode,
+        });
+        // Flush any batches that were queued before the peer connected directly into duplex.
+        if let Some(pre) = take_pending_paths(pending_paths) {
+            let _ = outbound_batch_tx.send(pre);
+        }
+        let peer_end = crate::net_transfer::share_code::PeerDisconnectGuard::new(
+            on_status.as_ref(),
+            cancel,
+            peer_reset,
+        );
+        if let Ok((writer, reader)) = codec.into_split() {
+            let ev_cb = Arc::clone(&on_status);
+            duplex_live.store(true, Ordering::SeqCst);
+            let res = crate::net_transfer::duplex_session::run_duplex_session(
+                stream,
+                crate::net_transfer::duplex_session::DuplexTransport::Encrypted { writer, reader },
+                local_hostname(),
+                peer_name,
+                dest_dir,
+                true,
+                true,
+                outbound_batch_rx,
+                Some(clipboard_rx),
+                Arc::clone(cancel),
+                Some(Arc::clone(peer_reset)),
+                Some(watchdog),
+                Arc::new(|_| crate::net_transfer::duplex_session::DuplexOfferDecision::Accept),
+                Arc::new(move |ev| map_duplex_event_to_share(ev, ev_cb.as_ref())),
+            );
+            duplex_live.store(false, Ordering::SeqCst);
+            if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
+                peer_end.mark_local_stop();
+            } else if res.is_ok() {
+                peer_end.mark_batch_finished();
+            }
+            if let Ok(mut guard) = state.lock() {
+                *guard = ShareSessionState::WaitingForPeer;
+            }
+            return;
+        }
+        peer_end.mark_batch_finished();
+        return;
+    }
+
+    serve_v3_encrypted_peer_inner(
+        &mut stream,
+        &mut codec,
+        session_id,
+        pending_paths,
+        data_stream_rx,
+        Some(&clipboard_rx),
+        peer_hello,
+        state,
+        cancel,
+        peer_reset,
+        skip_build_caches,
+        watchdog.as_ref(),
+        wave_max_files,
+        on_status.as_ref(),
+    );
+}
+
+/// Runs the Peer side of an authenticated `v3` connection with automatic upgrade to
+/// **Single Full-Duplex Multiplexed Stream** when both sides advertise `"duplex":1`.
+#[allow(clippy::too_many_arguments)]
+pub fn receive_v3_encrypted_stream_duplex(
+    mut ctrl_stream: TcpStream,
+    mut ctrl_codec: EncryptedFrameCodec,
+    winner_endpoint: SocketAddrV4,
+    session_id: u32,
+    secret: [u8; SESSION_SECRET_LEN],
+    parallel_streams: usize,
+    dest_dir: &Path,
+    local_duplex: bool,
+    local_transport_mode: &str,
+    cancel: &Arc<AtomicBool>,
+    max_wait: Duration,
+    outbound_batch_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+    outbound_clipboard_rx: Option<mpsc::Receiver<ClipboardPayload>>,
+    on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
+) -> Result<u64, String> {
+    let mut peer_hostname = String::new();
+    let mut peer_transport_mode = local_transport_mode.to_string();
+    let mut peer_relay_mode = String::new();
+    let mut peer_duplex = false;
+
+    let local_hello = V3PeerHello {
+        hostname: local_hostname(),
+        transport_mode: local_transport_mode.to_string(),
+        relay_mode: String::new(),
+        duplex: local_duplex,
+    };
+    let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = ctrl_codec.write_frame(
+        &mut ctrl_stream,
+        EncryptedFrameKind::Control,
+        &encode_v3_hello_frame(&local_hello),
+    );
+    let _ = ctrl_stream.flush();
+
+    // Wait briefly for the host's HELLO frame to check `"duplex":1` capability.
+    let _ = ctrl_stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let mut early_body: Option<Vec<u8>> = None;
+    let mut probe = [0u8; 1];
+    if matches!(ctrl_stream.peek(&mut probe), Ok(n) if n > 0) {
+        let _ = ctrl_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let (_, body) = ctrl_codec.read_frame(&mut ctrl_stream)?;
+        if let Some(hello) = decode_v3_hello_frame(&body) {
+            peer_hostname = hello.hostname;
+            if !hello.transport_mode.is_empty() {
+                peer_transport_mode = hello.transport_mode;
+            }
+            peer_relay_mode = hello.relay_mode;
+            peer_duplex = hello.duplex;
+        } else {
+            early_body = Some(body);
+        }
+    }
+
+    if local_duplex && peer_duplex {
+        on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+            peer_name: peer_hostname.clone(),
+            active_mode: "duplex".to_string(),
+            relay_mode: peer_relay_mode.clone(),
+        });
+        let (_dummy_tx, dummy_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let batch_rx = outbound_batch_rx.unwrap_or(dummy_rx);
+        let (writer, reader) = ctrl_codec.into_split()?;
+        let ev_cb = Arc::clone(&on_status);
+        crate::net_transfer::duplex_session::run_duplex_session(
+            ctrl_stream,
+            crate::net_transfer::duplex_session::DuplexTransport::Encrypted { writer, reader },
+            local_hostname(),
+            peer_hostname,
+            dest_dir.to_path_buf(),
+            true,
+            true,
+            batch_rx,
+            outbound_clipboard_rx,
+            Arc::clone(cancel),
+            None,
+            None,
+            Arc::new(|_| crate::net_transfer::duplex_session::DuplexOfferDecision::Accept),
+            Arc::new(move |ev| map_duplex_event_to_share(ev, ev_cb.as_ref())),
+        )?;
+        if !cancel.load(Ordering::Relaxed) {
+            return Err("Sender closed the session".to_string());
+        }
+        return Ok(0);
+    }
+
+    let clip_ref = outbound_clipboard_rx.as_ref();
+    let pre_hello = if !peer_hostname.is_empty() || !peer_relay_mode.is_empty() {
+        Some(V3PeerHello {
+            hostname: peer_hostname,
+            transport_mode: peer_transport_mode,
+            relay_mode: peer_relay_mode,
+            duplex: peer_duplex,
+        })
+    } else {
+        None
+    };
+    receive_v3_encrypted_stream_inner(
+        &mut ctrl_stream,
+        &mut ctrl_codec,
+        winner_endpoint,
+        session_id,
+        secret,
+        parallel_streams,
+        dest_dir,
+        cancel,
+        max_wait,
+        clip_ref,
+        false,
+        pre_hello,
+        early_body,
+        on_status.as_ref(),
+    )
 }
 
 /// Removes and returns everything currently queued for the next batch, or `None` when empty.
@@ -400,11 +721,11 @@ pub fn serve_v3_encrypted_peer(
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) {
     watchdog.mark_connected();
-    // Exchange encrypted HELLO metadata (hostname + active mode) immediately after handshake.
     let local_hello = V3PeerHello {
         hostname: local_hostname(),
         transport_mode: "tcp".to_string(),
         relay_mode: "v3".to_string(),
+        duplex: false,
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = codec.write_frame(
@@ -425,6 +746,41 @@ pub fn serve_v3_encrypted_peer(
             }
         }
     }
+    serve_v3_encrypted_peer_inner(
+        stream,
+        codec,
+        session_id,
+        pending_paths,
+        data_stream_rx,
+        clipboard_rx,
+        peer_hello,
+        state,
+        cancel,
+        peer_reset,
+        skip_build_caches,
+        watchdog,
+        wave_max_files,
+        on_status,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_v3_encrypted_peer_inner(
+    stream: &mut TcpStream,
+    codec: &mut EncryptedFrameCodec,
+    session_id: u32,
+    pending_paths: &Arc<Mutex<Vec<PathBuf>>>,
+    data_stream_rx: &mpsc::Receiver<AcceptedDataStream>,
+    clipboard_rx: Option<&mpsc::Receiver<ClipboardPayload>>,
+    peer_hello: V3PeerHello,
+    state: &Arc<Mutex<ShareSessionState>>,
+    cancel: &Arc<AtomicBool>,
+    peer_reset: &Arc<AtomicBool>,
+    skip_build_caches: &Arc<AtomicBool>,
+    watchdog: &AutoCloseWatchdog,
+    wave_max_files: usize,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) {
     on_status(ShareCodeEvent::SenderPeerConnected {
         peer_name: peer_hello.hostname,
         peer_mode: peer_hello.transport_mode,
@@ -1283,6 +1639,41 @@ pub fn receive_v3_encrypted_stream(
     outbound_clipboard_rx: Option<&mpsc::Receiver<ClipboardPayload>>,
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) -> Result<u64, String> {
+    receive_v3_encrypted_stream_inner(
+        ctrl_stream,
+        ctrl_codec,
+        winner_endpoint,
+        session_id,
+        secret,
+        parallel_streams,
+        dest_dir,
+        cancel,
+        max_wait,
+        outbound_clipboard_rx,
+        true,
+        None,
+        None,
+        on_status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_v3_encrypted_stream_inner(
+    ctrl_stream: &mut TcpStream,
+    ctrl_codec: &mut EncryptedFrameCodec,
+    winner_endpoint: SocketAddrV4,
+    session_id: u32,
+    secret: [u8; SESSION_SECRET_LEN],
+    parallel_streams: usize,
+    dest_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    max_wait: Duration,
+    outbound_clipboard_rx: Option<&mpsc::Receiver<ClipboardPayload>>,
+    send_hello: bool,
+    initial_hello: Option<V3PeerHello>,
+    mut pending_early_body: Option<Vec<u8>>,
+    on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
+) -> Result<u64, String> {
     let checkpoint_path = dest_dir.join(".supercopy.scresume");
     let checkpoint_tracker = ResumeCheckpointTracker::default();
     let sf_receiver =
@@ -1294,23 +1685,43 @@ pub fn receive_v3_encrypted_stream(
     let mut peer_hostname = String::new();
     let mut peer_transport_mode = "tcp".to_string();
     let mut peer_relay_mode = String::new();
+    if let Some(h) = initial_hello {
+        if !h.hostname.is_empty() {
+            peer_hostname = h.hostname;
+        }
+        if !h.transport_mode.is_empty() {
+            peer_transport_mode = h.transport_mode;
+        }
+        if !h.relay_mode.is_empty() {
+            peer_relay_mode = h.relay_mode;
+        }
+        on_status(ShareCodeEvent::ConnectedWaitingForFiles {
+            peer_name: peer_hostname.clone(),
+            active_mode: peer_transport_mode.clone(),
+            relay_mode: peer_relay_mode.clone(),
+        });
+        announced_wait = true;
+    }
     // Shared by Lane A (large striped files) and Lane B (small files) so progress/ETA never
     // freezes during a photo/video batch.
     let meter = ProgressMeter::new();
 
     // Send our encrypted HELLO frame immediately so the host sees our real PC hostname.
-    let local_hello = V3PeerHello {
-        hostname: local_hostname(),
-        transport_mode: "tcp".to_string(),
-        relay_mode: String::new(),
-    };
-    let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = ctrl_codec.write_frame(
-        ctrl_stream,
-        EncryptedFrameKind::Control,
-        &encode_v3_hello_frame(&local_hello),
-    );
-    let _ = ctrl_stream.flush();
+    if send_hello {
+        let local_hello = V3PeerHello {
+            hostname: local_hostname(),
+            transport_mode: "tcp".to_string(),
+            relay_mode: String::new(),
+            duplex: false,
+        };
+        let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = ctrl_codec.write_frame(
+            ctrl_stream,
+            EncryptedFrameKind::Control,
+            &encode_v3_hello_frame(&local_hello),
+        );
+        let _ = ctrl_stream.flush();
+    }
 
     loop {
         // 1. Wait for next wave OFFER:<json> or ALL_WAVES_DONE
@@ -1327,6 +1738,18 @@ pub fn receive_v3_encrypted_stream(
                 while let Ok(payload) = clip_rx.try_recv() {
                     send_clipboard_frame_v3(ctrl_stream, ctrl_codec, &payload, None, on_status)?;
                 }
+            }
+            if let Some(early) = pending_early_body.take() {
+                if let Some(json_bytes) = early.strip_prefix(b"OFFER:") {
+                    break ManifestOffer::from_json(&String::from_utf8_lossy(json_bytes))?;
+                }
+                if early == b"CLOSE" {
+                    return Err("Sender closed the session".to_string());
+                }
+                if let Ok(Some(payload)) = decode_clipboard_frame(&early) {
+                    on_status(ShareCodeEvent::ClipboardReceived { payload });
+                }
+                continue;
             }
             let _ = ctrl_stream.set_read_timeout(Some(Duration::from_millis(120)));
             let mut probe = [0u8; 1];
@@ -1969,7 +2392,7 @@ fn receive_lane_b_control_stream(
                     });
                 }
             }
-            EncryptedFrameKind::BatchAck => {}
+            EncryptedFrameKind::BatchAck | EncryptedFrameKind::DuplexMux => {}
         }
     }
     Ok(received_bytes)

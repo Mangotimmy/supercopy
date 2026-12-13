@@ -375,6 +375,9 @@ pub enum EncryptedFrameKind {
     DataChunk = 0x02,
     SmallFileBatch = 0x03,
     BatchAck = 0x04,
+    /// `0x05` — Full-duplex multiplexed frame carrying bidirectional control, data chunks,
+    /// small-file batches, and verification ACKs on a single TCP socket.
+    DuplexMux = 0x05,
 }
 
 impl EncryptedFrameKind {
@@ -384,6 +387,7 @@ impl EncryptedFrameKind {
             0x02 => Ok(Self::DataChunk),
             0x03 => Ok(Self::SmallFileBatch),
             0x04 => Ok(Self::BatchAck),
+            0x05 => Ok(Self::DuplexMux),
             other => Err(format!("Unknown encrypted frame kind: 0x{other:02X}")),
         }
     }
@@ -392,7 +396,7 @@ impl EncryptedFrameKind {
     pub fn max_payload_len(self) -> usize {
         match self {
             Self::Control | Self::BatchAck => MAX_CONTROL_FRAME_LEN,
-            Self::DataChunk | Self::SmallFileBatch => MAX_DATA_CHUNK_LEN,
+            Self::DataChunk | Self::SmallFileBatch | Self::DuplexMux => MAX_DATA_CHUNK_LEN,
         }
     }
 }
@@ -432,29 +436,21 @@ pub fn validate_path_length(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Bidirectional AES-256-GCM framed transport state with strict monotonic replay protection
-/// and reusable I/O buffers.
-pub struct EncryptedFrameCodec {
+/// Independent write half of an AES-256-GCM session codec for full-duplex concurrent Tx/Rx threads.
+pub struct EncryptedFrameWriter {
     cipher: AesGcm,
     send_dir: FrameDirection,
-    recv_dir: FrameDirection,
     send_counter: u64,
-    last_recv_counter: u64,
-    rx_buf: Vec<u8>,
 }
 
-impl EncryptedFrameCodec {
-    /// Creates a new codec for either the host (`send_dir = HostToPeer`) or peer
-    /// (`send_dir = PeerToHost`) using the derived 256-bit `enc_key`.
-    pub fn new(enc_key: &[u8; 32], send_dir: FrameDirection) -> Result<Self, String> {
+impl EncryptedFrameWriter {
+    /// Creates a new outbound AES-256-GCM writer starting at `send_counter`.
+    pub fn new(enc_key: &[u8; 32], send_dir: FrameDirection, initial_counter: u64) -> Result<Self, String> {
         let cipher = AesGcm::new(enc_key)?;
         Ok(Self {
             cipher,
             send_dir,
-            recv_dir: send_dir.opposite(),
-            send_counter: 0,
-            last_recv_counter: 0,
-            rx_buf: Vec::new(),
+            send_counter: initial_counter,
         })
     }
 
@@ -495,6 +491,32 @@ impl EncryptedFrameCodec {
             .write_all(&tag)
             .map_err(|e| format!("Write encrypted frame tag failed: {e}"))?;
         Ok(counter)
+    }
+
+    /// Returns the last sent monotonic frame counter.
+    pub fn send_counter(&self) -> u64 {
+        self.send_counter
+    }
+}
+
+/// Independent read half of an AES-256-GCM session codec for full-duplex concurrent Tx/Rx threads.
+pub struct EncryptedFrameReader {
+    cipher: AesGcm,
+    recv_dir: FrameDirection,
+    last_recv_counter: u64,
+    rx_buf: Vec<u8>,
+}
+
+impl EncryptedFrameReader {
+    /// Creates a new inbound AES-256-GCM reader starting after `last_recv_counter`.
+    pub fn new(enc_key: &[u8; 32], recv_dir: FrameDirection, last_recv_counter: u64) -> Result<Self, String> {
+        let cipher = AesGcm::new(enc_key)?;
+        Ok(Self {
+            cipher,
+            recv_dir,
+            last_recv_counter,
+            rx_buf: Vec::new(),
+        })
     }
 
     /// Reads, bounds-checks, replay-checks, authenticates, and decrypts one frame from `reader`.
@@ -544,6 +566,86 @@ impl EncryptedFrameCodec {
     /// Returns the last monotonically verified incoming frame counter.
     pub fn last_recv_counter(&self) -> u64 {
         self.last_recv_counter
+    }
+}
+
+/// Bidirectional AES-256-GCM framed transport state with strict monotonic replay protection
+/// and reusable I/O buffers. Can be split into independent Rx/Tx halves via [`Self::into_split`]
+/// while preserving active counters (for example right after an initial `HELLO` exchange).
+pub struct EncryptedFrameCodec {
+    enc_key: [u8; 32],
+    writer: EncryptedFrameWriter,
+    reader: EncryptedFrameReader,
+}
+
+impl Drop for EncryptedFrameCodec {
+    fn drop(&mut self) {
+        secure_zero(&mut self.enc_key);
+    }
+}
+
+impl EncryptedFrameCodec {
+    /// Creates a new codec for either the host (`send_dir = HostToPeer`) or peer
+    /// (`send_dir = PeerToHost`) using the derived 256-bit `enc_key`.
+    pub fn new(enc_key: &[u8; 32], send_dir: FrameDirection) -> Result<Self, String> {
+        let writer = EncryptedFrameWriter::new(enc_key, send_dir, 0)?;
+        let reader = EncryptedFrameReader::new(enc_key, send_dir.opposite(), 0)?;
+        Ok(Self {
+            enc_key: *enc_key,
+            writer,
+            reader,
+        })
+    }
+
+    /// Creates a split pair of `(EncryptedFrameWriter, EncryptedFrameReader)` directly.
+    pub fn new_split(
+        enc_key: &[u8; 32],
+        send_dir: FrameDirection,
+    ) -> Result<(EncryptedFrameWriter, EncryptedFrameReader), String> {
+        Ok((
+            EncryptedFrameWriter::new(enc_key, send_dir, 0)?,
+            EncryptedFrameReader::new(enc_key, send_dir.opposite(), 0)?,
+        ))
+    }
+
+    /// Splits this codec into independent write and read halves while preserving the exact
+    /// monotonic send/receive counters accumulated so far (e.g. after `HELLO` exchange).
+    pub fn into_split(mut self) -> Result<(EncryptedFrameWriter, EncryptedFrameReader), String> {
+        let writer = EncryptedFrameWriter::new(
+            &self.enc_key,
+            self.writer.send_dir,
+            self.writer.send_counter,
+        )?;
+        let reader = EncryptedFrameReader::new(
+            &self.enc_key,
+            self.reader.recv_dir,
+            self.reader.last_recv_counter,
+        )?;
+        secure_zero(&mut self.enc_key);
+        Ok((writer, reader))
+    }
+
+    /// Encrypts and writes one authenticated frame to `writer`.
+    pub fn write_frame<W: Write>(
+        &mut self,
+        writer: &mut W,
+        kind: EncryptedFrameKind,
+        plaintext: &[u8],
+    ) -> Result<u64, String> {
+        self.writer.write_frame(writer, kind, plaintext)
+    }
+
+    /// Reads, bounds-checks, replay-checks, authenticates, and decrypts one frame from `reader`.
+    pub fn read_frame<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(EncryptedFrameKind, Vec<u8>), String> {
+        self.reader.read_frame(reader)
+    }
+
+    /// Returns the last monotonically verified incoming frame counter.
+    pub fn last_recv_counter(&self) -> u64 {
+        self.reader.last_recv_counter()
     }
 }
 
@@ -920,5 +1022,65 @@ mod tests {
         assert!(tracker.is_banned(public));
         tracker.record_success(public);
         assert!(!tracker.is_banned(public), "success must reset the counter");
+    }
+
+    #[test]
+    fn split_codec_runs_concurrent_full_duplex_over_single_tcp_socket() {
+        let secret = generate_session_secret().unwrap();
+        let keys = derive_session_keys(&secret, 777).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let host_handle = std::thread::spawn(move || {
+            let (mut s_rx, _) = listener.accept().unwrap();
+            let _ = s_rx.set_nodelay(true);
+            let mut s_tx = s_rx.try_clone().unwrap();
+            let (mut w, mut r) =
+                EncryptedFrameCodec::new_split(&keys.enc_key, FrameDirection::HostToPeer).unwrap();
+
+            let tx_t = std::thread::spawn(move || {
+                for i in 0..32u32 {
+                    let payload = vec![(i & 0xFF) as u8; 16 * 1024];
+                    w.write_frame(&mut s_tx, EncryptedFrameKind::DuplexMux, &payload)
+                        .unwrap();
+                }
+                s_tx.flush().unwrap();
+            });
+            let mut received = 0usize;
+            for i in 0..32u32 {
+                let (kind, data) = r.read_frame(&mut s_rx).unwrap();
+                assert_eq!(kind, EncryptedFrameKind::DuplexMux);
+                assert_eq!(data.len(), 16 * 1024);
+                assert_eq!(data[0], ((i + 100) & 0xFF) as u8);
+                received += 1;
+            }
+            tx_t.join().unwrap();
+            received
+        });
+
+        let mut c_rx = TcpStream::connect(addr).unwrap();
+        let _ = c_rx.set_nodelay(true);
+        let mut c_tx = c_rx.try_clone().unwrap();
+        let keys2 = derive_session_keys(&secret, 777).unwrap();
+        let (mut w, mut r) =
+            EncryptedFrameCodec::new_split(&keys2.enc_key, FrameDirection::PeerToHost).unwrap();
+
+        let tx_t = std::thread::spawn(move || {
+            for i in 0..32u32 {
+                let payload = vec![((i + 100) & 0xFF) as u8; 16 * 1024];
+                w.write_frame(&mut c_tx, EncryptedFrameKind::DuplexMux, &payload)
+                    .unwrap();
+            }
+            c_tx.flush().unwrap();
+        });
+        for i in 0..32u32 {
+            let (kind, data) = r.read_frame(&mut c_rx).unwrap();
+            assert_eq!(kind, EncryptedFrameKind::DuplexMux);
+            assert_eq!(data.len(), 16 * 1024);
+            assert_eq!(data[0], (i & 0xFF) as u8);
+        }
+        tx_t.join().unwrap();
+        assert_eq!(host_handle.join().unwrap(), 32);
     }
 }

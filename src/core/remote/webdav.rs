@@ -25,7 +25,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::core::path_utils::to_wide;
 
@@ -825,9 +825,14 @@ impl WebDavSession {
             }
             if let Some(pause) = pause_handle {
                 if !pause.is_invalid() {
-                    // SAFETY: the pause event is owned by the engine and signalled to resume.
-                    unsafe {
-                        WaitForSingleObject(pause, INFINITE);
+                    while !cancel.load(Ordering::SeqCst) {
+                        let r = unsafe { WaitForSingleObject(pause, 50) };
+                        if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            break;
+                        }
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Operation cancelled".to_string());
                     }
                 }
             }
@@ -962,9 +967,14 @@ impl WebDavSession {
             }
             if let Some(pause) = pause_handle {
                 if !pause.is_invalid() {
-                    // SAFETY: the pause event is owned by the engine.
-                    unsafe {
-                        WaitForSingleObject(pause, INFINITE);
+                    while !cancel.load(Ordering::SeqCst) {
+                        let r = unsafe { WaitForSingleObject(pause, 50) };
+                        if r == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            break;
+                        }
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Operation cancelled".to_string());
                     }
                 }
             }
