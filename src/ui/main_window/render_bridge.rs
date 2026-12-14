@@ -395,6 +395,14 @@ impl MainWindow {
         model.developer_mode = self.settings.developer_mode;
         model.window_glass = self.settings.window_glass;
         model.glass_strength = self.settings.glass_strength.clamp(0.0, 1.0);
+        model.glass_params = crate::ui::background::glass_params_detailed(
+            self.settings.glass_blur,
+            self.settings.glass_tint,
+            self.settings.glass_refraction,
+            self.settings.glass_saturation,
+            self.settings.glass_surface_opacity,
+        );
+        model.backdrop_material = self.settings.backdrop_material.clone();
         model.hud_pos = self.hud_pos;
         model.history_rows = self.history_rows.clone();
         model.selected_history_row = self.selected_history_row;

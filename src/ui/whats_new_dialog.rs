@@ -619,13 +619,13 @@ pub fn show_phone_remote_dialog(
     is_dark: bool,
     dpi: u32,
 ) -> bool {
-    let title = t("lan.remote.title").to_string();
-    let hint = t("lan.remote.scan_hint").to_string();
+    let title = t("phone_remote.title").to_string();
+    let hint = t("phone_remote.subtitle").to_string();
     let pin_text = format!("{}: {}", t("lan.remote.pin_label"), pin);
     let url_owned = url_with_pin.to_string();
-    let copy_label = t("lan.remote.copy_url").to_string();
-    let copied_label = t("lan.remote.copied").to_string();
-    let stop_label = t("lan.remote.stop").to_string();
+    let copy_label = t("phone_remote.copy_url").to_string();
+    let copied_label = t("phone_remote.copied").to_string();
+    let stop_label = t("phone_remote.stop").to_string();
     let close_label = t("job.close").to_string();
     let (qr_n, qr_grid) = generate_qr_v3(url_with_pin.as_bytes());
     let mut stop_requested = false;
@@ -635,8 +635,8 @@ pub fn show_phone_remote_dialog(
     let mut copy_btn_hwnd = HWND::default();
     let copy_btn_ptr: *mut HWND = &mut copy_btn_hwnd;
 
-    let width_dip = 460;
-    let height_dip = 510;
+    let width_dip = 480;
+    let height_dip = 532;
 
     run_fluent_modal(
         parent,
@@ -683,17 +683,22 @@ pub fn show_phone_remote_dialog(
                 let _ = GetClientRect(hwnd, &mut rc);
                 FillRect(hdc, &rc, theme.canvas_brush);
 
-                // Top instruction heading.
+                // Top instruction heading (multi-line wrapped + DT_NOPREFIX so '&' never turns into '_').
                 SetBkMode(hdc, TRANSPARENT);
-                let old_font = SelectObject(hdc, HGDIOBJ(theme.bold_font.0));
+                let old_font = SelectObject(hdc, HGDIOBJ(theme.font.0));
                 SetTextColor(hdc, theme.text_color);
                 let mut hint_rc = RECT {
-                    left: theme.px(20),
-                    top: theme.px(16),
-                    right: rc.right - theme.px(20),
-                    bottom: theme.px(44),
+                    left: theme.px(24),
+                    top: theme.px(14),
+                    right: rc.right - theme.px(24),
+                    bottom: theme.px(56),
                 };
-                draw_text_line(hdc, &hint, &mut hint_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_text_line(
+                    hdc,
+                    &hint,
+                    &mut hint_rc,
+                    DT_CENTER | windows::Win32::Graphics::Gdi::DT_WORDBREAK | DT_NOPREFIX,
+                );
 
                 // Crisp white quiet-zone card + QR modules centered.
                 let cell = theme.px(8).max(4);
@@ -701,7 +706,7 @@ pub fn show_phone_remote_dialog(
                 let qr_px = qr_n as i32 * cell;
                 let box_w = qr_px + quiet * 2;
                 let bx = (rc.right - box_w) / 2;
-                let by = theme.px(54);
+                let by = theme.px(64);
                 let white_br = CreateSolidBrush(COLORREF(0x00FF_FFFF));
                 let black_br = CreateSolidBrush(COLORREF(0x0000_0000));
                 let box_rc = RECT {
@@ -737,7 +742,7 @@ pub fn show_phone_remote_dialog(
                     right: rc.right - theme.px(20),
                     bottom: info_top + theme.px(24),
                 };
-                draw_text_line(hdc, &pin_text, &mut pin_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_text_line(hdc, &pin_text, &mut pin_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 SelectObject(hdc, HGDIOBJ(theme.font.0));
                 SetTextColor(hdc, theme.muted_color);
@@ -747,7 +752,7 @@ pub fn show_phone_remote_dialog(
                     right: rc.right - theme.px(16),
                     bottom: info_top + theme.px(52),
                 };
-                draw_text_line(hdc, &url_owned, &mut url_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                draw_text_line(hdc, &url_owned, &mut url_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(hdc, old_font);
             };
 

@@ -14,6 +14,32 @@ use crate::ui::theme;
 
 pub const SETTINGS_PAGE_COUNT: usize = 9;
 
+/// Width reserved on the right side of a slider's `control_rect` for the percentage label (e.g. "80%").
+pub const SLIDER_VALUE_LABEL_W: f32 = 48.0;
+
+/// Returns `(track_left, track_right)` in DIPs for a slider's `control_rect`, shared identically
+/// between `renderer.rs` and `settings_view.rs` so the thumb tracks the mouse 1:1 from 0% to 100%.
+pub fn slider_track_span(control_rect: D2D_RECT_F) -> (f32, f32) {
+    let left = control_rect.left;
+    let right = (control_rect.right - SLIDER_VALUE_LABEL_W).max(left + 24.0);
+    (left, right)
+}
+
+fn apply_slider_setting(id: SettingId, value: f32, settings: &mut Settings) {
+    let v = value.clamp(0.0, 1.0);
+    match id {
+        SettingId::GlassBlur => {
+            settings.glass_blur = v;
+            settings.glass_strength = v;
+        }
+        SettingId::GlassTint => settings.glass_tint = v,
+        SettingId::GlassRefraction => settings.glass_refraction = v,
+        SettingId::GlassSaturation => settings.glass_saturation = v,
+        SettingId::GlassSurfaceOpacity => settings.glass_surface_opacity = v,
+        _ => settings.glass_strength = v,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
     // Page 0: General (27)
@@ -186,14 +212,28 @@ pub enum SettingId {
     WindowGlass,
     /// Liquid-glass intensity slider 0..1 (Appearance).
     GlassStrength,
+    /// Backdrop material selector (Solid / Mica / Mica Alt / Acrylic / Liquid Glass).
+    BackdropMaterial,
+    /// HyperGlass fine-grained sliders (0..1).
+    GlassBlur,
+    GlassTint,
+    GlassRefraction,
+    GlassSaturation,
+    GlassSurfaceOpacity,
+    GlassFreezeUnfocused,
+    GlassReset,
+    PopupMaterial,
+    AccentColor,
+    BackgroundPresetGirl,
     /// Optional background image path (Appearance) + its browse action.
     BackgroundImage,
     BackgroundImageBrowse,
     FontFamily,
     FontSizePt,
     FontReset,
-    // Page 8: LAN / P2P (23 — all 20 RUDP/P2P + WAN Relay + Bore + Cloudflared)
+    // Page 8: LAN / P2P (24 — RUDP/P2P + WAN Relay + Bore + Cloudflared + Restricted WAN Pref)
     LanTransportMode,
+    WanTransportPref,
     LanUdpFallbackTcp,
     LanPort,
     LanShareCodePort,
@@ -2004,6 +2044,26 @@ impl SettingsViewState {
                     },
                     None,
                 ));
+                rows.push(dropdown_row(
+                    SettingId::BackdropMaterial,
+                    t("settings.appearance.backdrop_material"),
+                    t("settings.desc.backdrop_material"),
+                    vec![
+                        "Liquid Glass".to_owned(),
+                        "Mica (Windows 11)".to_owned(),
+                        "Mica Alt (Windows 11)".to_owned(),
+                        "Acrylic (Desktop Blur)".to_owned(),
+                        "Solid".to_owned(),
+                    ],
+                    match s.backdrop_material.as_str() {
+                        "mica" => 1,
+                        "mica_alt" => 2,
+                        "acrylic" => 3,
+                        "solid" => 4,
+                        _ => 0,
+                    },
+                    None,
+                ));
                 rows.push(toggle_row(
                     SettingId::WindowGlass,
                     t("settings.appearance.glass"),
@@ -2012,10 +2072,105 @@ impl SettingsViewState {
                     None,
                 ));
                 rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassStrength,
-                    label: t("settings.appearance.glass_strength").to_owned(),
-                    desc: t("settings.desc.glass_strength").to_owned(),
-                    value: s.glass_strength.clamp(0.0, 1.0),
+                    id: SettingId::GlassBlur,
+                    label: t("settings.appearance.glass_blur").to_owned(),
+                    desc: t("settings.desc.glass_blur").to_owned(),
+                    value: s.glass_blur.clamp(0.0, 1.0),
+                });
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::GlassTint,
+                    label: t("settings.appearance.glass_tint").to_owned(),
+                    desc: t("settings.desc.glass_tint").to_owned(),
+                    value: s.glass_tint.clamp(0.0, 1.0),
+                });
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::GlassRefraction,
+                    label: t("settings.appearance.glass_refraction").to_owned(),
+                    desc: t("settings.desc.glass_refraction").to_owned(),
+                    value: s.glass_refraction.clamp(0.0, 1.0),
+                });
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::GlassSaturation,
+                    label: t("settings.appearance.glass_saturation").to_owned(),
+                    desc: t("settings.desc.glass_saturation").to_owned(),
+                    value: s.glass_saturation.clamp(0.0, 1.0),
+                });
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::GlassSurfaceOpacity,
+                    label: t("settings.appearance.glass_surface_opacity").to_owned(),
+                    desc: t("settings.desc.glass_surface_opacity").to_owned(),
+                    value: s.glass_surface_opacity.clamp(0.0, 1.0),
+                });
+                rows.push(toggle_row(
+                    SettingId::GlassFreezeUnfocused,
+                    t("settings.appearance.glass_freeze_unfocused"),
+                    t("settings.desc.glass_freeze_unfocused"),
+                    s.glass_freeze_unfocused,
+                    None,
+                ));
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::GlassReset,
+                    label: t("settings.appearance.glass_reset").to_owned(),
+                    desc: String::new(),
+                    button_text: t("settings.appearance.glass_reset").to_owned(),
+                    disabled_reason: None,
+                    accent: false,
+                });
+                rows.push(dropdown_row(
+                    SettingId::PopupMaterial,
+                    t("settings.appearance.popup_material"),
+                    t("settings.desc.popup_material"),
+                    vec![
+                        "Auto".to_owned(),
+                        "Acrylic".to_owned(),
+                        "Solid".to_owned(),
+                    ],
+                    match s.popup_material.as_str() {
+                        "acrylic" => 1,
+                        "solid" => 2,
+                        _ => 0,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::AccentColor,
+                    t("settings.appearance.accent_color"),
+                    t("settings.desc.accent_color"),
+                    vec![
+                        t("settings.appearance.accent_windows").to_owned(),
+                        "Sky Blue (#0EA5E9)".to_owned(),
+                        "Cobalt (#0078D4)".to_owned(),
+                        "Violet (#8B5CF6)".to_owned(),
+                        "Rose (#EC4899)".to_owned(),
+                        "Crimson (#EF4444)".to_owned(),
+                        "Amber (#F59E0B)".to_owned(),
+                        "Emerald (#10B981)".to_owned(),
+                        "Teal (#14B8A6)".to_owned(),
+                        "Slate (#64748B)".to_owned(),
+                    ],
+                    match s.accent_color.to_ascii_lowercase().as_str() {
+                        "#0ea5e9" => 1,
+                        "#0078d4" => 2,
+                        "#8b5cf6" => 3,
+                        "#ec4899" => 4,
+                        "#ef4444" => 5,
+                        "#f59e0b" => 6,
+                        "#10b981" => 7,
+                        "#14b8a6" => 8,
+                        "#64748b" => 9,
+                        _ => 0,
+                    },
+                    None,
+                ));
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::BackgroundPresetGirl,
+                    label: t("settings.appearance.bg_preset_girl").to_owned(),
+                    desc: t("settings.desc.background_image").to_owned(),
+                    button_text: t("settings.appearance.bg_preset_girl").to_owned(),
+                    disabled_reason: None,
+                    accent: s
+                        .background_image
+                        .eq_ignore_ascii_case(crate::ui::background::PRESET_SUPERCOPY_GIRL),
                 });
                 rows.push(SettingRowKind::TextWithBrowse {
                     id: SettingId::BackgroundImage,
@@ -2203,6 +2358,24 @@ impl SettingsViewState {
                         .map(|&v| if v == 0 { "0 (Unlimited)".to_owned() } else { format!("{v} Mbps") })
                         .collect(),
                     rate_vals.iter().position(|&v| v == s.lan_udp_rate_limit_mbps).unwrap_or(0),
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::WanTransportPref,
+                    t("settings.appearance.wan_transport_pref"),
+                    t("settings.desc.wan_transport_pref"),
+                    vec![
+                        "Auto (TCP BBRv2 + HTTP/3 → HTTP/2)".to_owned(),
+                        "Direct TCP BBRv2".to_owned(),
+                        "HTTP/3 (QUIC / UDP 443)".to_owned(),
+                        "HTTP/2 (TLS / TCP 443)".to_owned(),
+                    ],
+                    match s.wan_transport_pref.as_str() {
+                        "bbr_direct" => 1,
+                        "http3_quic" => 2,
+                        "http2_443" => 3,
+                        _ => 0,
+                    },
                     None,
                 ));
                 rows.push(SettingRowKind::Section(
@@ -3104,7 +3277,8 @@ impl SettingsViewState {
             }
         }
         self.pressed_id = self.hovered_id;
-        // Liquid Glass strength slider: press anywhere on the track to set, then drag.
+        // HyperGlass / Liquid Glass sliders: use exact drawn track span (minus 48 DIP value label)
+        // so the thumb tracks the mouse cursor 1:1 from 0% to 100%.
         if self.open_dropdown.is_none()
             && theme::contains(self.last_snapshot.content_viewport, dip_x, dip_y)
         {
@@ -3115,10 +3289,9 @@ impl SettingsViewState {
                         self.active_slider = Some(*id);
                         self.focused_id = Some(*id);
                         self.focus_zone = FocusZone::Content;
-                        let width = theme::width(row.control_rect).max(1.0);
-                        let value =
-                            ((dip_x - row.control_rect.left) / width).clamp(0.0, 1.0);
-                        settings.glass_strength = value;
+                        let (track_l, track_r) = slider_track_span(row.control_rect);
+                        let value = ((dip_x - track_l) / (track_r - track_l).max(1.0)).clamp(0.0, 1.0);
+                        apply_slider_setting(*id, value, settings);
                         return SettingsAction::SetGlassStrength(value);
                     }
                 }
@@ -3190,9 +3363,9 @@ impl SettingsViewState {
                 .iter()
                 .find(|row| matches!(&row.kind, SettingRowKind::Slider { id: rid, .. } if *rid == id))
             {
-                let width = theme::width(row.control_rect).max(1.0);
-                let value = ((dip_x - row.control_rect.left) / width).clamp(0.0, 1.0);
-                settings.glass_strength = value;
+                let (track_l, track_r) = slider_track_span(row.control_rect);
+                let value = ((dip_x - track_l) / (track_r - track_l).max(1.0)).clamp(0.0, 1.0);
+                apply_slider_setting(id, value, settings);
                 return (true, SettingsAction::SetGlassStrength(value));
             }
         }
@@ -3265,6 +3438,68 @@ impl SettingsViewState {
             rect_dip: scrub.edit_rect,
             initial_text: scrub.initial_text,
         }
+    }
+
+    /// High-resolution Precision Trackpad & mouse-wheel handler.
+    /// Fractional trackpad deltas (`wheel_delta.abs() < 120`) scroll 1:1 immediately with zero
+    /// dropped events, while notched mouse wheels (`>= 120`) use smooth inertia.
+    pub fn on_mouse_wheel_exact(
+        &mut self,
+        dip_x: f32,
+        dip_y: f32,
+        wheel_delta: i32,
+        settings: &mut Settings,
+    ) -> (bool, SettingsAction) {
+        if wheel_delta == 0 {
+            return (false, SettingsAction::None);
+        }
+        let is_trackpad = wheel_delta.abs() < 120;
+        let notches = wheel_delta as f32 / 120.0;
+        if self.open_dropdown.is_some() {
+            let step = if wheel_delta > 0 { 1 } else { -1 };
+            return (self.on_mouse_wheel(step), SettingsAction::None);
+        }
+        if !is_trackpad && theme::contains(self.last_snapshot.content_viewport, dip_x, dip_y) {
+            let steps = wheel_delta / 120;
+            if steps != 0 {
+                let y_content = dip_y + self.scroll_current;
+                for row in self.last_snapshot.rows.clone() {
+                    if let SettingRowKind::ComboInput {
+                        id,
+                        value,
+                        disabled_reason,
+                        ..
+                    } = row.kind
+                    {
+                        if disabled_reason.is_none()
+                            && theme::contains(row.control_rect, dip_x, y_content)
+                        {
+                            if let Some((min_val, max_val, step)) = Self::numeric_bounds(id) {
+                                let cur = value
+                                    .trim()
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_digit())
+                                    .collect::<String>()
+                                    .parse::<i64>()
+                                    .unwrap_or(min_val)
+                                    .clamp(min_val, max_val);
+                                let next = (cur + (steps as i64) * step).clamp(min_val, max_val);
+                                let action = self.apply_numeric_value(id, next, settings);
+                                return (true, action);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let delta_dip = -notches * 96.0;
+        self.scroll_target = (self.scroll_target + delta_dip).clamp(0.0, self.scroll_max);
+        if is_trackpad {
+            // 1:1 low-latency tracking for Windows Precision Trackpads (like native Win11 Settings).
+            self.scroll_current = self.scroll_target;
+            return (true, SettingsAction::None);
+        }
+        (false, SettingsAction::None)
     }
 
     pub fn on_mouse_wheel_with_settings(
@@ -4201,6 +4436,51 @@ impl SettingsViewState {
                     theme_changed = true;
                 }
             }
+            SettingId::BackdropMaterial => {
+                settings.backdrop_material = match choice {
+                    1 => "mica",
+                    2 => "mica_alt",
+                    3 => "acrylic",
+                    4 => "solid",
+                    _ => "liquid_glass",
+                }
+                .to_owned();
+                settings.window_glass = settings.backdrop_material != "solid";
+                theme_changed = true;
+            }
+            SettingId::PopupMaterial => {
+                settings.popup_material = match choice {
+                    1 => "acrylic",
+                    2 => "solid",
+                    _ => "auto",
+                }
+                .to_owned();
+            }
+            SettingId::AccentColor => {
+                settings.accent_color = match choice {
+                    1 => "#0EA5E9",
+                    2 => "#0078D4",
+                    3 => "#8B5CF6",
+                    4 => "#EC4899",
+                    5 => "#EF4444",
+                    6 => "#F59E0B",
+                    7 => "#10B981",
+                    8 => "#14B8A6",
+                    9 => "#64748B",
+                    _ => "system",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::WanTransportPref => {
+                settings.wan_transport_pref = match choice {
+                    1 => "bbr_direct",
+                    2 => "http3_quic",
+                    3 => "http2_443",
+                    _ => "auto",
+                }
+                .to_owned();
+            }
             SettingId::FontFamily => {
                 if choice == 0 {
                     settings.custom_font_name.clear();
@@ -4603,6 +4883,28 @@ impl SettingsViewState {
             SettingId::LargeFetch => settings.large_fetch = !settings.large_fetch,
             SettingId::AutoCheckUpdates => settings.check_for_updates = !settings.check_for_updates,
             SettingId::WindowGlass => settings.window_glass = !settings.window_glass,
+            SettingId::GlassFreezeUnfocused => {
+                settings.glass_freeze_unfocused = !settings.glass_freeze_unfocused
+            }
+            SettingId::GlassReset => {
+                settings.glass_blur = 0.52;
+                settings.glass_tint = 0.50;
+                settings.glass_refraction = 0.67;
+                settings.glass_saturation = 0.62;
+                settings.glass_surface_opacity = 0.50;
+                settings.glass_strength = 0.55;
+                settings.glass_freeze_unfocused = true;
+                theme_changed = true;
+            }
+            SettingId::BackgroundPresetGirl => {
+                settings.background_image =
+                    crate::ui::background::PRESET_SUPERCOPY_GIRL.to_owned();
+                settings.window_glass = true;
+                if settings.backdrop_material == "solid" {
+                    settings.backdrop_material = "liquid_glass".to_owned();
+                }
+                theme_changed = true;
+            }
             SettingId::LanUdpFallbackTcp => settings.lan_udp_fallback_tcp = !settings.lan_udp_fallback_tcp,
             SettingId::LanEnabled => settings.lan_multicast_enable = !settings.lan_multicast_enable,
             SettingId::LanFilterVirtualNic => settings.lan_filter_virtual_nic = !settings.lan_filter_virtual_nic,

@@ -121,13 +121,23 @@ features = [
 [profile.dev]
 debug = "line-tables-only"
 
-[profile.test]
-debug = 2
+[profile.dev.package."*"]
+opt-level = 2
 
-# Static, self-contained release binary (DESIGN.md section 5): no extra runtime DLLs.
+[profile.test]
+debug = 1
+
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = 0
+incremental = false
+
+# Static, self-contained release binary (DESIGN.md section 5): Thin LTO + 16 CGUs cuts MSVC compile
+# time by ~2-3x while keeping binary size and throughput virtually identical to Fat LTO.
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "unwind"
 strip = true

@@ -1750,8 +1750,7 @@ pub fn show_fluent_form(
                                         | WS_TABSTOP.0
                                         | (LBS_NOTIFY as u32)
                                         | (LBS_OWNERDRAWFIXED as u32)
-                                        | (LBS_HASSTRINGS as u32)
-                                        | (LBS_NOINTEGRALHEIGHT as u32),
+                                        | (LBS_HASSTRINGS as u32),
                                 ),
                                 theme.px(pad),
                                 theme.px(cur_y),

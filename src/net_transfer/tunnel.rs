@@ -813,6 +813,22 @@ fn start_cloudflare_tunnel_with_scheme(
 ) -> Result<(CloudflaredProcess, String), String> {
     let bin = find_cloudflared_binary()
         .ok_or_else(|| "cloudflared.exe not found (install in Settings → LAN P2P)".to_owned())?;
+    let pref = crate::platform::settings::Settings::load()
+        .map(|s| s.wan_transport_pref)
+        .unwrap_or_else(|_| "auto".to_owned());
+    if pref.eq_ignore_ascii_case("http2_443") {
+        crate::platform::console::log_event(
+            "P2P-CF",
+            "Restricted network mode (http2_443): starting Cloudflare Tunnel directly over HTTP/2 (TCP 443)",
+        );
+        return try_start_cloudflare_tunnel_with_protocol(
+            &bin,
+            local_port,
+            "http2",
+            scheme,
+            Duration::from_secs(15),
+        );
+    }
     match try_start_cloudflare_tunnel_with_protocol(
         &bin,
         local_port,

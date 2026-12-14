@@ -323,6 +323,28 @@ pub struct Settings {
     pub background_image: String,
     /// Liquid-glass intensity (0.0 = lightest, 1.0 = strongest); drives blur, tint and rim light.
     pub glass_strength: f32,
+    /// Window backdrop material: "solid", "mica", "mica_alt", "acrylic", "liquid_glass".
+    pub backdrop_material: String,
+    /// HyperGlass fine-grained frosting / blur (0.0..=1.0, default 0.52).
+    pub glass_blur: f32,
+    /// HyperGlass tint opacity (0.0..=1.0, default 0.50).
+    pub glass_tint: f32,
+    /// HyperGlass edge refraction / rim specular intensity (0.0..=1.0, default 0.67).
+    pub glass_refraction: f32,
+    /// HyperGlass backdrop saturation (0.0..=1.0, default 0.62).
+    pub glass_saturation: f32,
+    /// HyperGlass surface coverage opacity (0.0..=1.0, default 0.50).
+    pub glass_surface_opacity: f32,
+    /// Freeze dynamic glass updates when the main window is unfocused.
+    pub glass_freeze_unfocused: bool,
+    /// Popup / context menu material: "auto", "acrylic", "solid".
+    pub popup_material: String,
+    /// Custom UI accent color: "system" or "#RRGGBB".
+    pub accent_color: String,
+    /// Optional custom solid background color: "default" or "#RRGGBB".
+    pub background_color: String,
+    /// WAN restricted-network transport preference: "auto", "bbr_direct", "http3_quic", "http2_443".
+    pub wan_transport_pref: String,
 
     // ---- Phase 4: Native Win32 P2P LAN & RUDP 20 Detailed Settings ----
     /// 1. Default LAN/WAN transport protocol mode: "duplex" (Single Full-Duplex Stream), "auto", "udp", "tcp".
@@ -647,6 +669,17 @@ impl Default for Settings {
             window_glass: false,
             background_image: String::new(),
             glass_strength: 0.55,
+            backdrop_material: "liquid_glass".to_owned(),
+            glass_blur: 0.52,
+            glass_tint: 0.50,
+            glass_refraction: 0.67,
+            glass_saturation: 0.62,
+            glass_surface_opacity: 0.50,
+            glass_freeze_unfocused: true,
+            popup_material: "auto".to_owned(),
+            accent_color: "system".to_owned(),
+            background_color: "default".to_owned(),
+            wan_transport_pref: "auto".to_owned(),
             lan_transport_mode: "duplex".to_owned(),
             lan_udp_fallback_tcp: true,
             lan_tcp_port: 53318,
@@ -1158,6 +1191,17 @@ impl Settings {
         fields.push(("windowGlass", if copy.window_glass { "true" } else { "false" }.to_owned()));
         fields.push(("backgroundImage", escape_json_string(&copy.background_image)));
         fields.push(("glassStrength", format!("{:.3}", copy.glass_strength)));
+        fields.push(("backdropMaterial", escape_json_string(&copy.backdrop_material)));
+        fields.push(("glassBlur", format!("{:.3}", copy.glass_blur)));
+        fields.push(("glassTint", format!("{:.3}", copy.glass_tint)));
+        fields.push(("glassRefraction", format!("{:.3}", copy.glass_refraction)));
+        fields.push(("glassSaturation", format!("{:.3}", copy.glass_saturation)));
+        fields.push(("glassSurfaceOpacity", format!("{:.3}", copy.glass_surface_opacity)));
+        fields.push(("glassFreezeUnfocused", if copy.glass_freeze_unfocused { "true" } else { "false" }.to_owned()));
+        fields.push(("popupMaterial", escape_json_string(&copy.popup_material)));
+        fields.push(("accentColor", escape_json_string(&copy.accent_color)));
+        fields.push(("backgroundColor", escape_json_string(&copy.background_color)));
+        fields.push(("wanTransportPref", escape_json_string(&copy.wan_transport_pref)));
         fields.push(("lanTransportMode", escape_json_string(&copy.lan_transport_mode)));
         fields.push(("lanUdpFallbackTcp", if copy.lan_udp_fallback_tcp { "true" } else { "false" }.to_owned()));
         fields.push(("lanTcpPort", copy.lan_tcp_port.to_string()));
@@ -1673,6 +1717,49 @@ impl Settings {
                         .parse::<f32>()
                         .map_err(|_| "settings: glassStrength must be a number".to_string())?
                         .clamp(0.0, 1.0);
+                }
+                "backdropMaterial" => {
+                    parsed.backdrop_material = r.read_string_no_nul(key)?;
+                }
+                "glassBlur" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.glass_blur = v.clamp(0.0, 1.0);
+                    }
+                }
+                "glassTint" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.glass_tint = v.clamp(0.0, 1.0);
+                    }
+                }
+                "glassRefraction" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.glass_refraction = v.clamp(0.0, 1.0);
+                    }
+                }
+                "glassSaturation" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.glass_saturation = v.clamp(0.0, 1.0);
+                    }
+                }
+                "glassSurfaceOpacity" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.glass_surface_opacity = v.clamp(0.0, 1.0);
+                    }
+                }
+                "glassFreezeUnfocused" => {
+                    parsed.glass_freeze_unfocused = r.read_bool(key)?;
+                }
+                "popupMaterial" => {
+                    parsed.popup_material = r.read_string_no_nul(key)?;
+                }
+                "accentColor" => {
+                    parsed.accent_color = r.read_string_no_nul(key)?;
+                }
+                "backgroundColor" => {
+                    parsed.background_color = r.read_string_no_nul(key)?;
+                }
+                "wanTransportPref" => {
+                    parsed.wan_transport_pref = r.read_string_no_nul(key)?;
                 }
                 "lanTransportMode" => {
                     parsed.lan_transport_mode = r.read_string_no_nul(key)?;

@@ -386,12 +386,12 @@ unsafe fn handle_wizard_msg(
                 ID_MODE_ASK => (t("welcome.mode_ask").to_string(), state.receive_confirm != "auto"),
                 ID_MODE_AUTO => (t("welcome.mode_auto").to_string(), state.receive_confirm == "auto"),
                 ID_BTN_SKIP => (t("settings.btn.cancel").to_string(), false),
-                ID_BTN_BACK => ("←".to_string(), false),
+                ID_BTN_BACK => (t("welcome.btn.back").to_string(), false),
                 ID_BTN_NEXT => {
                     let text = if state.step + 1 == STEP_COUNT {
                         t("settings.btn.finish").to_string()
                     } else {
-                        "→".to_string()
+                        t("welcome.btn.next").to_string()
                     };
                     (text, true)
                 }
@@ -415,9 +415,23 @@ unsafe fn handle_wizard_msg(
                 let idx = (id - ID_LANG_BASE) as usize;
                 state.language = Language::ALL[idx];
                 crate::ui::i18n::set_current_language(state.language);
+                let title_w = to_wide(t("welcome.language_title"));
+                let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title_w.as_ptr()));
                 sync_wizard_step(state, hwnd);
                 for btn in state.lang_btns {
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(btn, None, true);
+                }
+                for btn in [
+                    state.btn_skip,
+                    state.btn_back,
+                    state.btn_next,
+                    state.folder_browse,
+                    state.mode_ask_btn,
+                    state.mode_auto_btn,
+                ] {
+                    if !btn.is_invalid() {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(btn, None, true);
+                    }
                 }
                 return Some(LRESULT(0));
             }

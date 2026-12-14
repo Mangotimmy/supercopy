@@ -4301,6 +4301,9 @@ impl MainWindow {
             }
         }
         crate::ui::i18n::set_current_language(crate::ui::i18n::Language::from_code(&self.settings.language));
+        if let Some(svc) = &self.lan_ws.service {
+            svc.refresh_firewall_status();
+        }
         self.update_cue_banner();
         self.update_search_cue_banner();
         self.create_menu_bar();
@@ -11492,16 +11495,15 @@ impl MainWindow {
         self.hide_tooltip();
         self.compute_layout_internal();
         let dip = self.renderer.pixel_to_dip(pixel);
-        let steps = wheel_delta / WHEEL_DELTA_VALUE;
-        if steps == 0 {
-            return;
-        }
         if self.fluent_sidebar_tab == TAB_SETTINGS {
+            if wheel_delta == 0 {
+                return;
+            }
             self.hide_settings_inline_edit(true);
-            let (handled_local, action) = self.d2d_settings.on_mouse_wheel_with_settings(
+            let (handled_local, action) = self.d2d_settings.on_mouse_wheel_exact(
                 dip.x,
                 dip.y,
-                steps,
+                wheel_delta,
                 &mut self.settings,
             );
             if !matches!(action, crate::ui::settings_view::SettingsAction::None) {
@@ -11513,6 +11515,16 @@ impl MainWindow {
                 self.start_motion(320);
             }
             self.invalidate();
+            return;
+        }
+        // For row-based lists (Queue/History/Browser/Console), preserve fractional Precision Trackpad
+        // scroll deltas so small trackpad gestures aren't silently dropped!
+        let steps = if wheel_delta.abs() < WHEEL_DELTA_VALUE && wheel_delta != 0 {
+            if wheel_delta > 0 { 1 } else { -1 }
+        } else {
+            wheel_delta / WHEEL_DELTA_VALUE
+        };
+        if steps == 0 {
             return;
         }
         if self.console_open
@@ -19517,7 +19529,14 @@ impl MainWindow {
     }
 
     fn apply_background_image_setting(&mut self) {
+        self.renderer.set_accent_color(&self.settings.accent_color);
+        apply_window_backdrop_material(self.hwnd, &self.settings.backdrop_material);
         let raw = self.settings.background_image.trim().to_string();
+        if let Some(preset_path) = crate::ui::background::resolve_preset_path(&raw) {
+            self.renderer
+                .set_background_image(&preset_path.to_string_lossy());
+            return;
+        }
         if raw.is_empty() || !crate::ui::background::is_http_url(&raw) {
             self.renderer.set_background_image(&raw);
             return;
@@ -20680,21 +20699,39 @@ impl MainWindow {
             }
             UiHit::LanToggleMode => {
                 if !self.lan_ws.transfer_active {
-                    self.settings.lan_transport_mode = match self.settings.lan_transport_mode.as_str() {
-                        "duplex" => "auto".to_owned(),
-                        "auto" => "udp".to_owned(),
-                        "udp" => "tcp".to_owned(),
-                        _ => "duplex".to_owned(),
+                    let cur = self.settings.lan_transport_mode.as_str();
+                    let is_auto = cur == "auto" || cur == "duplex";
+                    let menu = crate::ui::fluent_menu::FluentMenu::new()
+                        .item(1, crate::ui::i18n::t("lan.mode.auto"))
+                        .checked(is_auto)
+                        .item(2, crate::ui::i18n::t("lan.mode.udp"))
+                        .checked(cur == "udp")
+                        .item(3, crate::ui::i18n::t("lan.mode.tcp"))
+                        .checked(cur == "tcp");
+                    let btn = self.layout.lan_btn_mode_toggle;
+                    let mut pt = POINT {
+                        x: theme::px(btn.left, self.dpi),
+                        y: theme::px(btn.bottom + 4.0, self.dpi),
                     };
-                    let _ = self.settings.save();
-                    if let Some(ref svc) = self.lan_ws.service {
-                        svc.update_config(
-                            crate::net_transfer::udp_transport::LanTransferConfig::from_settings(
-                                &self.settings,
-                            ),
-                        );
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
                     }
-                    self.invalidate();
+                    if let Some(choice) = menu.show(self.hwnd, pt, self.is_dark(), self.dpi, self.reduced_motion) {
+                        self.settings.lan_transport_mode = match choice {
+                            2 => "udp".to_owned(),
+                            3 => "tcp".to_owned(),
+                            _ => "auto".to_owned(),
+                        };
+                        let _ = self.settings.save();
+                        if let Some(ref svc) = self.lan_ws.service {
+                            svc.update_config(
+                                crate::net_transfer::udp_transport::LanTransferConfig::from_settings(
+                                    &self.settings,
+                                ),
+                            );
+                        }
+                        self.invalidate();
+                    }
                 }
                 return;
             }
@@ -24972,6 +25009,28 @@ pub fn update_maximized_dwm_chrome(hwnd: HWND, maximized: bool) {
             windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34),
             &border_color as *const _ as *const core::ffi::c_void,
             core::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+pub fn apply_window_backdrop_material(hwnd: HWND, material: &str) {
+    if hwnd.is_invalid() || crate::ui::d2d_backend::query_windows_build() < 22621 {
+        return;
+    }
+    // DWMWA_SYSTEMBACKDROP_TYPE = 38:
+    // 1 = DWMSBT_NONE, 2 = DWMSBT_MAINWINDOW (Mica), 3 = DWMSBT_TRANSIENTWINDOW (Acrylic), 4 = DWMSBT_TABBEDWINDOW (Mica Alt)
+    let backdrop_type: i32 = match material {
+        "mica" => 2,
+        "acrylic" => 3,
+        "mica_alt" => 4,
+        _ => 1,
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
+            &backdrop_type as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
         );
     }
 }

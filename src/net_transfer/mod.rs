@@ -26,6 +26,7 @@ pub mod protocol;
 pub mod share_code;
 pub mod small_file_batch;
 pub mod striped_transport;
+pub mod tcp_tuning;
 pub mod tunnel;
 pub mod udp_transport;
 pub mod v3_session;

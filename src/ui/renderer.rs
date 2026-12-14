@@ -458,6 +458,10 @@ pub struct UiModel {
     pub window_glass: bool,
     /// Liquid-glass intensity 0..1 (blur, tint, rim light).
     pub glass_strength: f32,
+    /// Fine-grained HyperGlass parameters (blur, tint, refraction, saturation, surface opacity).
+    pub glass_params: crate::ui::background::GlassParams,
+    /// Active backdrop material ("solid" | "mica" | "mica_alt" | "acrylic" | "liquid_glass").
+    pub backdrop_material: String,
     /// Optional user-dragged top-left DIP position for the Developer Mode HUD.
     pub hud_pos: Option<(f32, f32)>,
     /// True when the indented `└ New Transfer` sub-item is expanded under Transfers.
@@ -826,6 +830,8 @@ impl Default for UiModel {
             destination: String::new(),
             selection_text: String::new(),
             glass_strength: 0.55,
+            glass_params: crate::ui::background::glass_params(0.55),
+            backdrop_material: "liquid_glass".to_owned(),
             status_text: String::new(),
             speed_text: String::new(),
             eta_text: String::new(),
@@ -2233,6 +2239,76 @@ impl Renderer {
         *self.background_bitmap.borrow_mut() = None;
         self.background_failed.set(false);
         self.liquid_glass.invalidate();
+    }
+
+    /// Overrides the UI accent color palette entries (`"system"` restores the default Fluent palette).
+    pub fn set_accent_color(&mut self, hex_or_system: &str) {
+        let mut light = theme::make_light_palette();
+        let mut dark = theme::make_dark_palette();
+        let trimmed = hex_or_system.trim();
+        let parsed = trimmed
+            .strip_prefix('#')
+            .filter(|h| h.len() == 6)
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        if let Some(rgb) = parsed {
+            let mix = |base: u32, target: u32, t: f32| -> u32 {
+                let r = (((base >> 16) & 0xFF) as f32 * (1.0 - t)
+                    + ((target >> 16) & 0xFF) as f32 * t)
+                    .round() as u32;
+                let g = (((base >> 8) & 0xFF) as f32 * (1.0 - t)
+                    + ((target >> 8) & 0xFF) as f32 * t)
+                    .round() as u32;
+                let b = ((base & 0xFF) as f32 * (1.0 - t) + (target & 0xFF) as f32 * t).round()
+                    as u32;
+                (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
+            };
+            let apply_pal = |pal: &mut theme::Palette, is_dark: bool| {
+                let base = if is_dark { mix(rgb, 0xFFFFFF, 0.12) } else { rgb };
+                let hover = if is_dark {
+                    mix(base, 0xFFFFFF, 0.14)
+                } else {
+                    mix(base, 0x000000, 0.10)
+                };
+                let pressed = if is_dark {
+                    mix(base, 0x000000, 0.14)
+                } else {
+                    mix(base, 0x000000, 0.22)
+                };
+                let subtle = if is_dark {
+                    mix(base, 0x18181B, 0.78)
+                } else {
+                    mix(base, 0xFFFFFF, 0.85)
+                };
+                pal.colors[theme::token_index(ColorToken::Accent)] = theme::Color::new(base, 1.0);
+                pal.colors[theme::token_index(ColorToken::AccentHover)] =
+                    theme::Color::new(hover, 1.0);
+                pal.colors[theme::token_index(ColorToken::AccentPressed)] =
+                    theme::Color::new(pressed, 1.0);
+                pal.colors[theme::token_index(ColorToken::AccentSubtle)] =
+                    theme::Color::new(subtle, 1.0);
+            };
+            apply_pal(&mut light, false);
+            apply_pal(&mut dark, true);
+        }
+        self.palette_colors[0] = light;
+        self.palette_colors[1] = dark;
+        if let Some(target) = self.target.as_ref() {
+            let tokens = [
+                ColorToken::Accent,
+                ColorToken::AccentHover,
+                ColorToken::AccentPressed,
+                ColorToken::AccentSubtle,
+            ];
+            for pal_idx in 0..2 {
+                for tok in tokens {
+                    let ti = theme::token_index(tok);
+                    let color = theme::to_d2d1(self.palette_colors[pal_idx].colors[ti]);
+                    if let Ok(br) = unsafe { target.CreateSolidColorBrush(&color, None) } {
+                        self.brushes[pal_idx].brushes[ti] = Some(br);
+                    }
+                }
+            }
+        }
     }
 
     /// Lazily decodes the background image for the current render target (once per device/path).
@@ -4559,14 +4635,14 @@ impl Renderer {
         if theme::is_empty(rect) {
             return;
         }
-        // Liquid Glass settings cards: the registered card rect uses the cached blurred backdrop
-        // plus tint/rim instead of an opaque surface fill.
+        let clamped = radius.min(theme::width(rect).min(theme::height(rect)) * 0.5);
+        // Liquid Glass cards across ALL tabs: uses the cached blurred backdrop + tint/rim instead of opaque fill.
         if matches!(
             token,
             ColorToken::Surface | ColorToken::SurfaceHover | ColorToken::SurfaceSunken
         ) {
             if let Some(target) = self.target.as_ref() {
-                if self.liquid_glass.draw_card(target, rect, self.dpi) {
+                if self.liquid_glass.draw_surface(target, rect, clamped, self.dpi) {
                     return;
                 }
             }
@@ -4574,7 +4650,6 @@ impl Renderer {
         let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush(token)) else {
             return;
         };
-        let clamped = radius.min(theme::width(rect).min(theme::height(rect)) * 0.5);
         let rounded = D2D1_ROUNDED_RECT {
             rect,
             radiusX: clamped,
@@ -5396,13 +5471,28 @@ impl Renderer {
             .as_ref()
             .map(|b| b.uses_composition_alpha)
             .unwrap_or(false);
-        if !self.draw_window_backdrop(layout.client, model.window_glass) {
+        let global_glass_active = model.window_glass
+            && model.backdrop_material != "solid"
+            && !self.background_image_path.is_empty();
+        if global_glass_active {
+            self.liquid_glass.begin_global(
+                true,
+                model.glass_params,
+                &self.background_image_path,
+            );
+            if let Some(target) = self.target.as_ref() {
+                if !self.liquid_glass.draw_backdrop(target, self.dpi) {
+                    self.fill_rect(layout.client, ColorToken::Canvas);
+                }
+            }
+        } else if !self.draw_window_backdrop(layout.client, model.window_glass) {
             if uses_mica {
-                // Keep content area crisp while letting Win11 Mica bleed softly through the sidebar & top bar.
+                // Let Windows 11 Mica / Mica Alt / Acrylic desktop transparency bleed softly through!
                 let canvas_rgb = self.palette_colors[self.active_palette].colors
                     [theme::token_index(ColorToken::Canvas)]
                 .rgb;
-                if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(canvas_rgb, 0.88)) {
+                let alpha = (0.48 + 0.42 * model.glass_params.surface_alpha).clamp(0.35, 0.90);
+                if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(canvas_rgb, alpha)) {
                     unsafe { target.FillRectangle(&layout.client, &br) };
                 }
             } else {
@@ -5907,14 +5997,10 @@ impl Renderer {
                                 false,
                             );
                         }
-                        let percent_w = 48.0f32;
+                        let (track_l, track_r) =
+                            crate::ui::settings_view::slider_track_span(row.control_rect);
                         let cy = (row.control_rect.top + row.control_rect.bottom) * 0.5;
-                        let track = theme::rect(
-                            row.control_rect.left,
-                            cy - 3.0,
-                            (row.control_rect.right - percent_w).max(row.control_rect.left + 24.0),
-                            cy + 3.0,
-                        );
+                        let track = theme::rect(track_l, cy - 3.0, track_r, cy + 3.0);
                         self.fill_round_rect(track, 3.0, ColorToken::BorderSubtle);
                         let v = value.clamp(0.0, 1.0);
                         let fill_w = theme::width(track) * v;
@@ -7436,9 +7522,7 @@ impl Renderer {
                 }
             }
         }
-        if self.is_focused(hit, model) {
-            self.draw_focus_ring(theme::inset(rect, 2.0), theme::RADIUS_SM);
-        }
+        // Native Win11 titlebar caption buttons (Minimize/Maximize/Close) never paint a sticky focus ring.
     }
 
     fn draw_fluent_search(&self, layout: &Layout, model: &UiModel) {

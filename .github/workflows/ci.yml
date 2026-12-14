@@ -15,8 +15,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-x86:
+    name: Rust Check (win-x86 i686)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSVC i686 toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - name: Rust cache (i686)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-i686
+
+      - name: Cargo check (win-x86 i686 bins)
+        shell: pwsh
+        run: cargo check --target i686-pc-windows-msvc --bins
+
   check-and-test:
-    name: Rust Check & Tests (win-x64)
+    name: Rust Check, Tests & Selftest (win-x64)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -25,26 +46,24 @@ jobs:
       - name: Install Rust MSVC toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc
 
-      - name: Rust cache
+      - name: Rust cache (x64)
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-x64
 
       - name: Cargo check (all targets, win-x64)
         shell: pwsh
         run: cargo check --all-targets
 
-      - name: Cargo check (win-x86 i686 bins)
+      - name: Run unit tests (fast CI profile)
         shell: pwsh
-        run: cargo check --target i686-pc-windows-msvc --bins
+        run: cargo test --profile ci --lib
 
-      - name: Run unit tests
+      - name: Run core integration tests (fast CI profile)
         shell: pwsh
-        run: cargo test --release --lib
-
-      - name: Run core integration tests
-        shell: pwsh
-        run: cargo test --release --test test_i18n --test test_settings_dialog_control_ids --test test_fluent_layout --test test_scan_job --test test_extreme_modes_and_cancel
+        run: cargo test --profile ci --test test_i18n --test test_settings_dialog_control_ids --test test_fluent_layout --test test_scan_job --test test_extreme_modes_and_cancel --test test_copy_engine
 
       - name: Build release binary & selftest
         shell: pwsh

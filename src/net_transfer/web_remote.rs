@@ -949,115 +949,339 @@ const MOBILE_REMOTE_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0B0B0D" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F5F5F7" media="(prefers-color-scheme: light)">
 <title>SuperCopy Remote</title>
 <style>
-  :root { --bg:#121316; --card:#1c1e24; --card2:#242730; --border:#313542; --text:#f4f6fa; --muted:#9aa3b2; --accent:#38bdf8; --primary:#0f6cbd; --danger:#f87171; --ok:#4ade80; }
-  * { box-sizing:border-box; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  body { margin:0; padding:12px 12px 28px; background:var(--bg); color:var(--text); max-width:620px; margin-inline:auto; }
-  .sticky-top { position:sticky; top:0; z-index:20; background:rgba(18,19,22,.94); backdrop-filter:blur(10px); padding:8px 0 10px; border-bottom:1px solid var(--border); margin-bottom:12px; }
-  .hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-  .brand { font-size:18px; font-weight:700; letter-spacing:-.2px; }
-  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#163042; color:var(--accent); font-weight:600; }
-  .live-bar { margin-top:8px; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:9px 11px; }
-  .bar-bg { height:7px; background:#2b2f3a; border-radius:999px; overflow:hidden; margin:6px 0; }
-  .bar-fg { height:100%; width:0%; background:linear-gradient(90deg,var(--primary),var(--accent)); transition:width .25s ease; }
-  .tabs { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-bottom:12px; }
-  .tab { padding:10px 6px; border-radius:10px; border:1px solid var(--border); background:var(--card); color:var(--muted); font-weight:600; font-size:13px; text-align:center; cursor:pointer; }
-  .tab.active { background:var(--primary); border-color:var(--primary); color:#fff; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:12px; }
-  .step-title { font-size:14px; font-weight:700; margin:0 0 8px; display:flex; align-items:center; gap:8px; }
-  .step-num { width:22px; height:22px; border-radius:999px; background:var(--primary); color:#fff; font-size:12px; display:inline-flex; align-items:center; justify-content:center; }
-  .row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
-  .muted { color:var(--muted); font-size:12px; }
-  button, select, input[type=text] { padding:9px 11px; border-radius:9px; border:1px solid var(--border); background:var(--card2); color:var(--text); font-size:13px; font-weight:600; }
-  button { cursor:pointer; }
-  button.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
-  button.danger { background:#3a1d21; border-color:#692c34; color:var(--danger); }
-  button.sm { padding:5px 9px; font-size:12px; }
-  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
-  .chip { background:#182633; border:1px solid #29465c; color:#b7e4ff; padding:5px 10px; border-radius:999px; font-size:12px; cursor:pointer; }
-  .chip.cloud { background:#1b2b22; border-color:#2c593c; color:#9ef0b8; }
-  .chip.remote { background:#2b2135; border-color:#533770; color:#d8b4fe; }
-  .chip-tag { display:inline-flex; align-items:center; gap:6px; background:#263241; padding:4px 9px; border-radius:999px; font-size:12px; margin:2px 4px 2px 0; }
-  .chip-tag button { padding:0 4px; border:none; background:transparent; color:var(--danger); font-size:14px; }
-  .list { max-height:240px; overflow-y:auto; margin-top:8px; border:1px solid var(--border); border-radius:10px; padding:4px 8px; background:#15171c; }
-  .item { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 2px; border-bottom:1px solid #252833; }
-  .item:last-child { border-bottom:none; }
-  .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; flex:1; cursor:pointer; }
-  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-  .btns3 { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:8px; }
-  .pane { display:none; }
-  .pane.active { display:block; }
-  #pinBox { display:none; }
-  input[type=file] { width:100%; margin:8px 0; color:var(--muted); }
-  .toast { font-size:12px; padding:8px 10px; border-radius:8px; margin-top:8px; display:none; }
-  .toast.ok { display:block; background:#162d1e; color:var(--ok); border:1px solid #285938; }
-  .toast.err { display:block; background:#341a1d; color:var(--danger); border:1px solid #6b2b33; }
+  :root {
+    --bg: #0B0B0D;
+    --surface: #141417;
+    --surface2: #1C1C21;
+    --hairline: rgba(255,255,255,0.08);
+    --hairline-strong: rgba(255,255,255,0.14);
+    --ink: #F4F4F5;
+    --muted: #8E8E93;
+    --accent: #0EA5E9;
+    --accent-soft: rgba(14,165,233,0.14);
+    --ok: #22C55E;
+    --danger: #EF4444;
+    --danger-soft: rgba(239,68,68,0.14);
+    --bar-bg: rgba(255,255,255,0.09);
+    --nav-bg: rgba(14,14,17,0.84);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #F5F5F7;
+      --surface: #FFFFFF;
+      --surface2: #F0F0F3;
+      --hairline: rgba(0,0,0,0.08);
+      --hairline-strong: rgba(0,0,0,0.14);
+      --ink: #111113;
+      --muted: #6E6E73;
+      --accent: #0284C7;
+      --accent-soft: rgba(2,132,199,0.10);
+      --ok: #16A34A;
+      --danger: #DC2626;
+      --danger-soft: rgba(220,38,38,0.10);
+      --bar-bg: rgba(0,0,0,0.08);
+      --nav-bg: rgba(255,255,255,0.86);
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    padding: 16px 16px calc(86px + env(safe-area-inset-bottom));
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    max-width: 560px;
+    margin-inline: auto;
+    -webkit-font-smoothing: antialiased;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 2px 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px rgba(34,197,94,0.18);
+  }
+  .status-pill {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: var(--surface);
+  }
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .hero-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .speed-big {
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
+  }
+  .pct-num {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-bg {
+    height: 3px;
+    background: var(--bar-bg);
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 12px 0 10px;
+  }
+  .bar-fg {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .hero-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 12px;
+  }
+  .hero-file {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    color: var(--ink);
+    font-weight: 500;
+  }
+  .mono { font-variant-numeric: tabular-nums; }
+  .hero-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 8px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .sec-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 8px;
+  }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 12px; line-height: 1.45; }
+  button, select, input[type=text] {
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface2);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 500;
+    font-family: inherit;
+    outline: none;
+    transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+  input[type=text]:focus, select:focus { border-color: var(--accent); }
+  button { cursor: pointer; }
+  button:active { transform: scale(0.97); }
+  button.primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+    font-weight: 600;
+  }
+  button.danger {
+    background: var(--danger-soft);
+    border-color: transparent;
+    color: var(--danger);
+    font-weight: 600;
+  }
+  button.sm { padding: 7px 11px; font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+  .chip, .chip.cloud, .chip.remote {
+    background: var(--surface2);
+    border: 1px solid var(--hairline-strong);
+    color: var(--ink);
+    padding: 6px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s ease, transform 0.12s ease;
+  }
+  .chip:active { transform: scale(0.97); }
+  .chip-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    margin: 2px 4px 2px 0;
+  }
+  .chip-tag button { padding: 0 2px; border: none; background: transparent; color: inherit; font-size: 14px; }
+  .list {
+    max-height: 250px;
+    overflow-y: auto;
+    margin-top: 8px;
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    padding: 2px 10px;
+    background: var(--bg);
+  }
+  .item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 2px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .item:last-child { border-bottom: none; }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; flex: 1; cursor: pointer; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .pane { display: none; }
+  .pane.active { display: block; animation: fadeIn 0.16s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  #pinBox { display: none; }
+  input[type=file] { width: 100%; margin: 8px 0; color: var(--muted); font-size: 13px; }
+  .toast { font-size: 12px; padding: 9px 12px; border-radius: 10px; margin-top: 10px; display: none; font-weight: 500; }
+  .toast.ok { display: block; background: rgba(34,197,94,0.12); color: var(--ok); }
+  .toast.err { display: block; background: var(--danger-soft); color: var(--danger); }
+  .bottom-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    background: var(--nav-bg);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-top: 1px solid var(--hairline);
+    padding: 8px 16px calc(8px + env(safe-area-inset-bottom));
+  }
+  .bottom-nav-inner {
+    max-width: 560px;
+    margin-inline: auto;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .nav-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 4px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .nav-btn svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .nav-btn.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 </style>
 </head>
 <body>
-  <div class="sticky-top">
-    <div class="hdr">
-      <div class="brand">SuperCopy Remote</div>
-      <span class="pill" id="stateBadge">Connecting...</span>
+  <div class="topbar">
+    <div class="brand"><span class="dot"></span>SuperCopy Remote</div>
+    <span class="status-pill" id="stateBadge">Connecting</span>
+  </div>
+
+  <div class="hero">
+    <div class="hero-top">
+      <div class="speed-big" id="speedText">0 MB/s</div>
+      <div class="pct-num" id="pctText">0%</div>
     </div>
-    <div class="live-bar">
-      <div class="row">
-        <div id="activeFile" style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:65%;">Idle</div>
-        <div id="pctText" style="font-weight:700;color:var(--accent);font-size:13px;">0%</div>
-      </div>
-      <div class="bar-bg"><div class="bar-fg" id="barFg"></div></div>
-      <div class="row muted">
-        <span id="speedText">0 MB/s</span>
-        <span id="etaText">--:--</span>
-        <div style="display:flex;gap:4px;">
-          <button class="sm" onclick="cmd('/api/pause')">Pause</button>
-          <button class="sm primary" onclick="cmd('/api/resume')">Resume</button>
-          <button class="sm danger" onclick="cmd('/api/cancel')">Stop</button>
-        </div>
-      </div>
+    <div class="bar-bg"><div class="bar-fg" id="barFg"></div></div>
+    <div class="hero-meta">
+      <div class="hero-file" id="activeFile">Idle</div>
+      <div class="mono" id="etaText">--:--</div>
+    </div>
+    <div class="hero-actions">
+      <button class="sm" onclick="cmd('/api/pause')">Pause</button>
+      <button class="sm primary" onclick="cmd('/api/resume')">Resume</button>
+      <button class="sm danger" onclick="cmd('/api/cancel')">Stop</button>
     </div>
   </div>
 
   <div class="card" id="pinBox">
-    <div class="step-title">Enter Pairing PIN</div>
+    <div class="sec-label">Pairing PIN</div>
     <div class="row">
       <input type="text" id="pinInput" placeholder="6-digit PIN" style="flex:1">
       <button class="primary" onclick="savePin()">Connect</button>
     </div>
   </div>
 
-  <div class="tabs">
-    <div class="tab active" id="tab-transfer" onclick="showTab('transfer')">PC Transfer</div>
-    <div class="tab" id="tab-cloud" onclick="showTab('cloud')">Cloud &amp; Phone</div>
-    <div class="tab" id="tab-controls" onclick="showTab('controls')">Controls</div>
-  </div>
-
-  <!-- TAB 1: HUMAN-FRIENDLY PC / REMOTE / CLOUD TRANSFER -->
+  <!-- TAB 1: TRANSFER & BROWSE -->
   <div class="pane active" id="pane-transfer">
     <div class="card">
-      <div class="step-title"><span class="step-num">1</span> Pick Sources (PC, Cloud Drives, or FTP/SFTP)</div>
-      <div id="srcList" class="muted" style="margin-bottom:8px;">Tap any drive, cloud folder, or remote site below to pick sources.</div>
+      <div class="sec-label">Sources</div>
+      <div id="srcList" class="muted" style="margin-bottom:12px;">Select a drive, cloud folder, or remote site below.</div>
 
-      <div class="step-title" style="margin-top:12px;"><span class="step-num">2</span> Pick Target Folder</div>
-      <input type="text" id="destInput" placeholder="e.g. D:\Backup or ftp://..." style="width:100%;margin-bottom:10px;">
+      <div class="sec-label">Destination</div>
+      <input type="text" id="destInput" placeholder="D:\Backup or ftp://..." style="width:100%;margin-bottom:12px;">
 
-      <div class="step-title"><span class="step-num">3</span> Mode &amp; Start</div>
       <div class="grid2">
         <div>
-          <div class="muted" style="margin-bottom:4px;">Transfer Mode</div>
+          <div class="sec-label">Mode</div>
           <select id="modeSel" style="width:100%">
             <option value="copy">Copy (All)</option>
-            <option value="copy_verify">Copy + Verify (SHA-256)</option>
+            <option value="copy_verify">Copy + Verify</option>
             <option value="diff_size_date">Diff (Size / Date)</option>
-            <option value="diff_newer">Diff (Newer Only)</option>
+            <option value="diff_newer">Diff (Newer)</option>
             <option value="diff_no_overwrite">Diff (No Overwrite)</option>
-            <option value="move_verified">Move (Verified · 2-Step Confirm)</option>
+            <option value="move_verified">Move (Verified)</option>
           </select>
         </div>
         <div>
-          <div class="muted" style="margin-bottom:4px;">If File Exists</div>
+          <div class="sec-label">Conflict</div>
           <select id="conflictSel" style="width:100%">
             <option value="skip">Skip</option>
             <option value="rename">Rename</option>
@@ -1065,9 +1289,9 @@ const MOBILE_REMOTE_HTML: &str = r##"<!doctype html>
           </select>
         </div>
       </div>
-      <div class="row" style="margin-top:12px;">
-        <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-          <input type="checkbox" id="verifyChk" checked> Verify Integrity
+      <div class="row" style="margin-top:14px;">
+        <label style="font-size:13px;display:flex;align-items:center;gap:7px;color:var(--ink);">
+          <input type="checkbox" id="verifyChk" checked> Verify SHA-256
         </label>
         <button class="primary" style="padding:10px 18px;" onclick="startPcTransfer()">Start Transfer</button>
       </div>
@@ -1075,59 +1299,56 @@ const MOBILE_REMOTE_HTML: &str = r##"<!doctype html>
     </div>
 
     <div class="card">
-      <div class="row">
-        <strong>Browse Sources &amp; Targets</strong>
-        <button class="sm" onclick="browseUp()">⬆ Up</button>
+      <div class="row" style="margin-bottom:8px;">
+        <div class="sec-label" style="margin:0;">Drives &amp; Sites</div>
+        <button class="sm" onclick="browseUp()">Up</button>
       </div>
-      <div class="muted" style="margin-top:6px;">Local PC Drives</div>
       <div class="chips" id="driveChips"></div>
-      <div class="muted" style="margin-top:6px;">Online Cloud Drives (Synced on PC)</div>
-      <div class="chips" id="cloudChips"><span class="muted">Checking Google Drive / OneDrive / Dropbox...</span></div>
-      <div class="muted" style="margin-top:6px;">PC Saved Remote Sites (FTP / FTPS / SFTP / WebDAV / SMB)</div>
+      <div class="chips" id="cloudChips"><span class="muted">Checking cloud folders...</span></div>
       <div class="chips" id="remoteChips"><span class="muted">Loading saved sites...</span></div>
 
-      <div class="row" style="margin-top:10px;">
-        <span class="muted" id="curBrowsePath" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">Tap any chip above to browse</span>
-        <button class="sm primary" onclick="useCurrentAsDest()">Set as Target</button>
+      <div class="row" style="margin-top:8px;">
+        <span class="muted" id="curBrowsePath" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">Select a location above</span>
+        <button class="sm primary" onclick="useCurrentAsDest()">Set Target</button>
       </div>
-      <div class="list" id="browseList"><div class="muted" style="padding:10px 2px;">Select a local drive, cloud drive, or remote site above.</div></div>
+      <div class="list" id="browseList"><div class="muted" style="padding:10px 2px;">Ready to browse.</div></div>
     </div>
   </div>
 
-  <!-- TAB 2: CLOUD LINK IMPORT & PHONE <-> PC -->
+  <!-- TAB 2: CLOUD & PHONE -->
   <div class="pane" id="pane-cloud">
     <div class="card">
-      <div class="step-title">Import from Online Cloud Link</div>
-      <div class="muted" style="margin-bottom:8px;">Paste a Google Drive, Dropbox, OneDrive, or direct HTTPS share link to download straight into your PC.</div>
-      <input type="text" id="cloudUrlInput" placeholder="https://drive.google.com/file/d/... or Dropbox / OneDrive link" style="width:100%;margin-bottom:8px;">
-      <div class="grid2" style="margin-bottom:8px;">
-        <input type="text" id="cloudDestInput" placeholder="PC target folder (optional)">
-        <input type="text" id="cloudNameInput" placeholder="Save as filename (optional)">
+      <div class="sec-label">Import Cloud Link</div>
+      <div class="muted" style="margin-bottom:10px;">Paste a Google Drive, Dropbox, OneDrive, or direct HTTPS URL to download straight to your PC.</div>
+      <input type="text" id="cloudUrlInput" placeholder="https://..." style="width:100%;margin-bottom:8px;">
+      <div class="grid2" style="margin-bottom:10px;">
+        <input type="text" id="cloudDestInput" placeholder="PC folder (optional)">
+        <input type="text" id="cloudNameInput" placeholder="Filename (optional)">
       </div>
-      <button class="primary" style="width:100%;" onclick="importCloudLink()">Import Cloud File to PC</button>
+      <button class="primary" style="width:100%;" onclick="importCloudLink()">Download to PC</button>
       <div id="cloudToast" class="toast"></div>
     </div>
 
     <div class="card">
-      <div class="step-title">Phone → PC Upload</div>
+      <div class="sec-label">Phone to PC</div>
       <input type="file" id="fileInput" multiple>
-      <button class="primary" style="width:100%;" onclick="uploadFiles()">Upload Selected Files to PC</button>
+      <button class="primary" style="width:100%;" onclick="uploadFiles()">Upload to PC</button>
       <div id="uploadStatus" class="muted" style="margin-top:6px;"></div>
     </div>
 
     <div class="card">
       <div class="row">
-        <strong>PC → Phone Downloads</strong>
+        <div class="sec-label" style="margin:0;">PC to Phone</div>
         <button class="sm" onclick="loadFiles()">Refresh</button>
       </div>
       <div id="fileList" class="muted" style="margin-top:8px;">Loading...</div>
     </div>
   </div>
 
-  <!-- TAB 3: SPEED LIMIT & DETAILS -->
+  <!-- TAB 3: CONTROLS -->
   <div class="pane" id="pane-controls">
     <div class="card">
-      <div class="step-title">Speed Limit</div>
+      <div class="sec-label">Speed Limit</div>
       <div class="chips">
         <span class="chip" onclick="setSpeed(0)">Unlimited</span>
         <span class="chip" onclick="setSpeed(10)">10 MB/s</span>
@@ -1138,11 +1359,28 @@ const MOBILE_REMOTE_HTML: &str = r##"<!doctype html>
       </div>
     </div>
     <div class="card">
-      <div class="step-title">Live Telemetry</div>
+      <div class="sec-label">Session Telemetry</div>
       <div class="muted" id="destText" style="margin-bottom:4px;">Destination: --</div>
       <div class="muted" id="itemsText">Items: --</div>
     </div>
   </div>
+
+  <nav class="bottom-nav">
+    <div class="bottom-nav-inner">
+      <button class="nav-btn active" id="tab-transfer" onclick="showTab('transfer')">
+        <svg viewBox="0 0 24 24"><path d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4"/></svg>
+        <span>Transfer</span>
+      </button>
+      <button class="nav-btn" id="tab-cloud" onclick="showTab('cloud')">
+        <svg viewBox="0 0 24 24"><path d="M12 16V8m0 0l-3 3m3-3l3 3"/><rect x="5" y="3" width="14" height="18" rx="3"/></svg>
+        <span>Phone</span>
+      </button>
+      <button class="nav-btn" id="tab-controls" onclick="showTab('controls')">
+        <svg viewBox="0 0 24 24"><path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/></svg>
+        <span>Controls</span>
+      </button>
+    </div>
+  </nav>
 
 <script>
 const params = new URLSearchParams(location.search);
@@ -1213,7 +1451,7 @@ async function loadAllSources() {
     const r = await fetch('/api/drives?pin=' + encodeURIComponent(pin));
     const d = await r.json();
     document.getElementById('driveChips').innerHTML = (d.drives || []).map(x =>
-      `<span class="chip" onclick='browseLocal(${JSON.stringify(x.path)})'>💽 ${escHtml(x.label)}</span>`
+      `<span class="chip" onclick='browseLocal(${JSON.stringify(x.path)})'>${escHtml(x.label)}</span>`
     ).join('');
   } catch {}
   try {
@@ -1222,7 +1460,7 @@ async function loadAllSources() {
     const el = document.getElementById('cloudChips');
     if (d.clouds && d.clouds.length) {
       el.innerHTML = d.clouds.map(x =>
-        `<span class="chip cloud" onclick='browseLocal(${JSON.stringify(x.path)})'>☁ ${escHtml(x.label)}</span>`
+        `<span class="chip cloud" onclick='browseLocal(${JSON.stringify(x.path)})'>${escHtml(x.label)}</span>`
       ).join('');
     } else {
       el.innerHTML = '<span class="muted">No local synced cloud folder detected — use "Cloud &amp; Phone" tab for share links.</span>';
@@ -1234,7 +1472,7 @@ async function loadAllSources() {
     const el = document.getElementById('remoteChips');
     if (d.sites && d.sites.length) {
       el.innerHTML = d.sites.map(x =>
-        `<span class="chip remote" onclick='browseRemote(${JSON.stringify(x.name)}, ${JSON.stringify(x.path)})'>🌐 ${escHtml(x.name)} (${escHtml(x.protocol.toUpperCase())})</span>`
+        `<span class="chip remote" onclick='browseRemote(${JSON.stringify(x.name)}, ${JSON.stringify(x.path)})'>${escHtml(x.name)} · ${escHtml(x.protocol.toUpperCase())}</span>`
       ).join('');
     } else {
       el.innerHTML = '<span class="muted">No saved FTP/SFTP/WebDAV/SMB sites yet.</span>';

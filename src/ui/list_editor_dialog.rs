@@ -31,11 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, IsDialogMessageW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, AW_BLEND,
     BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU,
-    IDC_ARROW, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING, LB_GETCOUNT,
+    IDC_ARROW, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING, LB_GETCOUNT,
     LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_INSERTSTRING, LB_SETCURSEL, MSG, SW_SHOW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -254,7 +254,7 @@ pub fn show_pattern_list_editor(
     let title_w = to_wide(title);
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WINDOW_EX_STYLE(0x0000_0001 /* WS_EX_DLGMODALFRAME: hides classic Win32 titlebar icon */),
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(title_w.as_ptr()),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -338,11 +338,9 @@ pub fn show_pattern_list_editor(
             WINDOW_STYLE(
                 WS_CHILD.0
                     | WS_VISIBLE.0
-                    | WS_BORDER.0
                     | WS_VSCROLL.0
                     | WS_TABSTOP.0
-                    | LBS_NOTIFY as u32
-                    | LBS_NOINTEGRALHEIGHT as u32,
+                    | LBS_NOTIFY as u32,
             ),
             pad,
             pad,
@@ -365,7 +363,6 @@ pub fn show_pattern_list_editor(
             WINDOW_STYLE(
                 WS_CHILD.0
                     | WS_VISIBLE.0
-                    | WS_BORDER.0
                     | WS_TABSTOP.0
                     | ES_AUTOHSCROLL as u32
                     | ES_LEFT as u32,
