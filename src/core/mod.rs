@@ -7,6 +7,7 @@
 //! - the module tree below is fixed by the Phase 0 scaffold; implement inside the files.
 
 pub mod archive;
+pub mod transfer_source;
 pub mod bandwidth_schedule;
 pub mod browser;
 pub mod conflict;

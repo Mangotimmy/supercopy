@@ -131,3 +131,20 @@ cargo test --release --test test_i18n
 cargo test --release --test test_settings_dialog_control_ids
 cargo test --release --test test_settings
 ```
+
+
+### Transfer and storage additions
+
+| Control or switch | Default | Consumer |
+| --- | --- | --- |
+| Advanced · Online-only files (`cloudPlaceholderPolicy`) | Download on access | `MainWindow::start_scanned_run` passes Hydrate, Skip or Fail to `Shared::process_file_item`. This checks file attributes before opening. It does not prevent directory enumeration by cloud providers. |
+| Advanced · Read optical media sequentially (`enhancedMedia`) | Off | `resolve_queue_limit` and `acquire_queue_gate_cached` limit optical sources to one reader. |
+| Agent CLI `copy --mode stream` | Explicit | `CopyEngine::start_streaming` and `JobProducer::scan`. Copies only. A scan error leaves committed files in place. |
+| Agent CLI `extract --archive <path> --dest <dir>` | Explicit | `transfer_source::extract_archive` handles ZIP, 7z and TAR.ZST. Existing files are never replaced. |
+| LAN · Host Wi-Fi Direct | Explicit | `p2p::Controller::start`. The peer enters the host's v3 code. BLE supplements discovery during pairing. Hardware and firewall validation pending. On Windows 7 the two direct-radio controls are disabled and the interface explains that they require Windows 10 or later. |
+| LAN · Mobile Hotspot | Explicit | Uses a Windows tethering profile, binds the direct session to the hotspot interface and reuses v3 encrypted file transfer. Hardware validation pending. |
+| Remote Sites · Resume FTP uploads | Existing stored value | Both Settings interfaces expose the existing FTP resume option on Remote Sites. The persistence key and FTP engine behavior stay the same. |
+
+Interactive replacements use verified sibling versions under `.supercopy_versions` when an existing regular file has to be replaced. Windows File History is requested once per interactive run with replacements. The Windows service does not provide a per-file receipt. Unattended jobs do not open a confirmation dialog or enable this policy implicitly.
+
+The .scmanifest format includes BLAKE3 and SHA-256 from one read per file. The .sha256 extension writes standard checksum lines. The UI's .supercopy.sha256 file retains NDJSON compatibility. Export records an unverified snapshot for a separate verification pass.

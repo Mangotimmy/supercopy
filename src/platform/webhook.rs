@@ -10,7 +10,7 @@ use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
     WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WinHttpSetTimeouts, URL_COMPONENTS,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
@@ -88,7 +88,7 @@ pub fn post_json(url: &str, payload: &str, timeout_ms: i32) -> Result<u16, Strin
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             PCWSTR::from_raw(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,

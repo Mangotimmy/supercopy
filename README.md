@@ -1,5 +1,7 @@
 # SuperCopy
 
+[Project website and downloads](https://mangotimmy.github.io/supercopy/) · [Changelog](CHANGELOG.md)
+
 A lite, fast, GPU-rendered Windows **file copy & move** tool (FastCopy / RoboCopy inspired).
 
 - **Small:** one ~2–10 MB exe (well under 30 MB).

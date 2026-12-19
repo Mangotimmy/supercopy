@@ -1,0 +1,17 @@
+[build]
+# Use all available logical cores for faster Windows MSVC builds.
+pipelining = true
+
+[target.x86_64-pc-windows-msvc]
+# Statically link MSVC CRT (+crt-static) so SuperCopy.exe, SuperCopySetup.exe, and helper
+# binaries run on clean Windows / Windows Sandbox with zero vcruntime140.dll dependency.
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-win7-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

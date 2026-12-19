@@ -12,7 +12,7 @@ use crate::platform::settings::{Settings, TransferPreset};
 use crate::ui::i18n::{t, tf};
 use crate::ui::theme;
 
-pub const SETTINGS_PAGE_COUNT: usize = 9;
+pub const SETTINGS_PAGE_COUNT: usize = 10;
 
 /// Width reserved on the right side of a slider's `control_rect` for the percentage label (e.g. "80%").
 pub const SLIDER_VALUE_LABEL_W: f32 = 48.0;
@@ -36,6 +36,7 @@ fn apply_slider_setting(id: SettingId, value: f32, settings: &mut Settings) {
         SettingId::GlassRefraction => settings.glass_refraction = v,
         SettingId::GlassSaturation => settings.glass_saturation = v,
         SettingId::GlassSurfaceOpacity => settings.glass_surface_opacity = v,
+        SettingId::CardBorderGlow => settings.card_border_glow = v,
         _ => settings.glass_strength = v,
     }
 }
@@ -195,6 +196,8 @@ pub enum SettingId {
     EstimateMode,
     DefenderBypass,
     LargeFetch,
+    EnhancedMedia,
+    CloudPolicy,
     AutoCheckUpdates,
     UpdateFeedUrl,
     HddMode,
@@ -224,13 +227,35 @@ pub enum SettingId {
     GlassReset,
     PopupMaterial,
     AccentColor,
-    BackgroundPresetGirl,
-    /// Optional background image path (Appearance) + its browse action.
+    BackgroundSource,
+    /// Optional background image path or URL (Appearance) + its browse action.
     BackgroundImage,
     BackgroundImageBrowse,
+    // 20 Custom Style / Color / Theme Settings (v1.0.33)
+    ColorThemePreset,
+    CustomCanvasColor,
+    CustomSurfaceColor,
+    CustomSidebarColor,
+    CustomAccentHex,
+    ProgressBarStyle,
+    SparklineColorScheme,
+    CardCornerRadius,
+    ButtonCornerRadius,
+    CardBorderWidth,
+    CardBorderGlow,
+    ShadowDepth,
+    UiDensity,
+    SidebarWidthMode,
+    SidebarIndicatorStyle,
+    ProgressBarHeight,
+    AnimationSpeed,
+    HeadingFontWeight,
+    ListZebraStriping,
+    ProgressShimmer,
     FontFamily,
     FontSizePt,
     FontReset,
+    ResetCustomColors,
     // Page 8: LAN / P2P (24 — RUDP/P2P + WAN Relay + Bore + Cloudflared + Restricted WAN Pref)
     LanTransportMode,
     WanTransportPref,
@@ -251,6 +276,9 @@ pub enum SettingId {
     LanReceiveConfirm,
     LanAutoAcceptTrusted,
     LanSha256Verify,
+    LanPackFoldersZip,
+    LanDedupeFiles,
+    LanExtractArchives,
     LanResumeScpart,
     LanPreallocateFile,
     LanPreventSleep,
@@ -258,6 +286,22 @@ pub enum SettingId {
     LanWanRelayMode,
     LanBoreServer,
     LanCloudflaredAction,
+    // Page 9: Remote Sites (15 + FtpResumeUploads — Global connection, TLS/SSH security, and transfer defaults)
+    RemoteDefaultTimeout,
+    RemoteRetryCount,
+    RemoteKeepaliveEnabled,
+    RemoteKeepaliveSecs,
+    RemoteIpVersion,
+    RemoteMinTls,
+    RemoteMaxTls,
+    RemoteReuseTls,
+    RemoteHostKeyPolicy,
+    RemoteUseUserKnownHosts,
+    RemoteFtpPassive,
+    RemoteTransferMode,
+    RemoteBufferKb,
+    RemoteCacheDir,
+    RemoteMaxConcurrent,
     // Global actions
     BackButton,
     RestoreDefaults,
@@ -383,9 +427,30 @@ pub struct OpenDropdown {
 }
 
 impl OpenDropdown {
-    pub const MAX_VISIBLE: usize = 10;
+    pub const MAX_VISIBLE: usize = 6;
     pub fn visible_count(&self) -> usize {
         self.options.len().clamp(1, Self::MAX_VISIBLE)
+    }
+    pub fn visible_count_for_height(&self, max_h: f32) -> usize {
+        let item_h = 32.0f32;
+        let max_by_h = (((max_h - 8.0) / item_h).floor() as usize).max(2);
+        self.options.len().clamp(1, Self::MAX_VISIBLE.min(max_by_h))
+    }
+    pub fn desired_width(&self) -> f32 {
+        let anchor_w = theme::width(self.anchor);
+        let max_units: usize = self
+            .options
+            .iter()
+            .map(|opt| opt.chars().map(|c| if c as u32 > 0x2E7F { 2 } else { 1 }).sum())
+            .max()
+            .unwrap_or(0);
+        let est = (max_units as f32) * 7.8 + 48.0;
+        est.max(anchor_w).min(380.0)
+    }
+    /// Clamped top visible option index shared identically by rendering and mouse hit-testing.
+    pub fn clamped_start(&self) -> usize {
+        self.scroll_offset
+            .min(self.options.len().saturating_sub(self.visible_count()))
     }
     pub fn ensure_opt_visible(&mut self, idx: usize) {
         let vis = self.visible_count();
@@ -397,6 +462,100 @@ impl OpenDropdown {
         let max_off = self.options.len().saturating_sub(vis);
         self.scroll_offset = self.scroll_offset.min(max_off);
     }
+}
+
+pub const COLOR_PICKER_SWATCHES: [&str; 12] = [
+    "#0EA5E9", "#0078D4", "#8B5CF6", "#EC4899", "#EF4444", "#F59E0B",
+    "#10B981", "#14B8A6", "#1E1E2E", "#18181B", "#0F172A", "#FFFFFF",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenColorPicker {
+    pub id: SettingId,
+    pub anchor: D2D_RECT_F,
+    pub current_hex: String,
+    pub hovered_swatch: Option<usize>,
+    pub hovered_more: bool,
+    pub hovered_clear: bool,
+}
+
+impl SettingId {
+    pub fn is_shortcut(self) -> bool {
+        matches!(
+            self,
+            SettingId::ShortcutNewTransfer
+                | SettingId::ShortcutOpenSettings
+                | SettingId::ShortcutToggleConsole
+                | SettingId::ShortcutToggleGraph
+                | SettingId::ShortcutEditPath
+        )
+    }
+
+    pub fn is_color_hex(self) -> bool {
+        matches!(
+            self,
+            SettingId::CustomCanvasColor
+                | SettingId::CustomSurfaceColor
+                | SettingId::CustomSidebarColor
+                | SettingId::CustomAccentHex
+        )
+    }
+}
+
+/// Formats a Win32 virtual-key press + modifiers into a normalized shortcut string like
+/// `"Ctrl+Shift+N"` or `"F5"`. Returns `None` for bare modifier keys or unsupported keys.
+pub fn format_shortcut_chord(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<String> {
+    // Ignore pure modifier presses (Ctrl, Shift, Alt, Win).
+    if matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+    ) {
+        return None;
+    }
+    let key_name: String = match vk {
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0xBC => ",".to_owned(),
+        0xBE => ".".to_owned(),
+        0xBF => "/".to_owned(),
+        0xC0 => "`".to_owned(),
+        0xBA => ";".to_owned(),
+        0xDE => "'".to_owned(),
+        0xDB => "[".to_owned(),
+        0xDD => "]".to_owned(),
+        0xBD => "-".to_owned(),
+        0xBB => "=".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x2D => "Insert".to_owned(),
+        0x2E => "Delete".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x23 => "End".to_owned(),
+        0x21 => "PageUp".to_owned(),
+        0x22 => "PageDown".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x28 => "Down".to_owned(),
+        _ => return None,
+    };
+    let is_fn_key = (0x70..=0x7B).contains(&vk);
+    if !ctrl && !alt && !shift && !is_fn_key {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&key_name);
+    Some(parts.join("+"))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -429,6 +588,10 @@ pub struct SettingsViewSnapshot {
     pub editing_id: Option<SettingId>,
     pub scrubbing_id: Option<SettingId>,
     pub open_dropdown: Option<OpenDropdown>,
+    pub dd_scroll_hovered: bool,
+    pub dd_scroll_dragging: bool,
+    pub open_color_picker: Option<OpenColorPicker>,
+    pub capturing_shortcut: Option<SettingId>,
     pub toggle_anim: HashMap<SettingId, f32>,
     pub saved_flash_t: f32,
     pub status_text: String,
@@ -447,6 +610,10 @@ pub enum SettingsAction {
         id: SettingId,
         rect_dip: [f32; 4],
         initial_text: String,
+    },
+    OpenNativeColorPicker {
+        id: SettingId,
+        initial_hex: String,
     },
     EndInlineEdit,
     PickFilterDate {
@@ -507,6 +674,11 @@ pub struct SettingsViewState {
     /// Dragging the Liquid Glass strength slider (Appearance page).
     pub active_slider: Option<SettingId>,
     pub open_dropdown: Option<OpenDropdown>,
+    pub dd_scroll_hovered: bool,
+    pub dd_scroll_dragging: bool,
+    pub dd_scroll_drag_offset: f32,
+    pub open_color_picker: Option<OpenColorPicker>,
+    pub capturing_shortcut: Option<SettingId>,
     pub toggle_anim: HashMap<SettingId, f32>,
     pub saved_flash_t: f32,
     pub status_text: String,
@@ -545,6 +717,11 @@ impl Default for SettingsViewState {
             active_scrub: None,
             active_slider: None,
             open_dropdown: None,
+            dd_scroll_hovered: false,
+            dd_scroll_dragging: false,
+            dd_scroll_drag_offset: 0.0,
+            open_color_picker: None,
+            capturing_shortcut: None,
             toggle_anim: HashMap::new(),
             saved_flash_t: 0.0,
             status_text: String::new(),
@@ -665,6 +842,7 @@ impl SettingsViewState {
             t("settings.tab.advanced").to_owned(),
             t("settings.page.font").to_owned(),
             t("settings.page.lan_p2p").to_owned(),
+            t("settings.nav.remote_sites").to_owned(),
         ]
     }
 
@@ -678,7 +856,8 @@ impl SettingsViewState {
             5 => tf("settings.page.integration.desc").to_owned(),
             6 => tf("settings.page.advanced.desc").to_owned(),
             7 => t("settings.page.font.subtitle").to_owned(),
-            _ => t("settings.page.lan_p2p.subtitle").to_owned(),
+            8 => t("settings.page.lan_p2p.subtitle").to_owned(),
+            _ => t("settings.sub.remote_sites").to_owned(),
         }
     }
 
@@ -765,6 +944,8 @@ impl SettingsViewState {
         self.scroll_current = 0.0;
         self.scroll_target = 0.0;
         self.open_dropdown = None;
+        self.open_color_picker = None;
+        self.capturing_shortcut = None;
         self.editing_id = None;
         self.focused_id = None;
         self.page_enter_t = if reduced_motion { 1.0 } else { 0.0 };
@@ -927,10 +1108,10 @@ impl SettingsViewState {
                     t("settings.misc.speed_display"),
                     "",
                     vec![
-                        "Total".to_owned(),
-                        "Source".to_owned(),
-                        "Destination".to_owned(),
-                        "Source + Destination".to_owned(),
+                        t("settings.opt.total").to_owned(),
+                        t("settings.opt.source").to_owned(),
+                        t("settings.opt.destination").to_owned(),
+                        format!("{} + {}", t("settings.opt.source"), t("settings.opt.destination")),
                     ],
                     (s.speed_display_mode as usize).min(3),
                     None,
@@ -1258,9 +1439,16 @@ impl SettingsViewState {
                     SettingId::VerifyPerfect,
                     t("settings.verify.mode"),
                     "",
-                    vec!["Stream (Fast)".to_owned(), "Perfect (Re-read)".to_owned()],
+                    vec![
+                        t("settings.opt.verify_stream").to_owned(),
+                        t("settings.opt.verify_perfect").to_owned(),
+                    ],
                     usize::from(s.verify_perfect),
-                    None,
+                    if s.verify_by_default {
+                        None
+                    } else {
+                        Some(t("settings.dep.need_verify").to_owned())
+                    },
                 ));
                 rows.push(dropdown_row(
                     SettingId::AtVerifyError,
@@ -1327,9 +1515,9 @@ impl SettingsViewState {
                     t("settings.copy.dst_mode"),
                     "",
                     vec![
-                        "Disallow".to_owned(),
-                        "Allow on FAT".to_owned(),
-                        "Always Allow".to_owned(),
+                        t("settings.opt.ts_disallow").to_owned(),
+                        t("settings.opt.ts_fat").to_owned(),
+                        t("settings.opt.ts_always").to_owned(),
                     ],
                     (s.dst_mode as usize).min(2),
                     None,
@@ -1339,13 +1527,6 @@ impl SettingsViewState {
                     t("settings.copy.dst_grace"),
                     "",
                     s.dst_grace,
-                    None,
-                ));
-                rows.push(toggle_row(
-                    SettingId::FtpResumeUploads,
-                    t("settings.copy.ftp_resume"),
-                    "",
-                    s.ftp_resume_uploads,
                     None,
                 ));
             }
@@ -1575,11 +1756,11 @@ impl SettingsViewState {
                     t("settings.auto.on_complete"),
                     "",
                     vec![
-                        "None".to_owned(),
-                        "Notify".to_owned(),
-                        "Run Command".to_owned(),
-                        "Sleep".to_owned(),
-                        "Shutdown".to_owned(),
+                        t("settings.opt.none").to_owned(),
+                        t("settings.opt.notify").to_owned(),
+                        t("settings.opt.run_command").to_owned(),
+                        t("settings.opt.sleep").to_owned(),
+                        t("settings.opt.shutdown").to_owned(),
                     ],
                     match s.on_completion {
                         CompletionAction::None => 0,
@@ -1945,6 +2126,15 @@ impl SettingsViewState {
                     s.defender_bypass,
                     None,
                 ));
+                rows.push(toggle_row(SettingId::EnhancedMedia,
+                    t("storage.optical"), "", s.enhanced_media, None));
+                rows.push(dropdown_row(SettingId::CloudPolicy, t("storage.placeholder"), "",
+                    vec![t("storage.hydrate").into(), t("storage.skip").into(), t("storage.fail").into()],
+                    match s.cloud_placeholder_policy {
+                        crate::core::types::CloudPlaceholderPolicy::Hydrate => 0,
+                        crate::core::types::CloudPlaceholderPolicy::Skip => 1,
+                        crate::core::types::CloudPlaceholderPolicy::Fail => 2,
+                    }, None));
                 rows.push(toggle_row(
                     SettingId::LargeFetch,
                     t("settings.adv.large_fetch"),
@@ -2064,58 +2254,69 @@ impl SettingsViewState {
                     },
                     None,
                 ));
-                rows.push(toggle_row(
-                    SettingId::WindowGlass,
-                    t("settings.appearance.glass"),
-                    t("settings.desc.window_glass"),
-                    s.window_glass,
-                    None,
-                ));
-                rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassBlur,
-                    label: t("settings.appearance.glass_blur").to_owned(),
-                    desc: t("settings.desc.glass_blur").to_owned(),
-                    value: s.glass_blur.clamp(0.0, 1.0),
-                });
-                rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassTint,
-                    label: t("settings.appearance.glass_tint").to_owned(),
-                    desc: t("settings.desc.glass_tint").to_owned(),
-                    value: s.glass_tint.clamp(0.0, 1.0),
-                });
-                rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassRefraction,
-                    label: t("settings.appearance.glass_refraction").to_owned(),
-                    desc: t("settings.desc.glass_refraction").to_owned(),
-                    value: s.glass_refraction.clamp(0.0, 1.0),
-                });
-                rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassSaturation,
-                    label: t("settings.appearance.glass_saturation").to_owned(),
-                    desc: t("settings.desc.glass_saturation").to_owned(),
-                    value: s.glass_saturation.clamp(0.0, 1.0),
-                });
-                rows.push(SettingRowKind::Slider {
-                    id: SettingId::GlassSurfaceOpacity,
-                    label: t("settings.appearance.glass_surface_opacity").to_owned(),
-                    desc: t("settings.desc.glass_surface_opacity").to_owned(),
-                    value: s.glass_surface_opacity.clamp(0.0, 1.0),
-                });
-                rows.push(toggle_row(
-                    SettingId::GlassFreezeUnfocused,
-                    t("settings.appearance.glass_freeze_unfocused"),
-                    t("settings.desc.glass_freeze_unfocused"),
-                    s.glass_freeze_unfocused,
-                    None,
-                ));
-                rows.push(SettingRowKind::ActionButton {
-                    id: SettingId::GlassReset,
-                    label: t("settings.appearance.glass_reset").to_owned(),
-                    desc: String::new(),
-                    button_text: t("settings.appearance.glass_reset").to_owned(),
-                    disabled_reason: None,
-                    accent: false,
-                });
+                let is_liquid = s.backdrop_material == "liquid_glass";
+                let is_acrylic = s.backdrop_material == "acrylic";
+                let is_sys_backdrop = matches!(
+                    s.backdrop_material.as_str(),
+                    "mica" | "mica_alt" | "acrylic"
+                );
+                if is_liquid || is_acrylic {
+                    rows.push(SettingRowKind::Slider {
+                        id: SettingId::GlassBlur,
+                        label: t("settings.appearance.glass_blur").to_owned(),
+                        desc: t("settings.desc.glass_blur").to_owned(),
+                        value: s.glass_blur.clamp(0.0, 1.0),
+                    });
+                }
+                if is_liquid || is_sys_backdrop {
+                    rows.push(SettingRowKind::Slider {
+                        id: SettingId::GlassTint,
+                        label: t("settings.appearance.glass_tint").to_owned(),
+                        desc: t("settings.desc.glass_tint").to_owned(),
+                        value: s.glass_tint.clamp(0.0, 1.0),
+                    });
+                }
+                if is_liquid {
+                    rows.push(SettingRowKind::Slider {
+                        id: SettingId::GlassRefraction,
+                        label: t("settings.appearance.glass_refraction").to_owned(),
+                        desc: t("settings.desc.glass_refraction").to_owned(),
+                        value: s.glass_refraction.clamp(0.0, 1.0),
+                    });
+                    rows.push(SettingRowKind::Slider {
+                        id: SettingId::GlassSaturation,
+                        label: t("settings.appearance.glass_saturation").to_owned(),
+                        desc: t("settings.desc.glass_saturation").to_owned(),
+                        value: s.glass_saturation.clamp(0.0, 1.0),
+                    });
+                }
+                if is_liquid || is_sys_backdrop {
+                    rows.push(SettingRowKind::Slider {
+                        id: SettingId::GlassSurfaceOpacity,
+                        label: t("settings.appearance.glass_surface_opacity").to_owned(),
+                        desc: t("settings.desc.glass_surface_opacity").to_owned(),
+                        value: s.glass_surface_opacity.clamp(0.0, 1.0),
+                    });
+                }
+                if is_liquid {
+                    rows.push(toggle_row(
+                        SettingId::GlassFreezeUnfocused,
+                        t("settings.appearance.glass_freeze_unfocused"),
+                        t("settings.desc.glass_freeze_unfocused"),
+                        s.glass_freeze_unfocused,
+                        None,
+                    ));
+                }
+                if is_liquid || is_sys_backdrop {
+                    rows.push(SettingRowKind::ActionButton {
+                        id: SettingId::GlassReset,
+                        label: t("settings.appearance.glass_reset").to_owned(),
+                        desc: String::new(),
+                        button_text: t("settings.appearance.glass_reset").to_owned(),
+                        disabled_reason: None,
+                        accent: false,
+                    });
+                }
                 rows.push(dropdown_row(
                     SettingId::PopupMaterial,
                     t("settings.appearance.popup_material"),
@@ -2162,24 +2363,399 @@ impl SettingsViewState {
                     },
                     None,
                 ));
-                rows.push(SettingRowKind::ActionButton {
-                    id: SettingId::BackgroundPresetGirl,
-                    label: t("settings.appearance.bg_preset_girl").to_owned(),
-                    desc: t("settings.desc.background_image").to_owned(),
-                    button_text: t("settings.appearance.bg_preset_girl").to_owned(),
-                    disabled_reason: None,
-                    accent: s
-                        .background_image
-                        .eq_ignore_ascii_case(crate::ui::background::PRESET_SUPERCOPY_GIRL),
+                let effective_bg_src = if !s.background_source.is_empty() {
+                    s.background_source.as_str()
+                } else {
+                    let trimmed = s.background_image.trim();
+                    if trimmed.is_empty() {
+                        "none"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::background::PRESET_SUPERCOPY_GIRL_CYBER) {
+                        "supercopy_girl_cyber"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::background::PRESET_SUPERCOPY_GIRL_LIVE) {
+                        "supercopy_girl_live"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::puppet::PRESET_PUPPET_SAKURA) {
+                        "puppet_sakura"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::puppet::PRESET_PUPPET_AQUA) {
+                        "puppet_aqua"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::puppet::PRESET_PUPPET_VIOLET) {
+                        "puppet_violet"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::puppet::PRESET_PUPPET_EMBER) {
+                        "puppet_ember"
+                    } else if trimmed.eq_ignore_ascii_case(crate::ui::background::PRESET_SUPERCOPY_GIRL) {
+                        "supercopy_girl"
+                    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        "url"
+                    } else {
+                        "local"
+                    }
+                };
+                if is_liquid || s.backdrop_material == "solid" {
+                    rows.push(dropdown_row(
+                        SettingId::BackgroundSource,
+                        t("settings.appearance.bg_source"),
+                        t("settings.desc.bg_source"),
+                        vec![
+                            t("settings.appearance.bg_source_none").to_owned(),
+                            t("settings.appearance.bg_preset_girl").to_owned(),
+                            t("settings.appearance.bg_preset_cyber").to_owned(),
+                            t("settings.appearance.bg_preset_live").to_owned(),
+                            t("settings.appearance.bg_preset_sakura").to_owned(),
+                            t("settings.appearance.bg_preset_aqua").to_owned(),
+                            t("settings.appearance.bg_preset_violet").to_owned(),
+                            t("settings.appearance.bg_preset_ember").to_owned(),
+                            t("settings.appearance.bg_source_live2d_custom").to_owned(),
+                            t("settings.appearance.bg_source_local").to_owned(),
+                            t("settings.appearance.bg_source_url").to_owned(),
+                        ],
+                        match effective_bg_src {
+                            "supercopy_girl" => 1,
+                            "supercopy_girl_cyber" => 2,
+                            "supercopy_girl_live" => 3,
+                            "puppet_sakura" => 4,
+                            "puppet_aqua" => 5,
+                            "puppet_violet" => 6,
+                            "puppet_ember" => 7,
+                            "live2d_custom" => 8,
+                            "local" => 9,
+                            "url" => 10,
+                            _ => 0,
+                        },
+                        None,
+                    ));
+                    if effective_bg_src == "live2d_custom" {
+                        let shown = if s.background_image.starts_with("preset:")
+                            || s.background_image.starts_with("http://")
+                            || s.background_image.starts_with("https://")
+                        {
+                            String::new()
+                        } else {
+                            s.background_image.clone()
+                        };
+                        rows.push(SettingRowKind::TextWithBrowse {
+                            id: SettingId::BackgroundImage,
+                            browse_id: SettingId::BackgroundImageBrowse,
+                            label: t("settings.appearance.live2d_path").to_owned(),
+                            desc: t("settings.desc.live2d_path").to_owned(),
+                            value: shown.clone(),
+                            browse_text: t("ui.browse").to_owned(),
+                        });
+                        if shown.to_ascii_lowercase().ends_with(".model3.json")
+                            && !crate::ui::live2d_cubism::is_cubism_core_available()
+                        {
+                            rows.push(SettingRowKind::InfoBanner {
+                                text: t("settings.appearance.cubism_dll_missing").to_owned(),
+                                is_warning: true,
+                            });
+                        }
+                    } else if effective_bg_src == "local" {
+                        let shown = if s.background_image.starts_with("preset:")
+                            || s.background_image.starts_with("http://")
+                            || s.background_image.starts_with("https://")
+                        {
+                            String::new()
+                        } else {
+                            s.background_image.clone()
+                        };
+                        rows.push(SettingRowKind::TextWithBrowse {
+                            id: SettingId::BackgroundImage,
+                            browse_id: SettingId::BackgroundImageBrowse,
+                            label: t("settings.appearance.background_image").to_owned(),
+                            desc: t("settings.desc.background_image").to_owned(),
+                            value: shown,
+                            browse_text: t("ui.browse").to_owned(),
+                        });
+                    } else if effective_bg_src == "url" {
+                        let shown = if s.background_image.starts_with("http://")
+                            || s.background_image.starts_with("https://")
+                        {
+                            s.background_image.clone()
+                        } else {
+                            String::new()
+                        };
+                        rows.push(SettingRowKind::TextInput {
+                            id: SettingId::BackgroundImage,
+                            label: t("settings.appearance.bg_url").to_owned(),
+                            desc: t("settings.desc.background_image").to_owned(),
+                            value: shown,
+                            disabled_reason: None,
+                        });
+                    }
+                }
+                // ---- 20 Custom Style, Color & Theme Controls ----
+                rows.push(SettingRowKind::Section(t("settings.style.sec_theme").to_owned()));
+                let is_dark_theme = !s.theme_mode.eq_ignore_ascii_case("light");
+                let preset_colors =
+                    theme::preset_theme_colors(&s.color_theme_preset, is_dark_theme);
+                let show_or = |custom: &str, fallback_rgb: u32| -> String {
+                    let trimmed = custom.trim();
+                    if theme::parse_hex_rgb(trimmed).is_some() {
+                        trimmed.to_ascii_uppercase()
+                    } else {
+                        theme::rgb_to_hex(fallback_rgb)
+                    }
+                };
+                let effective_accent_rgb = theme::parse_hex_rgb(&s.custom_accent_hex)
+                    .or_else(|| theme::parse_hex_rgb(&s.accent_color))
+                    .unwrap_or(preset_colors.accent);
+                rows.push(dropdown_row(
+                    SettingId::ColorThemePreset,
+                    t("settings.style.theme_preset"),
+                    "",
+                    vec![
+                        "Fluent Default".to_owned(),
+                        "Nord".to_owned(),
+                        "Dracula".to_owned(),
+                        "Catppuccin Mocha".to_owned(),
+                        "Tokyo Night".to_owned(),
+                        "Rose Pine".to_owned(),
+                        "Forest".to_owned(),
+                        "Ocean".to_owned(),
+                        "Midnight OLED".to_owned(),
+                        "Solarized".to_owned(),
+                        t("settings.style.theme_custom").to_owned(),
+                    ],
+                    match s.color_theme_preset.as_str() {
+                        "nord" => 1,
+                        "dracula" => 2,
+                        "catppuccin" => 3,
+                        "tokyo_night" => 4,
+                        "rose_pine" => 5,
+                        "forest" => 6,
+                        "ocean" => 7,
+                        "midnight_oled" => 8,
+                        "solarized" => 9,
+                        "custom" => 10,
+                        _ => 0,
+                    },
+                    None,
+                ));
+                rows.push(text_row(
+                    SettingId::CustomCanvasColor,
+                    t("settings.style.canvas_hex"),
+                    "",
+                    show_or(&s.custom_canvas_color, preset_colors.canvas),
+                    None,
+                ));
+                rows.push(text_row(
+                    SettingId::CustomSurfaceColor,
+                    t("settings.style.surface_hex"),
+                    "",
+                    show_or(&s.custom_surface_color, preset_colors.surface),
+                    None,
+                ));
+                rows.push(text_row(
+                    SettingId::CustomSidebarColor,
+                    t("settings.style.sidebar_hex"),
+                    "",
+                    show_or(&s.custom_sidebar_color, preset_colors.sidebar),
+                    None,
+                ));
+                rows.push(text_row(
+                    SettingId::CustomAccentHex,
+                    t("settings.style.accent_hex"),
+                    "",
+                    show_or(&s.custom_accent_hex, effective_accent_rgb),
+                    None,
+                ));
+                let contrast_guarded = theme::custom_colors_triggered_contrast_guard(
+                    theme::parse_hex_rgb(&s.custom_canvas_color),
+                    theme::parse_hex_rgb(&s.custom_surface_color),
+                    theme::parse_hex_rgb(&s.custom_sidebar_color),
+                    theme::parse_hex_rgb(&s.custom_accent_hex),
+                    is_dark_theme,
+                );
+                let has_custom_theme = s.color_theme_preset == "custom"
+                    || !s.custom_canvas_color.trim().is_empty()
+                    || !s.custom_surface_color.trim().is_empty()
+                    || !s.custom_sidebar_color.trim().is_empty()
+                    || !s.custom_accent_hex.trim().is_empty();
+                if has_custom_theme {
+                    rows.push(SettingRowKind::ActionButton {
+                        id: SettingId::ResetCustomColors,
+                        label: t("settings.style.reset_colors").to_owned(),
+                        desc: t(if contrast_guarded {
+                            "settings.style.contrast_guard_active"
+                        } else {
+                            "settings.style.contrast_guard_ok"
+                        })
+                        .to_owned(),
+                        button_text: t("settings.style.reset_colors_btn").to_owned(),
+                        disabled_reason: None,
+                        accent: contrast_guarded,
+                    });
+                }
+                rows.push(dropdown_row(
+                    SettingId::ProgressBarStyle,
+                    t("settings.style.progress_style"),
+                    "",
+                    vec!["Solid".to_owned(), "Gradient".to_owned(), "Rainbow".to_owned()],
+                    match s.progress_bar_style.as_str() {
+                        "solid" => 0,
+                        "rainbow" => 2,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::SparklineColorScheme,
+                    t("settings.style.sparkline_scheme"),
+                    "",
+                    vec![
+                        "Accent".to_owned(),
+                        "Neon Cyan".to_owned(),
+                        "Emerald".to_owned(),
+                        "Amber Gold".to_owned(),
+                    ],
+                    match s.sparkline_color_scheme.as_str() {
+                        "cyan" => 1,
+                        "emerald" => 2,
+                        "amber" => 3,
+                        _ => 0,
+                    },
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(t("settings.style.sec_shape").to_owned()));
+                rows.push(dropdown_row(
+                    SettingId::CardCornerRadius,
+                    t("settings.style.card_radius"),
+                    "",
+                    vec!["4 px".to_owned(), "8 px".to_owned(), "12 px".to_owned(), "16 px".to_owned()],
+                    match s.card_corner_radius {
+                        0..=5 => 0,
+                        6..=10 => 1,
+                        11..=14 => 2,
+                        _ => 3,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::ButtonCornerRadius,
+                    t("settings.style.button_radius"),
+                    "",
+                    vec!["4 px".to_owned(), "6 px".to_owned(), "10 px".to_owned(), "16 px".to_owned()],
+                    match s.button_corner_radius {
+                        0..=4 => 0,
+                        5..=8 => 1,
+                        9..=13 => 2,
+                        _ => 3,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::CardBorderWidth,
+                    t("settings.style.border_width"),
+                    "",
+                    vec!["0 px".to_owned(), "1 px".to_owned(), "1.5 px".to_owned()],
+                    (s.card_border_width as usize).min(2),
+                    None,
+                ));
+                rows.push(SettingRowKind::Slider {
+                    id: SettingId::CardBorderGlow,
+                    label: t("settings.style.border_glow").to_owned(),
+                    desc: String::new(),
+                    value: s.card_border_glow.clamp(0.0, 1.0),
                 });
-                rows.push(SettingRowKind::TextWithBrowse {
-                    id: SettingId::BackgroundImage,
-                    browse_id: SettingId::BackgroundImageBrowse,
-                    label: t("settings.appearance.background_image").to_owned(),
-                    desc: t("settings.desc.background_image").to_owned(),
-                    value: s.background_image.clone(),
-                    browse_text: t("ui.browse").to_owned(),
-                });
+                rows.push(dropdown_row(
+                    SettingId::ShadowDepth,
+                    t("settings.style.shadow_depth"),
+                    "",
+                    vec!["None".to_owned(), "Soft".to_owned(), "Deep".to_owned()],
+                    match s.shadow_depth.as_str() {
+                        "none" => 0,
+                        "deep" => 2,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(t("settings.style.sec_layout").to_owned()));
+                rows.push(dropdown_row(
+                    SettingId::UiDensity,
+                    t("settings.style.ui_density"),
+                    "",
+                    vec!["Compact".to_owned(), "Comfortable".to_owned(), "Spacious".to_owned()],
+                    match s.ui_density.as_str() {
+                        "compact" => 0,
+                        "spacious" => 2,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::SidebarWidthMode,
+                    t("settings.style.sidebar_width"),
+                    "",
+                    vec!["Slim (180 px)".to_owned(), "Normal (220 px)".to_owned(), "Wide (260 px)".to_owned()],
+                    match s.sidebar_width_mode.as_str() {
+                        "slim" => 0,
+                        "wide" => 2,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::SidebarIndicatorStyle,
+                    t("settings.style.sidebar_indicator"),
+                    "",
+                    vec!["Win11 Pill".to_owned(), "Full Row".to_owned(), "Underline".to_owned()],
+                    match s.sidebar_indicator_style.as_str() {
+                        "full_row" => 1,
+                        "underline" => 2,
+                        _ => 0,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::ProgressBarHeight,
+                    t("settings.style.progress_height"),
+                    "",
+                    vec!["4 px".to_owned(), "8 px".to_owned(), "12 px".to_owned()],
+                    match s.progress_bar_height {
+                        0..=5 => 0,
+                        6..=10 => 1,
+                        _ => 2,
+                    },
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(t("settings.style.sec_motion").to_owned()));
+                rows.push(dropdown_row(
+                    SettingId::AnimationSpeed,
+                    t("settings.style.anim_speed"),
+                    "",
+                    vec!["0.5x".to_owned(), "1.0x".to_owned(), "1.5x".to_owned(), "2.0x".to_owned()],
+                    match s.animation_speed.as_str() {
+                        "0.5x" => 0,
+                        "1.5x" => 2,
+                        "2.0x" => 3,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::HeadingFontWeight,
+                    t("settings.style.heading_weight"),
+                    "",
+                    vec!["Regular".to_owned(), "SemiBold".to_owned(), "Bold".to_owned()],
+                    match s.heading_font_weight.as_str() {
+                        "regular" => 0,
+                        "bold" => 2,
+                        _ => 1,
+                    },
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::ListZebraStriping,
+                    t("settings.style.zebra"),
+                    "",
+                    s.list_zebra_striping,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::ProgressShimmer,
+                    t("settings.style.shimmer"),
+                    "",
+                    s.progress_shimmer,
+                    None,
+                ));
                 let mut families = vec![
                     t("settings.font.default_family").to_owned(),
                     "Segoe UI Variable".to_owned(),
@@ -2245,7 +2821,7 @@ impl SettingsViewState {
                     disabled_reason: None,
                 });
             }
-            _ => {
+            8 => {
                 // Page 8: LAN / P2P (ALL 20 numbered RUDP/P2P settings + WAN Relay + Bore + Cloudflared)
                 rows.push(SettingRowKind::Section(
                     t("settings.lan.sec_protocol").to_owned(),
@@ -2256,14 +2832,12 @@ impl SettingsViewState {
                     "",
                     vec![
                         t("settings.lan.mode_duplex").to_owned(),
-                        t("settings.lan.mode_auto").to_owned(),
                         t("settings.lan.mode_udp").to_owned(),
                         t("settings.lan.mode_tcp").to_owned(),
                     ],
                     match s.lan_transport_mode.as_str() {
-                        "auto" => 1,
-                        "udp" => 2,
-                        "tcp" => 3,
+                        "udp" => 1,
+                        "tcp" => 2,
                         _ => 0,
                     },
                     None,
@@ -2365,8 +2939,8 @@ impl SettingsViewState {
                     t("settings.appearance.wan_transport_pref"),
                     t("settings.desc.wan_transport_pref"),
                     vec![
-                        "Auto (TCP BBRv2 + HTTP/3 → HTTP/2)".to_owned(),
-                        "Direct TCP BBRv2".to_owned(),
+                        "Auto (TCP + HTTP/3 → HTTP/2)".to_owned(),
+                        "Direct TCP".to_owned(),
                         "HTTP/3 (QUIC / UDP 443)".to_owned(),
                         "HTTP/2 (TLS / TCP 443)".to_owned(),
                     ],
@@ -2430,6 +3004,16 @@ impl SettingsViewState {
                     s.lan_auto_accept_trusted,
                     None,
                 ));
+                rows.push(toggle_row(
+                    SettingId::LanDedupeFiles,
+                    t("lan.archive.dedupe"), "", s.lan_dedupe_files, None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::LanPackFoldersZip,
+                    t("lan.archive.pack"), "", s.lan_pack_folders_zip, None,
+                ));
+                rows.push(toggle_row(SettingId::LanExtractArchives,
+                    t("lan.archive.extract"), "", s.lan_extract_archives, None));
                 rows.push(toggle_row(
                     SettingId::LanSha256Verify,
                     t("settings.lan.sha256_verify"),
@@ -2511,6 +3095,153 @@ impl SettingsViewState {
                     accent: !cf_ready,
                     disabled_reason: None,
                 });
+            }
+            _ => {
+                // Page 9: Remote Sites (Global connection, TLS/SSH security, and transfer defaults)
+                rows.push(SettingRowKind::Section(
+                    t("settings.remote.sec_conn").to_owned(),
+                ));
+                rows.push(combo_row(
+                    SettingId::RemoteDefaultTimeout,
+                    t("settings.remote.timeout"),
+                    t("settings.desc.remote_timeout"),
+                    s.remote_default_timeout_secs.to_string(),
+                    &["15", "30", "60", "120", "300"],
+                    None,
+                ));
+                rows.push(combo_row(
+                    SettingId::RemoteRetryCount,
+                    t("settings.remote.retries"),
+                    t("settings.desc.remote_retries"),
+                    s.remote_retry_count.to_string(),
+                    &["0", "1", "3", "5", "10"],
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::RemoteKeepaliveEnabled,
+                    t("settings.remote.keepalive_enabled"),
+                    t("settings.desc.remote_keepalive_enabled"),
+                    s.remote_keepalive_enabled,
+                    None,
+                ));
+                rows.push(combo_row(
+                    SettingId::RemoteKeepaliveSecs,
+                    t("settings.remote.keepalive_secs"),
+                    t("settings.desc.remote_keepalive_secs"),
+                    s.remote_keepalive_secs.to_string(),
+                    &["15", "30", "60", "120"],
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::RemoteIpVersion,
+                    t("settings.remote.ip_version"),
+                    t("settings.desc.remote_ip_version"),
+                    vec![
+                        tf("ftp.adv.ip_ver.auto").to_owned(),
+                        tf("ftp.adv.ip_ver.v4").to_owned(),
+                        tf("ftp.adv.ip_ver.v6").to_owned(),
+                    ],
+                    (s.remote_ip_version as usize).min(2),
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(
+                    t("settings.remote.sec_security").to_owned(),
+                ));
+                rows.push(dropdown_row(
+                    SettingId::RemoteMinTls,
+                    t("settings.remote.min_tls"),
+                    t("settings.desc.remote_min_tls"),
+                    vec![
+                        "TLS 1.0".to_owned(),
+                        "TLS 1.1".to_owned(),
+                        "TLS 1.2".to_owned(),
+                        "TLS 1.3".to_owned(),
+                    ],
+                    (s.remote_min_tls_version as usize).min(3),
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::RemoteMaxTls,
+                    t("settings.remote.max_tls"),
+                    t("settings.desc.remote_max_tls"),
+                    vec!["TLS 1.2".to_owned(), "TLS 1.3".to_owned()],
+                    (s.remote_max_tls_version as usize).min(1),
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::RemoteReuseTls,
+                    t("settings.remote.reuse_tls"),
+                    t("settings.desc.remote_reuse_tls"),
+                    s.remote_reuse_tls_session,
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::RemoteHostKeyPolicy,
+                    t("settings.remote.host_key_policy"),
+                    t("settings.desc.remote_host_key_policy"),
+                    vec![
+                        t("ftp.adv.hostkey.ask").to_owned(),
+                        t("ftp.adv.hostkey.accept_new").to_owned(),
+                        t("ftp.adv.hostkey.strict").to_owned(),
+                    ],
+                    (s.remote_host_key_policy as usize).min(2),
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::RemoteUseUserKnownHosts,
+                    t("settings.remote.user_known_hosts"),
+                    t("settings.desc.remote_user_known_hosts"),
+                    s.remote_use_user_known_hosts,
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(
+                    t("settings.remote.sec_transfer").to_owned(),
+                ));
+                rows.push(toggle_row(
+                    SettingId::RemoteFtpPassive,
+                    t("settings.remote.ftp_passive"),
+                    t("settings.desc.remote_ftp_passive"),
+                    s.remote_ftp_passive,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::FtpResumeUploads,
+                    t("settings.copy.ftp_resume"),
+                    "",
+                    s.ftp_resume_uploads,
+                    None,
+                ));
+                rows.push(dropdown_row(
+                    SettingId::RemoteTransferMode,
+                    t("settings.remote.transfer_mode"),
+                    t("settings.desc.remote_transfer_mode"),
+                    vec!["Auto / Binary".to_owned(), "ASCII".to_owned()],
+                    (s.remote_transfer_mode as usize).min(1),
+                    None,
+                ));
+                rows.push(combo_row(
+                    SettingId::RemoteBufferKb,
+                    t("settings.remote.buffer_kb"),
+                    t("settings.desc.remote_buffer_kb"),
+                    s.remote_buffer_size_kb.to_string(),
+                    &["64", "256", "512", "1024", "4096"],
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::RemoteCacheDir,
+                    t("settings.remote.cache_dir"),
+                    t("settings.desc.remote_cache_dir"),
+                    s.remote_cache_directory,
+                    None,
+                ));
+                rows.push(combo_row(
+                    SettingId::RemoteMaxConcurrent,
+                    t("settings.remote.max_concurrent"),
+                    t("settings.desc.remote_max_concurrent"),
+                    s.remote_max_concurrent.to_string(),
+                    &["1", "2", "4", "8", "16"],
+                    None,
+                ));
             }
         }
         rows
@@ -2614,6 +3345,95 @@ impl SettingsViewState {
                         *disabled_reason = None;
                     }
                 }
+                SettingRowKind::ComboInput {
+                    id: SettingId::DirectIoThreshold,
+                    disabled_reason,
+                    ..
+                } if !settings.direct_io_enabled => {
+                    *disabled_reason = Some(t("settings.dep.need_direct_io").to_owned());
+                }
+                SettingRowKind::Toggle {
+                    id: SettingId::ShellSubMenu
+                        | SettingId::ShellAutoClose
+                        | SettingId::ShellNoConfirmDel
+                        | SettingId::ShellNoTopWin11
+                        | SettingId::ShellRcCopy
+                        | SettingId::ShellRcDelete
+                        | SettingId::ShellRcPaste
+                        | SettingId::ShellDdCopy
+                        | SettingId::ShellDdMove
+                        | SettingId::ShellDdSubMenu
+                        | SettingId::ShellHookDefaultDd
+                        | SettingId::ShellDdConfirmEveryTime
+                        | SettingId::ShellNoConfirmOps
+                        | SettingId::ShellMoveNoOverwrite
+                        | SettingId::ShellRunInTasktray,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 5 && !settings.shell_enabled => {
+                    *disabled_reason = Some(t("settings.dep.need_shell").to_owned());
+                }
+                SettingRowKind::Toggle {
+                    id: SettingId::LanUdpFallbackTcp,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 8 && settings.lan_transport_mode == "tcp" => {
+                    *disabled_reason = Some(t("settings.dep.need_rudp").to_owned());
+                }
+                SettingRowKind::Dropdown {
+                    id: SettingId::LanUdpMtuPayload
+                        | SettingId::LanUdpWindowSize
+                        | SettingId::LanUdpSocketBufMb,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 8 && settings.lan_transport_mode == "tcp" => {
+                    *disabled_reason = Some(t("settings.dep.need_rudp").to_owned());
+                }
+                SettingRowKind::ComboInput {
+                    id: SettingId::LanUdpSackTimeoutMs
+                        | SettingId::LanUdpMaxRetries
+                        | SettingId::LanUdpRateLimitMbps,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 8 && settings.lan_transport_mode == "tcp" => {
+                    *disabled_reason = Some(t("settings.dep.need_rudp").to_owned());
+                }
+                SettingRowKind::ComboInput {
+                    id: SettingId::LanBeaconIntervalSec,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 8 && !settings.lan_multicast_enable => {
+                    *disabled_reason = Some(t("settings.dep.need_multicast").to_owned());
+                }
+                SettingRowKind::ActionButton {
+                    id: SettingId::ShellInstall,
+                    button_text,
+                    accent,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 5 => {
+                    if self.shell_installed {
+                        let status = t("settings.integration.already_installed").to_owned();
+                        *button_text = status.clone();
+                        *accent = false;
+                        *disabled_reason = Some(status);
+                    } else {
+                        *button_text = t("settings.integration.install").to_owned();
+                        *accent = true;
+                        *disabled_reason = None;
+                    }
+                }
+                SettingRowKind::ActionButton {
+                    id: SettingId::ShellUninstall,
+                    disabled_reason,
+                    ..
+                } if self.active_page == 5 => {
+                    *disabled_reason = if self.shell_installed {
+                        None
+                    } else {
+                        Some(t("settings.integration.not_installed").to_owned())
+                    };
+                }
                 SettingRowKind::InfoBanner { text, is_warning } if self.active_page == 5 => {
                     let shell_status = if self.shell_installed {
                         t("settings.integration.status_installed")
@@ -2698,19 +3518,26 @@ impl SettingsViewState {
         let mut laid_out = Vec::with_capacity(raw_rows.len());
 
         for kind in raw_rows {
-            let has_sub = match &kind {
+            let sub_text: &str = match &kind {
                 SettingRowKind::Toggle { desc, disabled_reason, .. }
                 | SettingRowKind::Dropdown { desc, disabled_reason, .. }
                 | SettingRowKind::TextInput { desc, disabled_reason, .. }
                 | SettingRowKind::ComboInput { desc, disabled_reason, .. }
                 | SettingRowKind::ActionButton { desc, disabled_reason, .. } => {
-                    !desc.is_empty() || disabled_reason.is_some()
+                    disabled_reason.as_deref().unwrap_or(desc.as_str())
                 }
-                SettingRowKind::Slider { desc, .. } => !desc.is_empty(),
-                SettingRowKind::TextWithBrowse { desc, .. }
-                | SettingRowKind::DatePickerButton { desc, .. } => !desc.is_empty(),
-                _ => false,
+                SettingRowKind::Slider { desc, .. }
+                | SettingRowKind::TextWithBrowse { desc, .. }
+                | SettingRowKind::DatePickerButton { desc, .. } => desc.as_str(),
+                _ => "",
             };
+            let has_sub = !sub_text.is_empty();
+            // Estimate visual width (CJK glyphs ~2x Latin width) so 2-line wrapped descriptions
+            // never truncate with ellipsis or clip the card bottom border.
+            let sub_visual_units: usize = sub_text
+                .chars()
+                .map(|c| if c as u32 > 0x2E7F { 2 } else { 1 })
+                .sum();
             let row_h = match &kind {
                 SettingRowKind::Section(_) => 30.0,
                 SettingRowKind::PresetGrid { .. } => 104.0,
@@ -2721,7 +3548,15 @@ impl SettingsViewState {
                     let n = drives.len().max(1) as f32;
                     34.0 + n * 30.0 + 46.0
                 }
-                _ => if has_sub { 68.0 } else { 54.0 },
+                _ => {
+                    if sub_visual_units > 42 {
+                        82.0
+                    } else if has_sub {
+                        68.0
+                    } else {
+                        54.0
+                    }
+                }
             };
             let card_rect = theme::rect(content_l, y, content_r, y + row_h);
             let mut control_rect = theme::EMPTY_RECT;
@@ -2949,6 +3784,63 @@ impl SettingsViewState {
             .cloned()
             .unwrap_or_default();
 
+        // Keep any open dropdown dynamically locked to its anchor box during smooth scroll;
+        // auto-close if the anchor box scrolled out of the visible viewport.
+        if let Some(dd) = self.open_dropdown.as_mut() {
+            let mut found = false;
+            for row in &laid_out {
+                let row_id = match &row.kind {
+                    SettingRowKind::Dropdown { id, .. } | SettingRowKind::ComboInput { id, .. } => {
+                        Some(*id)
+                    }
+                    _ => None,
+                };
+                if row_id == Some(dd.id) {
+                    let mut anchor = row.control_rect;
+                    anchor.top -= self.scroll_current;
+                    anchor.bottom -= self.scroll_current;
+                    if anchor.bottom < content_viewport.top || anchor.top > content_viewport.bottom {
+                        found = false;
+                    } else {
+                        dd.anchor = anchor;
+                        dd.scroll_offset = dd.clamped_start();
+                        found = true;
+                    }
+                    break;
+                }
+            }
+            if !found {
+                self.open_dropdown = None;
+                self.dd_scroll_hovered = false;
+                self.dd_scroll_dragging = false;
+            }
+        }
+
+        // Keep any open color picker popover dynamically locked to its anchor box during smooth scroll;
+        // auto-close if the anchor box scrolled out of the visible viewport.
+        if let Some(cp) = self.open_color_picker.as_mut() {
+            let mut found = false;
+            for row in &laid_out {
+                if let SettingRowKind::TextInput { id, .. } = &row.kind {
+                    if *id == cp.id {
+                        let mut anchor = row.control_rect;
+                        anchor.top -= self.scroll_current;
+                        anchor.bottom -= self.scroll_current;
+                        if anchor.bottom < content_viewport.top || anchor.top > content_viewport.bottom {
+                            found = false;
+                        } else {
+                            cp.anchor = anchor;
+                            found = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !found {
+                self.open_color_picker = None;
+            }
+        }
+
         let snap = SettingsViewSnapshot {
             active_page: self.active_page,
             nav_titles,
@@ -2978,6 +3870,10 @@ impl SettingsViewState {
             editing_id: self.editing_id,
             scrubbing_id: self.active_scrub.as_ref().filter(|s| s.dragged).map(|s| s.id),
             open_dropdown: self.open_dropdown.clone(),
+            dd_scroll_hovered: self.dd_scroll_hovered,
+            dd_scroll_dragging: self.dd_scroll_dragging,
+            open_color_picker: self.open_color_picker.clone(),
+            capturing_shortcut: self.capturing_shortcut,
             toggle_anim: self.toggle_anim.clone(),
             saved_flash_t: self.saved_flash_t,
             status_text: self.status_text.clone(),
@@ -2988,17 +3884,50 @@ impl SettingsViewState {
 
     pub fn dropdown_popup_rect(&self, dd: &OpenDropdown) -> D2D_RECT_F {
         let item_h = 32.0f32;
-        let vis = dd.visible_count();
-        let pop_h = (vis as f32) * item_h + 8.0;
         let max_bot = self.last_snapshot.footer_rect.top - 6.0;
         let min_top = theme::K_FLUENT_TITLE_BAR_HEIGHT + 6.0;
+        let below_space = (max_bot - (dd.anchor.bottom + 4.0)).max(0.0);
+        let above_space = ((dd.anchor.top - 4.0) - min_top).max(0.0);
+        let best_space = below_space.max(above_space).max(item_h * 2.0 + 8.0);
+        let vis = dd.visible_count_for_height(best_space);
+        let pop_h = (vis as f32) * item_h + 8.0;
         let below_top = dd.anchor.bottom + 4.0;
         let pop_top = if below_top + pop_h <= max_bot {
             below_top
         } else {
             (dd.anchor.top - 4.0 - pop_h).max(min_top)
         };
-        theme::rect(dd.anchor.left, pop_top, dd.anchor.right, pop_top + pop_h)
+        let pop_w = dd.desired_width();
+        let pop_r = dd.anchor.right;
+        let min_l = self.last_snapshot.content_viewport.left + 8.0;
+        let pop_l = (pop_r - pop_w).max(min_l);
+        theme::rect(pop_l, pop_top, pop_r, pop_top + pop_h)
+    }
+
+    /// Returns `(visible_count, track_rect, thumb_rect)` when the dropdown has more options than fit.
+    pub fn dropdown_scrollbar_rects(
+        &self,
+        dd: &OpenDropdown,
+    ) -> Option<(usize, D2D_RECT_F, D2D_RECT_F)> {
+        let pop_rc = self.dropdown_popup_rect(dd);
+        let item_h = 32.0f32;
+        let vis = (((theme::height(pop_rc) - 8.0) / item_h).round() as usize)
+            .clamp(1, dd.options.len().max(1));
+        if dd.options.len() <= vis {
+            return None;
+        }
+        let track_top = pop_rc.top + 6.0;
+        let track_bot = (pop_rc.bottom - 6.0).max(track_top + 16.0);
+        let track_h = (track_bot - track_top).max(16.0);
+        let total = dd.options.len().max(1) as f32;
+        let thumb_h = ((vis as f32 / total) * track_h).clamp(24.0, track_h);
+        let max_off = dd.options.len().saturating_sub(vis).max(1) as f32;
+        let start = dd.scroll_offset.min(dd.options.len().saturating_sub(vis));
+        let ratio = (start as f32 / max_off).clamp(0.0, 1.0);
+        let thumb_y = track_top + ratio * (track_h - thumb_h);
+        let track_rc = theme::rect(pop_rc.right - 14.0, track_top, pop_rc.right - 2.0, track_bot);
+        let thumb_rc = theme::rect(pop_rc.right - 10.0, thumb_y, pop_rc.right - 4.0, thumb_y + thumb_h);
+        Some((vis, track_rc, thumb_rc))
     }
 
     pub fn focusable_ids(&self) -> Vec<SettingId> {
@@ -3167,6 +4096,11 @@ impl SettingsViewState {
             SettingId::FontSizePt => Some((11, 20, 1)),
             SettingId::LanPort => Some((1024, 65000, 1)),
             SettingId::LanShareCodePort => Some((1024, 65000, 1)),
+            SettingId::RemoteDefaultTimeout => Some((5, 600, 5)),
+            SettingId::RemoteRetryCount => Some((0, 10, 1)),
+            SettingId::RemoteKeepaliveSecs => Some((5, 300, 5)),
+            SettingId::RemoteBufferKb => Some((64, 4096, 64)),
+            SettingId::RemoteMaxConcurrent => Some((1, 16, 1)),
             _ => None,
         }
     }
@@ -3206,6 +4140,11 @@ impl SettingsViewState {
             }
             SettingId::LanPort => settings.lan_tcp_port = clamped as u16,
             SettingId::LanShareCodePort => settings.lan_share_code_port = clamped as u16,
+            SettingId::RemoteDefaultTimeout => settings.remote_default_timeout_secs = clamped as u32,
+            SettingId::RemoteRetryCount => settings.remote_retry_count = clamped as u32,
+            SettingId::RemoteKeepaliveSecs => settings.remote_keepalive_secs = clamped as u32,
+            SettingId::RemoteBufferKb => settings.remote_buffer_size_kb = clamped as u32,
+            SettingId::RemoteMaxConcurrent => settings.remote_max_concurrent = clamped as u32,
             _ => return SettingsAction::None,
         }
         self.saved_flash_t = 1.0;
@@ -3249,6 +4188,29 @@ impl SettingsViewState {
         settings: &mut Settings,
         reduced_motion: bool,
     ) -> SettingsAction {
+        // Interactive dropdown popup scrollbar (click track or drag thumb without closing menu)
+        if let Some(dd) = self.open_dropdown.clone() {
+            if let Some((vis, track_rc, thumb_rc)) = self.dropdown_scrollbar_rects(&dd) {
+                if theme::contains(track_rc, dip_x, dip_y) {
+                    self.dd_scroll_dragging = true;
+                    self.dd_scroll_hovered = true;
+                    let thumb_h = theme::height(thumb_rc).max(24.0);
+                    let max_off = dd.options.len().saturating_sub(vis);
+                    if theme::contains(thumb_rc, dip_x, dip_y) {
+                        self.dd_scroll_drag_offset = dip_y - thumb_rc.top;
+                    } else {
+                        self.dd_scroll_drag_offset = thumb_h * 0.5;
+                        let travel = (theme::height(track_rc) - thumb_h).max(1.0);
+                        let frac = ((dip_y - track_rc.top - self.dd_scroll_drag_offset) / travel)
+                            .clamp(0.0, 1.0);
+                        if let Some(live_dd) = self.open_dropdown.as_mut() {
+                            live_dd.scroll_offset = (frac * max_off as f32).round() as usize;
+                        }
+                    }
+                    return SettingsAction::None;
+                }
+            }
+        }
         // Scrollbar thumb / track drag support (matches Main UI)
         if self.open_dropdown.is_none()
             && self.scroll_max > 1.0
@@ -3356,6 +4318,25 @@ impl SettingsViewState {
         dip_y: f32,
         settings: &mut Settings,
     ) -> (bool, SettingsAction) {
+        if self.dd_scroll_dragging {
+            if let Some(dd) = self.open_dropdown.clone() {
+                if let Some((vis, track_rc, thumb_rc)) = self.dropdown_scrollbar_rects(&dd) {
+                    let thumb_h = theme::height(thumb_rc).max(24.0);
+                    let travel = (theme::height(track_rc) - thumb_h).max(1.0);
+                    let max_off = dd.options.len().saturating_sub(vis);
+                    let frac = ((dip_y - track_rc.top - self.dd_scroll_drag_offset) / travel)
+                        .clamp(0.0, 1.0);
+                    let next_off = (frac * max_off as f32).round() as usize;
+                    if let Some(live_dd) = self.open_dropdown.as_mut() {
+                        if live_dd.scroll_offset != next_off {
+                            live_dd.scroll_offset = next_off;
+                            return (true, SettingsAction::None);
+                        }
+                    }
+                }
+            }
+            return (false, SettingsAction::None);
+        }
         if let Some(id) = self.active_slider {
             if let Some(row) = self
                 .last_snapshot
@@ -3416,6 +4397,10 @@ impl SettingsViewState {
                 language_changed: false,
                 theme_changed: false,
             };
+        }
+        if self.dd_scroll_dragging {
+            self.dd_scroll_dragging = false;
+            return SettingsAction::None;
         }
         if self.scrollbar_dragging {
             self.scrollbar_dragging = false;
@@ -3550,11 +4535,20 @@ impl SettingsViewState {
         if let Some(mut dd) = self.open_dropdown.clone() {
             let len = dd.options.len();
             if len > 0 {
-                let cur = dd.hovered_opt.unwrap_or(dd.selected) as isize;
-                let delta: isize = if steps > 0 { -1 } else { 1 };
-                let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-                dd.hovered_opt = Some(next);
-                dd.ensure_opt_visible(next);
+                let pop_rc = self.dropdown_popup_rect(&dd);
+                let vis = (((theme::height(pop_rc) - 8.0) / 32.0).round() as usize).clamp(1, len);
+                let max_off = len.saturating_sub(vis);
+                if max_off > 0 {
+                    // Scroll list directly by 2 rows per wheel notch (or 1 on small steps)
+                    let step_rows: isize = if steps > 0 { -2 } else { 2 };
+                    let next_off = (dd.scroll_offset as isize + step_rows).clamp(0, max_off as isize) as usize;
+                    dd.scroll_offset = next_off;
+                } else {
+                    let cur = dd.hovered_opt.unwrap_or(dd.selected) as isize;
+                    let delta: isize = if steps > 0 { -1 } else { 1 };
+                    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+                    dd.hovered_opt = Some(next);
+                }
                 self.open_dropdown = Some(dd);
             }
             return true;
@@ -3567,14 +4561,79 @@ impl SettingsViewState {
         let prev_id = self.hovered_id;
         let prev_nav = self.hovered_nav;
         let prev_opt = self.open_dropdown.as_ref().and_then(|d| d.hovered_opt);
+        let prev_dd_sb = self.dd_scroll_hovered;
+
+        if let Some(cp_copy) = self.open_color_picker.clone() {
+            let pop_rc = Self::color_picker_popup_rect(&cp_copy, self.last_snapshot.footer_rect.top);
+            let sw = 28.0f32;
+            let gap = 6.0f32;
+            let gx = pop_rc.left + 10.0;
+            let gy = pop_rc.top + 10.0;
+            let mut hov_sw = None;
+            for i in 0..COLOR_PICKER_SWATCHES.len() {
+                let col = (i % 6) as f32;
+                let row = (i / 6) as f32;
+                let sr = theme::rect(
+                    gx + col * (sw + gap),
+                    gy + row * (sw + gap),
+                    gx + col * (sw + gap) + sw,
+                    gy + row * (sw + gap) + sw,
+                );
+                if theme::contains(sr, dip_x, dip_y) {
+                    hov_sw = Some(i);
+                    break;
+                }
+            }
+            let btn_y = gy + 2.0 * (sw + gap) + 4.0;
+            let btn_h = 28.0f32;
+            let clear_w = 64.0f32;
+            let more_rc = theme::rect(
+                pop_rc.left + 10.0,
+                btn_y,
+                pop_rc.right - 10.0 - clear_w - 6.0,
+                btn_y + btn_h,
+            );
+            let clear_rc = theme::rect(
+                pop_rc.right - 10.0 - clear_w,
+                btn_y,
+                pop_rc.right - 10.0,
+                btn_y + btn_h,
+            );
+            let hov_more = theme::contains(more_rc, dip_x, dip_y);
+            let hov_clear = theme::contains(clear_rc, dip_x, dip_y);
+            let changed = cp_copy.hovered_swatch != hov_sw
+                || cp_copy.hovered_more != hov_more
+                || cp_copy.hovered_clear != hov_clear;
+            if let Some(cp) = self.open_color_picker.as_mut() {
+                cp.hovered_swatch = hov_sw;
+                cp.hovered_more = hov_more;
+                cp.hovered_clear = hov_clear;
+            }
+            return changed;
+        }
 
         if let Some(dd_copy) = self.open_dropdown.clone() {
             let pop_rc = self.dropdown_popup_rect(&dd_copy);
+            let sb = self.dropdown_scrollbar_rects(&dd_copy);
+            self.dd_scroll_hovered = sb
+                .as_ref()
+                .map(|(_, tr, _)| theme::contains(*tr, dip_x, dip_y))
+                .unwrap_or(false);
             let item_h = 32.0f32;
-            let next_opt = if theme::contains(pop_rc, dip_x, dip_y) {
+            let vis = sb
+                .as_ref()
+                .map(|(v, _, _)| *v)
+                .unwrap_or_else(|| dd_copy.visible_count());
+            let start = dd_copy.scroll_offset.min(dd_copy.options.len().saturating_sub(vis));
+            let content_right = if sb.is_some() { pop_rc.right - 14.0 } else { pop_rc.right };
+            let next_opt = if theme::contains(
+                theme::rect(pop_rc.left, pop_rc.top, content_right, pop_rc.bottom),
+                dip_x,
+                dip_y,
+            ) {
                 let slot = ((dip_y - pop_rc.top - 4.0) / item_h).floor() as isize;
-                let idx = dd_copy.scroll_offset as isize + slot;
-                if slot >= 0 && (slot as usize) < dd_copy.visible_count() && idx >= 0 && (idx as usize) < dd_copy.options.len() {
+                let idx = start as isize + slot;
+                if slot >= 0 && (slot as usize) < vis && idx >= 0 && (idx as usize) < dd_copy.options.len() {
                     Some(idx as usize)
                 } else {
                     None
@@ -3585,8 +4644,9 @@ impl SettingsViewState {
             if let Some(dd) = self.open_dropdown.as_mut() {
                 dd.hovered_opt = next_opt;
             }
-            return next_opt != prev_opt;
+            return next_opt != prev_opt || self.dd_scroll_hovered != prev_dd_sb;
         }
+        self.dd_scroll_hovered = false;
 
         self.hovered_id = None;
         self.hovered_nav = None;
@@ -3715,6 +4775,48 @@ impl SettingsViewState {
         self.hovered_id != prev_id || self.hovered_nav != prev_nav
     }
 
+    /// Computes the viewport rectangle for the custom color swatch popover (auto-flips above
+    /// the anchor when near the footer).
+    pub fn color_picker_popup_rect(cp: &OpenColorPicker, footer_top: f32) -> D2D_RECT_F {
+        let pop_w = 218.0f32.max(cp.anchor.right - cp.anchor.left);
+        let pop_h = 114.0f32;
+        let max_bot = (footer_top - 6.0).max(200.0);
+        let min_top = theme::K_FLUENT_TITLE_BAR_HEIGHT + 6.0;
+        let below_top = cp.anchor.bottom + 4.0;
+        let top = if below_top + pop_h <= max_bot {
+            below_top
+        } else {
+            (cp.anchor.top - 4.0 - pop_h).max(min_top)
+        };
+        let left = (cp.anchor.right - pop_w).max(16.0);
+        theme::rect(left, top, left + pop_w, top + pop_h)
+    }
+
+    /// Handles a Win32 `WM_KEYDOWN` while a `Shortcut*` row is in key-chord capture mode.
+    /// Returns `Some(SettingsAction)` if the key was consumed (`Esc` cancels; valid chord commits).
+    pub fn handle_shortcut_key(
+        &mut self,
+        vk: u32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        settings: &mut Settings,
+    ) -> Option<SettingsAction> {
+        let id = self.capturing_shortcut?;
+        // Esc cancels capture without changing the saved shortcut.
+        if vk == 0x1B {
+            self.capturing_shortcut = None;
+            return Some(SettingsAction::None);
+        }
+        // Ignore bare modifier presses while waiting for the primary key.
+        let Some(chord) = format_shortcut_chord(vk, ctrl, shift, alt) else {
+            return Some(SettingsAction::None);
+        };
+        self.capturing_shortcut = None;
+        self.editing_id = Some(id);
+        Some(self.commit_inline_edit(&chord, settings))
+    }
+
     pub fn on_click(
         &mut self,
         dip_x: f32,
@@ -3724,14 +4826,77 @@ impl SettingsViewState {
     ) -> SettingsAction {
         self.focus_visible = false;
 
+        if let Some(cp) = self.open_color_picker.clone() {
+            let pop_rc = Self::color_picker_popup_rect(&cp, self.last_snapshot.footer_rect.top);
+            self.open_color_picker = None;
+            if theme::contains(pop_rc, dip_x, dip_y) {
+                // 2x6 swatch grid at top of popover
+                let sw = 28.0f32;
+                let gap = 6.0f32;
+                let gx = pop_rc.left + 10.0;
+                let gy = pop_rc.top + 10.0;
+                for (i, hex) in COLOR_PICKER_SWATCHES.iter().enumerate() {
+                    let col = (i % 6) as f32;
+                    let row = (i / 6) as f32;
+                    let sr = theme::rect(
+                        gx + col * (sw + gap),
+                        gy + row * (sw + gap),
+                        gx + col * (sw + gap) + sw,
+                        gy + row * (sw + gap) + sw,
+                    );
+                    if theme::contains(sr, dip_x, dip_y) {
+                        self.editing_id = Some(cp.id);
+                        return self.commit_inline_edit(hex, settings);
+                    }
+                }
+                // Bottom action row: More Colors... (left) | Clear (right)
+                let btn_y = gy + 2.0 * (sw + gap) + 4.0;
+                let btn_h = 28.0f32;
+                let clear_w = 64.0f32;
+                let more_rc = theme::rect(
+                    pop_rc.left + 10.0,
+                    btn_y,
+                    pop_rc.right - 10.0 - clear_w - 6.0,
+                    btn_y + btn_h,
+                );
+                let clear_rc = theme::rect(
+                    pop_rc.right - 10.0 - clear_w,
+                    btn_y,
+                    pop_rc.right - 10.0,
+                    btn_y + btn_h,
+                );
+                if theme::contains(more_rc, dip_x, dip_y) {
+                    return SettingsAction::OpenNativeColorPicker {
+                        id: cp.id,
+                        initial_hex: cp.current_hex,
+                    };
+                }
+                if theme::contains(clear_rc, dip_x, dip_y) {
+                    self.editing_id = Some(cp.id);
+                    return self.commit_inline_edit("", settings);
+                }
+            }
+            return SettingsAction::None;
+        }
+
+        self.capturing_shortcut = None;
+
         if let Some(dd) = self.open_dropdown.clone() {
             let pop_rc = self.dropdown_popup_rect(&dd);
+            let sb = self.dropdown_scrollbar_rects(&dd);
+            let vis = sb
+                .as_ref()
+                .map(|(v, _, _)| *v)
+                .unwrap_or_else(|| dd.visible_count());
             let item_h = 32.0f32;
+            let start = dd.scroll_offset.min(dd.options.len().saturating_sub(vis));
             self.open_dropdown = None;
+            self.dd_scroll_hovered = false;
+            self.dd_scroll_dragging = false;
             if theme::contains(pop_rc, dip_x, dip_y) {
                 let slot = ((dip_y - pop_rc.top - 4.0) / item_h).floor() as isize;
-                let idx = dd.scroll_offset as isize + slot;
-                if slot >= 0 && (slot as usize) < dd.visible_count() && idx >= 0 && (idx as usize) < dd.options.len() {
+                let idx = start as isize + slot;
+                if slot >= 0 && (slot as usize) < vis && idx >= 0 && (idx as usize) < dd.options.len() {
                     return self.apply_dropdown_choice(dd.id, idx as usize, settings);
                 }
             }
@@ -3789,6 +4954,8 @@ impl SettingsViewState {
                             let mut anchor = row.control_rect;
                             anchor.top -= self.scroll_current;
                             anchor.bottom -= self.scroll_current;
+                            let vis = options.len().clamp(1, OpenDropdown::MAX_VISIBLE);
+                            let max_off = options.len().saturating_sub(vis);
                             self.open_dropdown = Some(OpenDropdown {
                                 id,
                                 anchor,
@@ -3796,7 +4963,8 @@ impl SettingsViewState {
                                 selected,
                                 hovered_opt: Some(selected),
                                 scroll_offset: selected
-                                    .saturating_sub(OpenDropdown::MAX_VISIBLE / 2),
+                                    .saturating_sub(OpenDropdown::MAX_VISIBLE / 2)
+                                    .min(max_off),
                             });
                             return SettingsAction::EndInlineEdit;
                         }
@@ -3812,19 +4980,45 @@ impl SettingsViewState {
                                 || theme::contains(row.card_rect, dip_x, y_content))
                         {
                             self.focused_id = Some(id);
-                            self.editing_id = Some(id);
+                            if id.is_shortcut() {
+                                self.editing_id = None;
+                                self.capturing_shortcut = Some(id);
+                                return SettingsAction::EndInlineEdit;
+                            }
                             let r = row.control_rect;
+                            if id.is_color_hex() && (dip_x <= r.left + 34.0 || dip_x >= r.right - 34.0) {
+                                self.editing_id = None;
+                                self.open_dropdown = None;
+                                let anchor = theme::rect(
+                                    r.left,
+                                    r.top - self.scroll_current,
+                                    r.right,
+                                    r.bottom - self.scroll_current,
+                                );
+                                self.open_color_picker = Some(OpenColorPicker {
+                                    id,
+                                    anchor,
+                                    current_hex: value,
+                                    hovered_swatch: None,
+                                    hovered_more: false,
+                                    hovered_clear: false,
+                                });
+                                return SettingsAction::EndInlineEdit;
+                            }
+                            self.editing_id = Some(id);
                             let initial_text = if value == tf("settings.filter.date_unset") {
                                 String::new()
                             } else {
                                 value
                             };
+                            let left_pad = if id.is_color_hex() { 34.0 } else { 4.0 };
+                            let right_pad = if id.is_color_hex() { 34.0 } else { 4.0 };
                             return SettingsAction::StartInlineEdit {
                                 id,
                                 rect_dip: [
-                                    r.left + 4.0,
+                                    r.left + left_pad,
                                     r.top - self.scroll_current + 4.0,
-                                    r.right - 4.0,
+                                    r.right - right_pad,
                                     r.bottom - self.scroll_current - 4.0,
                                 ],
                                 initial_text,
@@ -4005,8 +5199,10 @@ impl SettingsViewState {
         let trimmed = text.trim();
         if let Some((min_v, max_v, _)) = Self::numeric_bounds(id) {
             let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let parsed = digits.parse::<i64>().unwrap_or(max_v).clamp(min_v, max_v);
-            return self.apply_numeric_value(id, parsed, settings);
+            if let Ok(parsed) = digits.parse::<i64>() {
+                return self.apply_numeric_value(id, parsed.clamp(min_v, max_v), settings);
+            }
+            return SettingsAction::None;
         }
         let mut theme_changed = false;
         match id {
@@ -4025,6 +5221,47 @@ impl SettingsViewState {
             SettingId::WebhookUrl => settings.webhook_url = trimmed.to_owned(),
             SettingId::LogPath => settings.log_path = trimmed.to_owned(),
             SettingId::BackgroundImage => settings.background_image = trimmed.to_owned(),
+            SettingId::CustomCanvasColor
+            | SettingId::CustomSurfaceColor
+            | SettingId::CustomSidebarColor
+            | SettingId::CustomAccentHex => {
+                // Snapshot the previously active preset's 4 colors before switching to Custom
+                // so changing 1 color preserves the other 3 colors seamlessly.
+                let is_dark = !settings.theme_mode.eq_ignore_ascii_case("light");
+                let base = theme::preset_theme_colors(&settings.color_theme_preset, is_dark);
+                if settings.color_theme_preset != "custom" {
+                    if theme::parse_hex_rgb(&settings.custom_canvas_color).is_none() {
+                        settings.custom_canvas_color = theme::rgb_to_hex(base.canvas);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_surface_color).is_none() {
+                        settings.custom_surface_color = theme::rgb_to_hex(base.surface);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_sidebar_color).is_none() {
+                        settings.custom_sidebar_color = theme::rgb_to_hex(base.sidebar);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_accent_hex).is_none() {
+                        let acc_rgb = theme::parse_hex_rgb(&settings.accent_color)
+                            .unwrap_or(base.accent);
+                        settings.custom_accent_hex = theme::rgb_to_hex(acc_rgb);
+                    }
+                }
+                let normalized = if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    trimmed.to_ascii_uppercase()
+                };
+                match id {
+                    SettingId::CustomCanvasColor => settings.custom_canvas_color = normalized,
+                    SettingId::CustomSurfaceColor => settings.custom_surface_color = normalized,
+                    SettingId::CustomSidebarColor => settings.custom_sidebar_color = normalized,
+                    SettingId::CustomAccentHex => settings.custom_accent_hex = normalized,
+                    _ => {}
+                }
+                if theme::parse_hex_rgb(trimmed).is_some() {
+                    settings.color_theme_preset = "custom".to_owned();
+                }
+                theme_changed = true;
+            }
             SettingId::UpdateFeedUrl => settings.update_feed_url = trimmed.to_owned(),
             SettingId::ParallelDrives => settings.parallel_drives = trimmed.to_ascii_uppercase(),
             SettingId::DriveGroups => settings.drive_groups = trimmed.to_ascii_uppercase(),
@@ -4070,6 +5307,7 @@ impl SettingsViewState {
                     .map(|i| (i + 1) % dd.options.len().max(1))
                     .unwrap_or(0);
                 dd.hovered_opt = Some(next);
+                dd.ensure_opt_visible(next);
                 self.open_dropdown = Some(dd);
                 return SettingsAction::None;
             }
@@ -4080,6 +5318,7 @@ impl SettingsViewState {
                     .map(|i| (i + len - 1) % len)
                     .unwrap_or(len - 1);
                 dd.hovered_opt = Some(next);
+                dd.ensure_opt_visible(next);
                 self.open_dropdown = Some(dd);
                 return SettingsAction::None;
             }
@@ -4267,6 +5506,17 @@ impl SettingsViewState {
                         };
                         return self.apply_dropdown_choice(id, next, settings);
                     }
+                    SettingRowKind::Slider { id, value, .. } if id == fid => {
+                        let step = if shift { 0.10 } else { 0.05 };
+                        let next = if vk == VK_RIGHT.0 {
+                            (value + step).clamp(0.0, 1.0)
+                        } else {
+                            (value - step).clamp(0.0, 1.0)
+                        };
+                        apply_slider_setting(id, next, settings);
+                        self.saved_flash_t = 1.0;
+                        return SettingsAction::SetGlassStrength(next);
+                    }
                     _ => {}
                 }
             }
@@ -4416,6 +5666,10 @@ impl SettingsViewState {
                 }
             }
             SettingId::LogVerbosity => settings.log_verbosity = (choice as i32).clamp(0, 2),
+            SettingId::CloudPolicy => {
+                use crate::core::types::CloudPlaceholderPolicy::*;
+                settings.cloud_placeholder_policy = match choice { 1 => Skip, 2 => Fail, _ => Hydrate };
+            }
             SettingId::HddMode => {
                 settings.hdd_mode = match choice {
                     1 => "same_hdd",
@@ -4470,6 +5724,7 @@ impl SettingsViewState {
                     _ => "system",
                 }
                 .to_owned();
+                settings.custom_accent_hex.clear();
                 theme_changed = true;
             }
             SettingId::WanTransportPref => {
@@ -4502,11 +5757,256 @@ impl SettingsViewState {
                     }
                 }
             }
+            SettingId::BackgroundSource => {
+                match choice {
+                    1 => {
+                        settings.background_source = "supercopy_girl".to_owned();
+                        settings.background_image =
+                            crate::ui::background::PRESET_SUPERCOPY_GIRL.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    2 => {
+                        settings.background_source = "supercopy_girl_cyber".to_owned();
+                        settings.background_image =
+                            crate::ui::background::PRESET_SUPERCOPY_GIRL_CYBER.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    3 => {
+                        settings.background_source = "supercopy_girl_live".to_owned();
+                        settings.background_image =
+                            crate::ui::background::PRESET_SUPERCOPY_GIRL_LIVE.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    4 => {
+                        settings.background_source = "puppet_sakura".to_owned();
+                        settings.background_image =
+                            crate::ui::puppet::PRESET_PUPPET_SAKURA.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    5 => {
+                        settings.background_source = "puppet_aqua".to_owned();
+                        settings.background_image =
+                            crate::ui::puppet::PRESET_PUPPET_AQUA.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    6 => {
+                        settings.background_source = "puppet_violet".to_owned();
+                        settings.background_image =
+                            crate::ui::puppet::PRESET_PUPPET_VIOLET.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    7 => {
+                        settings.background_source = "puppet_ember".to_owned();
+                        settings.background_image =
+                            crate::ui::puppet::PRESET_PUPPET_EMBER.to_owned();
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    8 => {
+                        settings.background_source = "live2d_custom".to_owned();
+                        if settings.background_image.starts_with("preset:")
+                            || settings.background_image.starts_with("http://")
+                            || settings.background_image.starts_with("https://")
+                        {
+                            settings.background_image.clear();
+                        }
+                        if settings.backdrop_material != "solid" {
+                            settings.window_glass = true;
+                            settings.backdrop_material = "liquid_glass".to_owned();
+                        }
+                    }
+                    9 => {
+                        settings.background_source = "local".to_owned();
+                        if settings.background_image.starts_with("preset:")
+                            || settings.background_image.starts_with("http://")
+                            || settings.background_image.starts_with("https://")
+                        {
+                            settings.background_image.clear();
+                        }
+                    }
+                    10 => {
+                        settings.background_source = "url".to_owned();
+                        if !settings.background_image.starts_with("http://")
+                            && !settings.background_image.starts_with("https://")
+                        {
+                            settings.background_image.clear();
+                        }
+                    }
+                    _ => {
+                        settings.background_source = "none".to_owned();
+                        settings.background_image.clear();
+                    }
+                }
+                theme_changed = true;
+            }
+            SettingId::ColorThemePreset => {
+                let next_preset = match choice {
+                    1 => "nord",
+                    2 => "dracula",
+                    3 => "catppuccin",
+                    4 => "tokyo_night",
+                    5 => "rose_pine",
+                    6 => "forest",
+                    7 => "ocean",
+                    8 => "midnight_oled",
+                    9 => "solarized",
+                    10 => "custom",
+                    _ => "default",
+                };
+                if next_preset == "custom" {
+                    let is_dark = !settings.theme_mode.eq_ignore_ascii_case("light");
+                    let base = theme::preset_theme_colors(&settings.color_theme_preset, is_dark);
+                    if theme::parse_hex_rgb(&settings.custom_canvas_color).is_none() {
+                        settings.custom_canvas_color = theme::rgb_to_hex(base.canvas);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_surface_color).is_none() {
+                        settings.custom_surface_color = theme::rgb_to_hex(base.surface);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_sidebar_color).is_none() {
+                        settings.custom_sidebar_color = theme::rgb_to_hex(base.sidebar);
+                    }
+                    if theme::parse_hex_rgb(&settings.custom_accent_hex).is_none() {
+                        settings.custom_accent_hex = theme::rgb_to_hex(base.accent);
+                    }
+                } else {
+                    // Selecting a built-in theme replaces all 4 custom overrides cleanly.
+                    settings.custom_canvas_color.clear();
+                    settings.custom_surface_color.clear();
+                    settings.custom_sidebar_color.clear();
+                    settings.custom_accent_hex.clear();
+                }
+                settings.color_theme_preset = next_preset.to_owned();
+                theme_changed = true;
+            }
+            SettingId::RemoteIpVersion => {
+                settings.remote_ip_version = (choice as u8).min(2);
+            }
+            SettingId::RemoteMinTls => {
+                settings.remote_min_tls_version = (choice as u8).min(3);
+            }
+            SettingId::RemoteMaxTls => {
+                settings.remote_max_tls_version = (choice as u8).min(1);
+            }
+            SettingId::RemoteHostKeyPolicy => {
+                settings.remote_host_key_policy = (choice as u8).min(2);
+            }
+            SettingId::RemoteTransferMode => {
+                settings.remote_transfer_mode = (choice as u8).min(1);
+            }
+            SettingId::ProgressBarStyle => {
+                settings.progress_bar_style = match choice {
+                    0 => "solid",
+                    2 => "rainbow",
+                    _ => "gradient",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::SparklineColorScheme => {
+                settings.sparkline_color_scheme = match choice {
+                    1 => "cyan",
+                    2 => "emerald",
+                    3 => "amber",
+                    _ => "accent",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::CardCornerRadius => {
+                settings.card_corner_radius = [4, 8, 12, 16].get(choice).copied().unwrap_or(8);
+                theme_changed = true;
+            }
+            SettingId::ButtonCornerRadius => {
+                settings.button_corner_radius = [4, 6, 10, 16].get(choice).copied().unwrap_or(6);
+                theme_changed = true;
+            }
+            SettingId::CardBorderWidth => {
+                settings.card_border_width = (choice as u32).min(2);
+                theme_changed = true;
+            }
+            SettingId::ShadowDepth => {
+                settings.shadow_depth = match choice {
+                    0 => "none",
+                    2 => "deep",
+                    _ => "soft",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::UiDensity => {
+                settings.ui_density = match choice {
+                    0 => "compact",
+                    2 => "spacious",
+                    _ => "comfortable",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::SidebarWidthMode => {
+                settings.sidebar_width_mode = match choice {
+                    0 => "slim",
+                    2 => "wide",
+                    _ => "normal",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::SidebarIndicatorStyle => {
+                settings.sidebar_indicator_style = match choice {
+                    1 => "full_row",
+                    2 => "underline",
+                    _ => "pill",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::ProgressBarHeight => {
+                settings.progress_bar_height = [4, 8, 12].get(choice).copied().unwrap_or(8);
+                theme_changed = true;
+            }
+            SettingId::AnimationSpeed => {
+                settings.animation_speed = match choice {
+                    0 => "0.5x",
+                    2 => "1.5x",
+                    3 => "2.0x",
+                    _ => "1.0x",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
+            SettingId::HeadingFontWeight => {
+                settings.heading_font_weight = match choice {
+                    0 => "regular",
+                    2 => "bold",
+                    _ => "semibold",
+                }
+                .to_owned();
+                theme_changed = true;
+            }
             SettingId::LanTransportMode => {
                 settings.lan_transport_mode = match choice {
-                    1 => "auto",
-                    2 => "udp",
-                    3 => "tcp",
+                    1 => "udp",
+                    2 => "tcp",
                     _ => "duplex",
                 }
                 .to_owned();
@@ -4848,6 +6348,9 @@ impl SettingsViewState {
             SettingId::CloseToTray => settings.close_to_tray = !settings.close_to_tray,
             SettingId::ShowNotifications => settings.show_notifications = !settings.show_notifications,
             SettingId::PlaySounds => settings.play_sounds = !settings.play_sounds,
+            SettingId::BalloonNotify => {
+                settings.balloon_notify_finish_minimized = !settings.balloon_notify_finish_minimized
+            }
             SettingId::ConfirmMove => settings.confirm_on_move = !settings.confirm_on_move,
             SettingId::ConfirmSyncDelete => settings.confirm_on_sync_delete = !settings.confirm_on_sync_delete,
             SettingId::SerialMove => settings.serial_move = !settings.serial_move,
@@ -4880,6 +6383,7 @@ impl SettingsViewState {
             SettingId::NonStop => settings.non_stop = !settings.non_stop,
             SettingId::EstimateMode => settings.estimate_mode = !settings.estimate_mode,
             SettingId::DefenderBypass => settings.defender_bypass = !settings.defender_bypass,
+            SettingId::EnhancedMedia => settings.enhanced_media = !settings.enhanced_media,
             SettingId::LargeFetch => settings.large_fetch = !settings.large_fetch,
             SettingId::AutoCheckUpdates => settings.check_for_updates = !settings.check_for_updates,
             SettingId::WindowGlass => settings.window_glass = !settings.window_glass,
@@ -4896,25 +6400,50 @@ impl SettingsViewState {
                 settings.glass_freeze_unfocused = true;
                 theme_changed = true;
             }
-            SettingId::BackgroundPresetGirl => {
-                settings.background_image =
-                    crate::ui::background::PRESET_SUPERCOPY_GIRL.to_owned();
-                settings.window_glass = true;
-                if settings.backdrop_material == "solid" {
-                    settings.backdrop_material = "liquid_glass".to_owned();
-                }
-                theme_changed = true;
-            }
             SettingId::LanUdpFallbackTcp => settings.lan_udp_fallback_tcp = !settings.lan_udp_fallback_tcp,
             SettingId::LanEnabled => settings.lan_multicast_enable = !settings.lan_multicast_enable,
             SettingId::LanFilterVirtualNic => settings.lan_filter_virtual_nic = !settings.lan_filter_virtual_nic,
             SettingId::LanRequirePin => settings.lan_require_pin = !settings.lan_require_pin,
             SettingId::LanAutoAcceptTrusted => settings.lan_auto_accept_trusted = !settings.lan_auto_accept_trusted,
+            SettingId::LanDedupeFiles => settings.lan_dedupe_files = !settings.lan_dedupe_files,
+            SettingId::LanPackFoldersZip => settings.lan_pack_folders_zip = !settings.lan_pack_folders_zip,
+            SettingId::LanExtractArchives => settings.lan_extract_archives = !settings.lan_extract_archives,
             SettingId::LanSha256Verify => settings.lan_sha256_verify = !settings.lan_sha256_verify,
             SettingId::LanResumeScpart => settings.lan_resume_scpart = !settings.lan_resume_scpart,
             SettingId::LanPreallocateFile => settings.lan_preallocate_file = !settings.lan_preallocate_file,
             SettingId::LanPreventSleep => settings.lan_prevent_sleep = !settings.lan_prevent_sleep,
             SettingId::LanFirewallCheck => settings.lan_auto_firewall = !settings.lan_auto_firewall,
+            SettingId::ListZebraStriping => {
+                settings.list_zebra_striping = !settings.list_zebra_striping;
+                theme_changed = true;
+            }
+            SettingId::ProgressShimmer => {
+                settings.progress_shimmer = !settings.progress_shimmer;
+                theme_changed = true;
+            }
+            SettingId::ResetCustomColors => {
+                settings.color_theme_preset = "default".to_owned();
+                settings.custom_canvas_color.clear();
+                settings.custom_surface_color.clear();
+                settings.custom_sidebar_color.clear();
+                settings.custom_accent_hex.clear();
+                theme_changed = true;
+            }
+            SettingId::RemoteKeepaliveEnabled => {
+                settings.remote_keepalive_enabled = !settings.remote_keepalive_enabled;
+            }
+            SettingId::RemoteReuseTls => {
+                settings.remote_reuse_tls_session = !settings.remote_reuse_tls_session;
+            }
+            SettingId::RemoteUseUserKnownHosts => {
+                settings.remote_use_user_known_hosts = !settings.remote_use_user_known_hosts;
+            }
+            SettingId::RemoteFtpPassive => {
+                settings.remote_ftp_passive = !settings.remote_ftp_passive;
+            }
+            SettingId::RemoteCacheDir => {
+                settings.remote_cache_directory = !settings.remote_cache_directory;
+            }
             _ => return SettingsAction::None,
         }
         self.saved_flash_t = 1.0;
@@ -5218,5 +6747,124 @@ mod tests {
         assert_eq!(curated[0], "Segoe UI");
         assert_eq!(curated[1], "Microsoft JhengHei UI");
         assert!(!curated.iter().any(|f| f.contains("Wingdings") || f.contains("Webdings") || f.starts_with('@')));
+    }
+
+    #[test]
+    fn shortcut_chord_capture_formats_and_cancels() {
+        assert_eq!(format_shortcut_chord(0x11, true, false, false), None); // bare Ctrl ignored
+        assert_eq!(format_shortcut_chord('N' as u32, false, false, false), None); // bare letter ignored
+        assert_eq!(
+            format_shortcut_chord('N' as u32, true, true, false),
+            Some("Ctrl+Shift+N".to_owned())
+        );
+        assert_eq!(
+            format_shortcut_chord(0x74, false, false, false),
+            Some("F5".to_owned())
+        );
+
+        let mut view = SettingsViewState::default();
+        let mut s = Settings::default();
+        view.capturing_shortcut = Some(SettingId::ShortcutNewTransfer);
+        let act = view.handle_shortcut_key('K' as u32, true, true, false, &mut s);
+        assert!(matches!(act, Some(SettingsAction::Changed { .. })));
+        assert_eq!(s.shortcut_new_transfer, "Ctrl+Shift+K");
+        assert_eq!(view.capturing_shortcut, None);
+
+        view.capturing_shortcut = Some(SettingId::ShortcutNewTransfer);
+        let esc = view.handle_shortcut_key(0x1B, false, false, false, &mut s);
+        assert_eq!(esc, Some(SettingsAction::None));
+        assert_eq!(s.shortcut_new_transfer, "Ctrl+Shift+K");
+        assert_eq!(view.capturing_shortcut, None);
+    }
+
+    #[test]
+    fn dropdown_scrollbar_color_theme_auto_custom_and_remote_sites_page() {
+        let mut view = SettingsViewState::default();
+        let mut s = Settings::default();
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+
+        // 1. Page 9 (10th tab) is Remote Sites and includes global remote controls
+        assert_eq!(SETTINGS_PAGE_COUNT, 10);
+        assert_eq!(SettingsViewState::nav_titles().len(), 10);
+        view.active_page = 9;
+        let snap9 = view.build_snapshot(client, &s);
+        assert!(snap9.rows.iter().any(|r| matches!(
+            r.kind,
+            SettingRowKind::ComboInput {
+                id: SettingId::RemoteDefaultTimeout,
+                ..
+            }
+        )));
+        assert!(snap9.rows.iter().any(|r| matches!(
+            r.kind,
+            SettingRowKind::Dropdown {
+                id: SettingId::RemoteHostKeyPolicy,
+                ..
+            }
+        )));
+
+        // 2. Acrylic backdrop exposes the continuous GlassBlur slider
+        s.backdrop_material = "acrylic".to_owned();
+        view.active_page = 7;
+        let snap_app = view.build_snapshot(client, &s);
+        assert!(snap_app.rows.iter().any(|r| matches!(
+            r.kind,
+            SettingRowKind::Slider {
+                id: SettingId::GlassBlur,
+                ..
+            }
+        )));
+
+        // 3. Built-in theme shows real hex colors; editing one switches to Custom while keeping the rest
+        s.color_theme_preset = "ocean".to_owned();
+        let snap_ocean = view.build_snapshot(client, &s);
+        let canvas_val = snap_ocean.rows.iter().find_map(|r| match &r.kind {
+            SettingRowKind::TextInput {
+                id: SettingId::CustomCanvasColor,
+                value,
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(canvas_val.as_deref(), Some("#0F172A"));
+
+        view.editing_id = Some(SettingId::CustomSidebarColor);
+        let _ = view.commit_inline_edit("#8B5CF6", &mut s);
+        assert_eq!(s.color_theme_preset, "custom");
+        assert_eq!(s.custom_sidebar_color, "#8B5CF6");
+        assert_eq!(s.custom_canvas_color, "#0F172A");
+
+        // Selecting Dracula clears overrides cleanly
+        let _ = view.apply_dropdown_choice(SettingId::ColorThemePreset, 2, &mut s);
+        assert_eq!(s.color_theme_preset, "dracula");
+        assert!(s.custom_sidebar_color.is_empty());
+
+        // 4. Dropdown MAX_VISIBLE == 6 and scrollbar appears for 7+ items
+        assert_eq!(OpenDropdown::MAX_VISIBLE, 6);
+        let dd = OpenDropdown {
+            id: SettingId::DefaultMode,
+            anchor: theme::rect(400.0, 200.0, 660.0, 232.0),
+            options: (0..7).map(|i| format!("Mode {i}")).collect(),
+            selected: 0,
+            hovered_opt: None,
+            scroll_offset: 0,
+        };
+        assert!(view.dropdown_scrollbar_rects(&dd).is_some());
+    }
+}
+
+#[cfg(test)]
+mod ftp_placement_tests {
+    use super::*;
+
+    #[test]
+    fn ftp_resume_is_only_on_remote_sites() {
+        let mut settings = Settings::defaults();
+        settings.ftp_resume_uploads = true;
+        let count = |page| SettingsViewState::build_rows_for_page(page, &settings).into_iter().filter(|row| {
+            matches!(row, SettingRowKind::Toggle { id: SettingId::FtpResumeUploads, .. })
+        }).count();
+        assert_eq!(count(1), 0);
+        assert_eq!(count(9), 1);
     }
 }

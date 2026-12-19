@@ -48,7 +48,29 @@ fn main() {
     println!("cargo:rerun-if-changed=src/app.manifest");
     println!("cargo:rerun-if-changed=src/app.ico");
     println!("cargo:rerun-if-changed=dist/SuperCopy.exe");
+    println!("cargo:rerun-if-changed=dist/SuperCopyUninstall.exe");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+    println!("cargo:rerun-if-env-changed=SUPERCOPY_BUILD_PAYLOAD");
+    println!("cargo:rerun-if-env-changed=SUPERCOPY_BUILD_UNINSTALLER");
+
+    // A local build may be ahead of the most recent published tag.
+    println!("cargo:rustc-env=SUPERCOPY_VERSION={}", env!("CARGO_PKG_VERSION"));
+
+    let shell_payload = env::var_os("SUPERCOPY_BUILD_SHELL").map(PathBuf::from);
+    println!("cargo:rerun-if-env-changed=SUPERCOPY_BUILD_SHELL");
+    if let Some(path) = shell_payload {
+        assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64"),
+            "Only an x64 installer can embed the x64 Explorer extension");
+        assert!(path.is_file(), "Missing Explorer extension payload: {}", path.display());
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env=SUPERCOPY_SHELL_PATH={}", path.display());
+    } else {
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("CARGO sets OUT_DIR"));
+        let placeholder = out_dir.join("supercopy-shell.bin");
+        fs::write(&placeholder, []).expect("Create placeholder for builds without the Explorer extension");
+        println!("cargo:rustc-env=SUPERCOPY_SHELL_PATH={}", placeholder.display());
+    }
 
     // Emit build date (YYYY-MM-DD UTC) for the About modal and Setup wizard.
     {
@@ -77,7 +99,9 @@ fn main() {
 
     // Expose dist/SuperCopy.exe to `src/bin/setup.rs` (or a 0-byte placeholder during `cargo check`).
     {
-        let dist_exe = manifest_dir.join("dist").join("SuperCopy.exe");
+        let dist_exe = env::var_os("SUPERCOPY_BUILD_PAYLOAD").map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("dist").join("SuperCopy.exe"));
+        println!("cargo:rerun-if-changed={}", dist_exe.display());
         if dist_exe.is_file() {
             println!("cargo:rustc-env=SUPERCOPY_PAYLOAD_PATH={}", dist_exe.display());
         } else {
@@ -91,7 +115,9 @@ fn main() {
     // Expose dist/SuperCopyUninstall.exe so the installer can embed the small uninstaller instead
     // of copying itself (a 0-byte placeholder keeps `cargo check` working on a clean tree).
     {
-        let dist_uninstaller = manifest_dir.join("dist").join("SuperCopyUninstall.exe");
+        let dist_uninstaller = env::var_os("SUPERCOPY_BUILD_UNINSTALLER").map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("dist").join("SuperCopyUninstall.exe"));
+        println!("cargo:rerun-if-changed={}", dist_uninstaller.display());
         if dist_uninstaller.is_file() {
             println!(
                 "cargo:rustc-env=SUPERCOPY_UNINSTALLER_PATH={}",

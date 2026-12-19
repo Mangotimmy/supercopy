@@ -591,6 +591,20 @@ fn find_first_entry(
         .map(|handle| (ScopedFindHandle::new(handle), find_data))
 }
 
+/// Win32 file attribute: data is not immediately available locally (offline/cloud).
+pub const FILE_ATTRIBUTE_OFFLINE_FLAG: u32 = 0x0000_1000;
+/// Win32 file attribute: file/dir is not fully present locally; opening recalls data.
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
+/// Win32 file attribute: file is an online-only cloud placeholder (OneDrive/iCloud/Dropbox).
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+
+/// Returns `true` when `attrs` indicates an online-only cloud placeholder whose read would
+/// trigger network hydration from OneDrive/iCloud/Dropbox.
+#[inline]
+pub fn is_cloud_placeholder_attributes(attrs: u32) -> bool {
+    (attrs & (FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG)) != 0
+}
+
 /// Estimated size of a source tree (pre-scan `estimate_mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransferEstimate {
@@ -1220,16 +1234,16 @@ fn is_symlink_or_junction_reparse(path: &str, reserved0: u32) -> bool {
 }
 
 fn emit_scan_item(
-    out_items: &mut Vec<JobItem>,
+    out_items: &mut dyn FnMut(JobItem) -> bool,
     next_id: &mut u64,
     source: String,
     destination: String,
     kind: JobKind,
     is_directory: bool,
     size: u64,
-) {
+) -> bool {
     *next_id += 1;
-    out_items.push(JobItem {
+    out_items(JobItem {
         id: *next_id,
         source,
         destination,
@@ -1241,7 +1255,7 @@ fn emit_scan_item(
         error_message: String::new(),
         is_directory,
         verified: false,
-    });
+    })
 }
 
 /// Recursively expands `source_root` under `dest_root` into job items, allocating ids from
@@ -1363,7 +1377,7 @@ pub fn scan_directory_with_policy_and_progress_large_fetch(
         dest_root,
         kind,
         policy,
-        out_items,
+        &mut |item| { out_items.push(item); true },
         next_id,
         cancel,
         issues,
@@ -1373,12 +1387,12 @@ pub fn scan_directory_with_policy_and_progress_large_fetch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_directory_with_policy_and_progress_impl(
+pub(crate) fn scan_directory_with_policy_and_progress_impl(
     source_root: &str,
     dest_root: &str,
     kind: JobKind,
     policy: SymlinkPolicy,
-    out_items: &mut Vec<JobItem>,
+    out_items: &mut dyn FnMut(JobItem) -> bool,
     next_id: &mut u64,
     cancel: Option<&AtomicBool>,
     issues: &mut Vec<String>,
@@ -1419,7 +1433,7 @@ fn scan_directory_with_policy_and_progress_impl(
         } else {
             item.destination = dest_root.to_owned();
         }
-        out_items.push(item);
+        if !out_items(item) { return false; }
         if let Some(report) = progress.as_mut() {
             report(*next_id);
         }
@@ -1437,7 +1451,7 @@ fn scan_directory_with_policy_and_progress_impl(
         } else {
             dest_root.to_owned()
         };
-        emit_scan_item(
+        if !emit_scan_item(
             out_items,
             next_id,
             source_root.to_owned(),
@@ -1445,7 +1459,7 @@ fn scan_directory_with_policy_and_progress_impl(
             kind,
             is_directory_link(source_root),
             0,
-        );
+        ) { return false; }
         if let Some(report) = progress.as_mut() {
             report(*next_id);
         }
@@ -1534,7 +1548,10 @@ fn scan_directory_with_policy_and_progress_impl(
             }
 
             let file_name = from_wide(&find_data.cFileName);
-            if file_name != "." && file_name != ".." {
+            if file_name != "." && file_name != ".."
+                && !(find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+                    && file_name.eq_ignore_ascii_case(crate::platform::file_history::VERSION_DIRECTORY))
+            {
                 let item_source = combine_path(&current.path, &file_name);
                 let relative_path = if current.rel_path.is_empty() {
                     file_name.clone()
@@ -1559,7 +1576,7 @@ fn scan_directory_with_policy_and_progress_impl(
                             // (P1-4, DESIGN.md §15). Benign non-symlink reparse tags (cloud/overlay/dedup)
                             // are traversed normally; skipped links are recorded in `issues`.
                             if !is_link {
-                                emit_scan_item(
+                                if !emit_scan_item(
                                     out_items,
                                     next_id,
                                     item_source.clone(),
@@ -1567,7 +1584,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                     kind,
                                     true,
                                     0,
-                                );
+                                ) { return false; }
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
                                     rel_path: relative_path,
@@ -1583,7 +1600,7 @@ fn scan_directory_with_policy_and_progress_impl(
                         }
                         SymlinkPolicy::CopyAsLink => {
                             // The link itself is the item; its target is never scanned.
-                            emit_scan_item(
+                            if !emit_scan_item(
                                 out_items,
                                 next_id,
                                 item_source.clone(),
@@ -1591,7 +1608,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                 kind,
                                 true,
                                 0,
-                            );
+                            ) { return false; }
                             if !is_link {
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
@@ -1611,7 +1628,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                         MAX_SYMLINK_FOLLOW_DEPTH, item_source
                                     ));
                                 } else {
-                                    emit_scan_item(
+                                    if !emit_scan_item(
                                         out_items,
                                         next_id,
                                         item_source.clone(),
@@ -1619,7 +1636,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                         kind,
                                         true,
                                         0,
-                                    );
+                                    ) { return false; }
                                     dirs_to_visit.push_back(ScanDirTask {
                                         path: item_source,
                                         rel_path: relative_path,
@@ -1628,7 +1645,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                     });
                                 }
                             } else {
-                                emit_scan_item(
+                                if !emit_scan_item(
                                     out_items,
                                     next_id,
                                     item_source.clone(),
@@ -1636,7 +1653,7 @@ fn scan_directory_with_policy_and_progress_impl(
                                     kind,
                                     true,
                                     0,
-                                );
+                                ) { return false; }
                                 dirs_to_visit.push_back(ScanDirTask {
                                     path: item_source,
                                     rel_path: relative_path,
@@ -1647,7 +1664,7 @@ fn scan_directory_with_policy_and_progress_impl(
                         }
                     }
                 } else {
-                    emit_scan_item(
+                    if !emit_scan_item(
                         out_items,
                         next_id,
                         item_source,
@@ -1655,7 +1672,7 @@ fn scan_directory_with_policy_and_progress_impl(
                         kind,
                         false,
                         ((find_data.nFileSizeHigh as u64) << 32) | find_data.nFileSizeLow as u64,
-                    );
+                    ) { return false; }
                 }
 
                 // Incremental progress for off-thread enumeration (throttled by the caller).
@@ -1832,5 +1849,18 @@ mod tests {
             .find(|item| get_file_name(&item.source) == "b.txt")
             .expect("b.txt item");
         assert_eq!(payload.destination, combine_path(&dest, "sub\\b.txt"));
+    }
+
+    #[test]
+    fn cloud_placeholder_attribute_detection() {
+        assert!(!is_cloud_placeholder_attributes(0));
+        assert!(!is_cloud_placeholder_attributes(0x20)); // ARCHIVE
+        assert!(!is_cloud_placeholder_attributes(FILE_ATTRIBUTE_OFFLINE_FLAG));
+        assert!(is_cloud_placeholder_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG
+        ));
+        assert!(is_cloud_placeholder_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG | 0x20
+        ));
     }
 }

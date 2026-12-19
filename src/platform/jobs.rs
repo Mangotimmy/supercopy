@@ -227,12 +227,46 @@ pub fn parse_jobs(text: &str) -> Vec<JobDefinition> {
         return jobs;
     }
     let inner = &trimmed[1..trimmed.len() - 1];
-    for block in inner.split('}') {
-        let block = block.trim().trim_start_matches(',').trim();
-        let Some(brace) = block.find('{') else {
+    // Quote-aware object splitter so paths containing '}' (e.g. Volume GUIDs) never corrupt JSON parsing.
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
             continue;
-        };
-        let content = &block[brace + 1..];
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(s) = obj_start.take() {
+                            blocks.push(&inner[s..=idx]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for block in blocks {
+        let content = &block[1..block.len() - 1];
         let mut job = JobDefinition::default();
 
         for line in content.lines() {
@@ -331,6 +365,9 @@ pub fn validate_job_name(job_name: &str) -> Result<(), String> {
     }
     if trimmed.len() > 200 {
         return Err("The job name is longer than 200 characters.".to_owned());
+    }
+    if trimmed.ends_with('\\') {
+        return Err("The job name cannot end with a backslash.".to_owned());
     }
     if trimmed.contains('"') || trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
         return Err(
@@ -481,10 +518,26 @@ fn parse_first_csv_field(line: &str) -> Option<String> {
     None
 }
 
-/// Converts a validated `HH:MM` daily start time into an ISO-8601 COM StartBoundary string.
+/// Converts a validated `HH:MM` daily start time into an ISO-8601 COM StartBoundary string
+/// anchored to today's UTC/local date so Task Scheduler never triggers unintended historical catch-up runs.
 pub fn start_boundary_iso8601(start_time: &str) -> Result<String, String> {
     let normalized = normalize_start_time(start_time)?;
-    Ok(format!("2026-01-01T{normalized}:00"))
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Ok(format!("{y:04}-{m:02}-{d:02}T{normalized}:00"))
 }
 
 struct ComGuard {
@@ -809,7 +862,10 @@ mod tests {
         assert_eq!(classify_hresult(0x8007_0005u32 as i32), SchedulerErrorKind::AccessDenied);
         assert_eq!(classify_hresult(0x8000_4005u32 as i32), SchedulerErrorKind::Other);
 
-        assert_eq!(start_boundary_iso8601("2:05").unwrap(), "2026-01-01T02:05:00");
+        let boundary = start_boundary_iso8601("2:05").unwrap();
+        assert!(boundary.ends_with("T02:05:00"), "unexpected boundary: {boundary}");
+        assert_eq!(boundary.len(), 19, "expected YYYY-MM-DDTHH:MM:SS: {boundary}");
+        assert!(boundary[..4].parse::<u32>().unwrap_or(0) >= 2026);
         assert_eq!(decode_oem_or_utf8("尚未建立系統排程".as_bytes()), "尚未建立系統排程");
         assert_eq!(decode_oem_or_utf8(b""), "");
     }

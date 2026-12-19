@@ -1552,6 +1552,32 @@ fn delete_registry_tree(root: HKEY, sub_key: &str) -> bool {
     status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
 }
 
+pub const DRAG_DROP_DLL: &str = "SuperCopyShell.dll";
+pub(crate) const DRAG_DROP_CLASS: &str = r"CLSID\{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}";
+pub(crate) const DRAG_DROP_SERVER: &str = r"Software\Classes\CLSID\{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}\InprocServer32";
+const DRAG_DROP_HANDLER: &str = r"Directory\shellex\DragDropHandlers\SuperCopy";
+
+pub fn register_drag_drop(dll: &std::path::Path) -> Result<(), String> {
+    let dll = dll.to_str().filter(|_| dll.is_absolute() && dll.is_file())
+        .ok_or("Invalid SuperCopy Explorer extension path")?;
+    let mut registry = HiveRegistry::live();
+    let class = r"{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}";
+    let server = format!("{DRAG_DROP_CLASS}\\InprocServer32");
+    registry.set_string(&server, "ThreadingModel", "Apartment")?;
+    registry.set_string(&server, "", dll)?;
+    registry.set_string(DRAG_DROP_HANDLER, "", class)?;
+    notify_shell_association_changed();
+    Ok(())
+}
+
+pub(crate) fn unregister_drag_drop() -> Result<(), String> {
+    let mut registry = HiveRegistry::live();
+    registry.delete_tree(DRAG_DROP_HANDLER)?;
+    registry.delete_tree(DRAG_DROP_CLASS)?;
+    notify_shell_association_changed();
+    Ok(())
+}
+
 fn notify_shell_association_changed() {
     // SAFETY: no preconditions; the notification only tells the shell to refresh its menu cache.
     unsafe {

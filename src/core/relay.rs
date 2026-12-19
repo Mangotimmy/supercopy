@@ -1169,6 +1169,11 @@ fn remote_renamed(path: &str, index: u32) -> String {
 /// One directory listing of the endpoint's parent: `(leaf name, size)` entries.
 fn remote_listing(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, String> {
     let parent = remote_parent(remote_endpoint_path(endpoint));
+    list_remote_directory(&remote_endpoint_with_path(endpoint, &parent))
+}
+
+pub(crate) fn list_remote_directory(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, String> {
+    let directory = remote_endpoint_path(endpoint);
     match endpoint.clone() {
         RemoteEndpoint::Ftp {
             host,
@@ -1191,11 +1196,12 @@ fn remote_listing(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, Str
                 )
                 .map_err(|error| format!("FTP connection to {host}:{port} failed: {error}"))?;
             Ok(session
-                .list_directory(&parent)?
+                .list_directory(directory)?
                 .into_iter()
                 .map(|entry| RemoteListEntry {
                     name: entry.name,
                     size: entry.size,
+                    is_directory: entry.is_directory,
                 })
                 .collect())
         }
@@ -1220,11 +1226,12 @@ fn remote_listing(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, Str
             )
             .map_err(|error| format!("WebDAV connection to {host}:{port} failed: {error}"))?;
             Ok(session
-                .list_directory(&parent)?
+                .list_directory(directory)?
                 .into_iter()
                 .map(|entry| RemoteListEntry {
                     name: entry.name,
                     size: entry.size,
+                    is_directory: entry.is_directory,
                 })
                 .collect())
         }
@@ -1242,8 +1249,8 @@ fn remote_listing(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, Str
             let mut session = client
                 .connect(&host, port, mount_port, &export, uid, gid)
                 .map_err(|error| format!("NFS mount of '{export}' on {host} failed: {error}"))?;
-            let listing = session.list_directory(&parent).map_err(|error| {
-                format!("NFS READDIRPLUS '{parent}' on {host} failed: {error}")
+            let listing = session.list_directory(directory).map_err(|error| {
+                format!("NFS READDIRPLUS '{directory}' on {host} failed: {error}")
             });
             session.disconnect("listing complete");
             Ok(listing?
@@ -1251,17 +1258,30 @@ fn remote_listing(endpoint: &RemoteEndpoint) -> Result<Vec<RemoteListEntry>, Str
                 .map(|entry| RemoteListEntry {
                     name: entry.name,
                     size: entry.size,
+                    is_directory: entry.is_directory,
                 })
                 .collect())
+        }
+        RemoteEndpoint::Sftp { host, port, user, pass, .. } => {
+            let client = SftpClient::new()?;
+            let mut session = client.connect(&host, port, user.as_deref().unwrap_or(""), pass.as_deref())?;
+            let entries = session.list_directory(directory);
+            session.disconnect("listing complete");
+            Ok(entries?.into_iter().filter(|entry| !entry.is_symlink).map(|entry| RemoteListEntry {
+                name: entry.name,
+                size: entry.size,
+                is_directory: entry.is_directory,
+            }).collect())
         }
         _ => Err("the endpoint is not a listable remote endpoint".to_owned()),
     }
 }
 
-/// Minimal `(name, size)` pair shared by the FTP and WebDAV listings.
-struct RemoteListEntry {
-    name: String,
-    size: u64,
+/// File-system entry shared by protocol directory listings.
+pub(crate) struct RemoteListEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_directory: bool,
 }
 
 fn remote_sftp_stat(

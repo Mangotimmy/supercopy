@@ -1,5 +1,49 @@
 use super::*;
 
+fn cached_is_elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(crate::platform::security::is_process_elevated)
+}
+
+fn cached_trusted_peers() -> Vec<String> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static CACHE: RefCell<Option<(Instant, Vec<String>)>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < Duration::from_secs(2) {
+                return list.clone();
+            }
+        }
+        let fresh = crate::net_transfer::engine::load_trusted_peers();
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    })
+}
+
+fn cached_is_same_physical_drive(src: &str, dst: &str) -> bool {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<Option<(String, String, bool)>> = const { RefCell::new(None) };
+    }
+    let src_key: String = src.chars().take(32).collect();
+    let dst_key: String = dst.chars().take(32).collect();
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((ref a, ref b, val)) = *guard {
+            if a == &src_key && b == &dst_key {
+                return val;
+            }
+        }
+        let val = crate::platform::topology::is_same_physical_drive(src, dst);
+        *guard = Some((src_key, dst_key, val));
+        val
+    })
+}
+
 impl MainWindow {
     /// Fills a list row (port of `MainWindow::GetRow` / `IRowSource::GetRow`).
     pub fn get_row(&self, index: usize, out: &mut RowView) {
@@ -250,6 +294,7 @@ impl MainWindow {
             })
             .collect();
         model.search_query = self.search_query.clone();
+        model.search_edit_visible = unsafe { GetFocus() == self.search_edit && !self.search_edit.is_invalid() };
         model.search_open = self.search_open;
         model.search_selected = self.search_selected;
         model.search_hits = self.search_hits.clone();
@@ -334,6 +379,16 @@ impl MainWindow {
         }
         if self.fluent_sidebar_tab == TAB_SETTINGS {
             model.settings_view = self.d2d_settings.last_snapshot.clone();
+        if matches!(self.settings.backdrop_material.as_str(), "acrylic" | "mica" | "mica_alt")
+            && !self.renderer.system_backdrop_active()
+        {
+            use crate::ui::settings_view::{SettingId, SettingRowKind};
+            for row in &mut model.settings_view.rows {
+                if let SettingRowKind::Dropdown { id: SettingId::BackdropMaterial, desc, .. } = &mut row.kind {
+                    *desc = crate::ui::i18n::t("backdrop.solid_fallback").to_owned();
+                }
+            }
+        }
         }
         model.transfer_anim_phase = self.transfer_anim_phase;
         model.nav_pill_y = self.nav_pill_y;
@@ -345,18 +400,48 @@ impl MainWindow {
         model.onboarding_step = self.onboarding_step;
         model.onboarding_spotlight = self.onboarding_spotlight;
         model.onboarding_pulse_phase = self.onboarding_pulse_phase;
+        model.onboarding_hover = self.onboarding_hover;
+        model.onboarding_pressed = self.onboarding_pressed;
+        let puppet_source =
+            crate::ui::puppet::PuppetSource::from_setting(&self.settings.background_image);
+        model.live_girl_active = puppet_source.is_some();
+        model.live_puppet_source = puppet_source;
+        model.live_girl_phase = self.live_girl_phase;
+        model.live_girl_cursor = (self.live_girl_nx, self.live_girl_ny);
+        model.live_girl_transfer_t = self.live_girl_transfer_t;
+        model.live_girl_complete_t = self.completion_flash_t;
+        model.live_girl_reduced_motion = self.reduced_motion;
+        let win_focused = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+        } == self.hwnd;
+        model.live_girl_freeze =
+            self.reduced_motion || (!win_focused && self.settings.glass_freeze_unfocused);
         model.sidebar_devices_scroll = self.sidebar_devices_scroll;
         model.modal_kind = self.modal_kind;
         model.modal_anim_t = self.modal_anim_t;
         model.modal_share_code = self.modal_share_code.clone();
+        if self.modal_kind == crate::ui::renderer::FluentModalKind::DirectCodeShow {
+            model.modal_direct_status = match self.lan_ws.direct.as_ref().map(|session| &session.state) {
+                Some(crate::p2p::State::HotspotReady(invite)) => fill_template(
+                    crate::ui::i18n::t("direct.hotspot_credentials"),
+                    &[invite.ssid.clone(), invite.password.clone()]),
+                _ => self.lan_ws.direct_badge.clone(),
+            };
+        }
         model.modal_share_meta = self.modal_share_meta.clone();
         model.modal_share_status = self.modal_share_status.clone();
         model.modal_share_copied = self.modal_share_copied;
         model.modal_share_qr = self.modal_share_qr.clone();
         model.modal_share_url = self.modal_share_url.clone();
         model.modal_share_url_private = self.modal_share_url_private;
+        model.modal_share_url_copied = self.modal_share_url_copied;
         model.modal_share_skip_cache = self.modal_share_skip_cache;
         model.modal_share_clipboard_sync = self.modal_share_clipboard_sync;
+        model.modal_share_visitors = self
+            .wan_share_sender
+            .as_ref()
+            .map(|h| h.connected_visitors())
+            .unwrap_or_default();
         model.modal_input_text = self.modal_input_text.clone();
         model.modal_input_error = self.modal_input_error.clone();
         model.modal_speed_mb = self.modal_speed_mb;
@@ -364,6 +449,17 @@ impl MainWindow {
         model.modal_about_specs = self.modal_about_specs.clone();
         model.modal_about_copied = self.modal_about_copied;
         model.modal_confirm_prompt = self.modal_confirm_prompt.clone();
+        model.modal_list_editor = self.modal_list_editor.clone();
+        model.modal_smb_picker = self.modal_smb_picker.clone();
+        model.modal_job_manager = self.modal_job_manager.clone();
+        model.modal_quick_mount = self.modal_quick_mount.clone();
+        model.modal_phone_remote = self.modal_phone_remote.clone();
+        model.modal_phone_remote.clients = self
+            .web_remote
+            .as_ref()
+            .map(|srv| srv.connected_clients())
+            .unwrap_or_default();
+        model.modal_quick_folders = self.modal_quick_folders.clone();
         model.active_graph_expanded = self.active_graph_expanded;
         if let Some(offer) = &self.lan_ws.incoming_offer {
             model.modal_offer_sender = offer.sender_hostname.clone();
@@ -414,7 +510,7 @@ impl MainWindow {
         } else {
             "SuperCopy"
         };
-        model.app_title = if crate::platform::security::is_process_elevated() {
+        model.app_title = if cached_is_elevated() {
             format!("{base_title} {}", crate::ui::i18n::t("app.title.admin_suffix"))
         } else {
             base_title.to_string()
@@ -547,13 +643,16 @@ impl MainWindow {
                 queue_count: self.pending_batches.len(),
             });
         }
-        model.active_detail_text = crate::ui::i18n::fill_template(
+        model.active_detail_text = if self.progress.total_bytes == 0 && self.progress.skipped_files > 0 {
+            format!("{} / {} {}", self.progress.completed_files.saturating_add(self.progress.skipped_files),
+                self.progress.total_files, crate::ui::i18n::t("lan.work.files"))
+        } else { crate::ui::i18n::fill_template(
             crate::ui::i18n::tf("fluent.active.progress"),
             &[
                 &format_bytes_for_ui(self.progress.completed_bytes),
                 &format_bytes_for_ui(self.progress.total_bytes.max(model.total_bytes)),
             ],
-        );
+        ) };
         model.active_eta_text = if self.progress.eta_seconds >= 0.0 && job_status.is_active() {
             crate::ui::i18n::fill_template(
                 crate::ui::i18n::tf("fluent.eta.remaining"),
@@ -568,7 +667,9 @@ impl MainWindow {
             }
             _ => self.last_failed_sources.len(),
         };
-        model.active_speed_text = if job_status.is_active()
+        model.active_speed_text = if job_status.is_terminal() {
+            format_duration_seconds(self.run_elapsed_seconds())
+        } else if job_status.is_active()
             && !self.paused
             && !self.scanning
             && !self.waiting_for_slot
@@ -582,6 +683,7 @@ impl MainWindow {
             "\u{2014}".to_owned()
         };
         model.active_remaining_text = match &job_status {
+            JobStatus::Completed => self.progress.skipped_files.to_string(),
             JobStatus::Failed { failed_items, .. } => {
                 let fail_n = (self.progress.failed_files as usize)
                     .max(failed_items.len())
@@ -595,7 +697,9 @@ impl MainWindow {
                 let rem_files = self
                     .progress
                     .total_files
-                    .saturating_sub(self.progress.completed_files);
+                    .saturating_sub(self.progress.completed_files)
+                    .saturating_sub(self.progress.skipped_files)
+                    .saturating_sub(self.progress.failed_files);
                 let rem_bytes = self
                     .progress
                     .total_bytes
@@ -932,12 +1036,31 @@ impl MainWindow {
                 .iter()
                 .map(|h| (h.name.clone(), h.address.clone(), h.port))
                 .collect(),
+            field_texts: {
+                let raw_pass = Self::get_child_edit_text(self.site_ws.pass_edit);
+                let pass_display = if self.site_ws.show_password {
+                    raw_pass
+                } else {
+                    "•".repeat(raw_pass.chars().count())
+                };
+                [
+                    Self::get_child_edit_text(self.site_ws.name_edit),
+                    Self::get_child_edit_text(self.site_ws.host_edit),
+                    Self::get_child_edit_text(self.site_ws.port_edit),
+                    Self::get_child_edit_text(self.site_ws.user_edit),
+                    pass_display,
+                    Self::get_child_edit_text(self.site_ws.path_edit),
+                    Self::get_child_edit_text(self.site_ws.timeout_edit),
+                    Self::get_child_edit_text(self.site_ws.keepalive_edit),
+                ]
+            },
+            focused_field: self.site_ws.focused_field,
         }
     }
 
     fn build_lan_view_model(&self) -> crate::ui::renderer::LanTransferViewModel {
         use crate::ui::renderer::{LanOfferViewModel, LanPeerRowModel, LanTransferViewModel};
-        let trusted = crate::net_transfer::engine::load_trusted_peers();
+        let trusted = cached_trusted_peers();
         let local_ips_text = {
             // Never show 127.0.0.1 as this PC's LAN address: a friend cannot reach it and the
             // shipped build looked "connected" while advertising loopback.
@@ -1041,6 +1164,23 @@ impl MainWindow {
             base_mode_label
         };
         LanTransferViewModel {
+            direct_session: self.lan_ws.direct.is_some(),
+            wan_session: self.wan_share_sender.is_some() || self.lan_ws.share_recv_active,
+            refresh_phase: self.lan_ws.refresh_started
+                .filter(|started| started.elapsed() < LAN_REFRESH_ANIMATION)
+                .map_or(0.0, |started| (started.elapsed().as_secs_f32() / 0.85).fract()),
+            direct_available: crate::p2p::wireless_available(),
+            hotspot_session: self.lan_ws.direct.as_ref().is_some_and(|session| session.hotspot),
+            direct_label: if self.lan_ws.direct.is_some() {
+                crate::ui::i18n::t("lan.drop.disconnect").to_owned()
+            } else { crate::ui::i18n::t("direct.host").to_owned() },
+            direct_badge: if !crate::p2p::wireless_available() {
+                crate::ui::i18n::t("direct.unsupported_windows").to_owned()
+            } else if self.lan_ws.direct_ble.is_empty() {
+                self.lan_ws.direct_badge.clone()
+            } else {
+                format!("{} · {}", self.lan_ws.direct_badge, self.lan_ws.direct_ble)
+            },
             local_ips_text,
             active_port: self.lan_ws.active_port,
             firewall_ok: self.lan_ws.firewall.allowed,
@@ -1061,12 +1201,20 @@ impl MainWindow {
             has_resume_scpart: self.lan_ws.has_resume_scpart,
             transport_mode: self.settings.lan_transport_mode.clone(),
             transport_mode_label: mode_label,
+            active_transport_mode: self.lan_ws.session_transport_mode.clone(),
+            duplex_negotiated: self.lan_ws.duplex_negotiated
+                || self
+                    .lan_ws
+                    .service
+                    .as_ref()
+                    .is_some_and(|s| s.has_active_duplex_session()),
             active_right_tab: self.lan_ws.active_right_tab,
             drag_over: self.lan_ws.drag_over,
             share_recv_active: self.lan_ws.share_recv_active,
             share_send_active: self.wan_share_sender.is_some(),
             phase: self.lan_ws.phase,
-            file_rows: self.lan_ws.file_rows.clone(),
+            file_rows: self.lan_ws.file_rows.iter().take(64).cloned().collect(),
+            activity: self.lan_ws.activity[self.lan_ws.activity_dir].display(),
             target_rows: self.lan_ws.target_rows.clone(),
             completed_summary: self.lan_ws.completed_summary.clone(),
             p2p_live: self.lan_ws.p2p_live,
@@ -1075,6 +1223,8 @@ impl MainWindow {
             p2p_payload_is_dir: self.lan_ws.p2p_payload_is_dir,
             p2p_current_item: self.lan_ws.p2p_current_item.clone(),
             p2p_incoming: self.lan_ws.p2p_incoming,
+            peer_staged_files: self.lan_ws.peer_staged_files.clone(),
+            recent_received_files: self.lan_ws.recent_received_files.iter().rev().take(64).cloned().collect(),
         }
     }
 
@@ -1206,7 +1356,7 @@ impl MainWindow {
                         "same_hdd" => crate::ui::i18n::t("topology.same_hdd"),
                         "diff_hdd" => crate::ui::i18n::t("topology.diff_hdd"),
                         _ => {
-                            if crate::platform::topology::is_same_physical_drive(&self.entries[0].path, &self.destination) {
+                            if cached_is_same_physical_drive(&self.entries[0].path, &self.destination) {
                                 crate::ui::i18n::t("topology.same_hdd")
                             } else {
                                 crate::ui::i18n::t("topology.diff_hdd")
@@ -1237,7 +1387,7 @@ impl MainWindow {
                         "same_hdd" => crate::ui::i18n::t("topology.same_hdd"),
                         "diff_hdd" => crate::ui::i18n::t("topology.diff_hdd"),
                         _ => {
-                            if crate::platform::topology::is_same_physical_drive(&self.entries[0].path, &self.destination) {
+                            if cached_is_same_physical_drive(&self.entries[0].path, &self.destination) {
                                 crate::ui::i18n::t("topology.same_hdd")
                             } else {
                                 crate::ui::i18n::t("topology.diff_hdd")

@@ -96,7 +96,9 @@ impl ResumeJournal {
     /// Returns `true` if `item` was already checkpointed AND (for local non-directory files) its
     /// destination still exists with the recorded size.
     pub fn is_item_completed(&self, item: &JobItem) -> bool {
-        let key = item_checkpoint_key(&item.source, &item.destination);
+        let masked_src = crate::core::remote::mask_url_password(&item.source);
+        let masked_dst = crate::core::remote::mask_url_password(&item.destination);
+        let key = item_checkpoint_key(&masked_src, &masked_dst);
         let Some(entry) = self.completed.get(&key) else {
             return false;
         };

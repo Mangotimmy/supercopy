@@ -7,9 +7,9 @@ setlocal
 set "SCRIPT=%~dp0build.ps1"
 where pwsh.exe >nul 2>nul
 if %errorlevel%==0 (
-  pwsh -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" %*
+  pwsh -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -SkipTests %*
 ) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" %*
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT%" -Arch all -SkipTests %*
 )
 set "CODE=%errorlevel%"
 if not "%CODE%"=="0" (

@@ -77,7 +77,7 @@ pub fn format_agent_cli_help() -> String {
            -h, --help / -V, --version       Show help or version\n\
          \n\
          CORE FILE OPS & INTEGRITY:\n\
-           copy         --sources <p...> --dest <dir> [--mode diff|overwrite|sync] [--verify]\n\
+           copy         --sources <p...> --dest <dir> [--mode diff|overwrite|sync|stream] [--verify]\n\
            move         --sources <p...> --dest <dir> [--no-overwrite] [--verify] [--yes]\n\
            sync         --sources <p...> --dest <dir> [--mirror] [--verify] [--yes]\n\
            delete       --sources <p...> [--yes]\n\
@@ -92,7 +92,8 @@ pub fn format_agent_cli_help() -> String {
          \n\
          PACKAGING & VIRTUAL MOUNT:\n\
            pack-sfx     --sources <p...> --out <pkg.exe> [--skip-build-caches]\n\
-           extract-sfx  --sfx <pkg.exe> --dest <dir>\n\
+           extract      --archive <zip|7z|tar.zst> --dest <dir>\n\
+        extract-sfx  --sfx <pkg.exe> --dest <dir>\n\
            pack-iso     --sources <p...> --out <disc.iso> [--label <name>] [--skip-build-caches]\n\
            inspect-iso  --iso <disc.iso>\n\
            pack-zip     --source <dir> --out <archive.zip> [--store]\n\
@@ -376,7 +377,7 @@ fn parse_subcommand(
                 limit = args[i].parse().unwrap_or(500);
             }
             "--skip-build-caches" => skip_build_caches = true,
-            "--sfx" if i + 1 < args.len() => {
+            "--sfx" | "--archive" if i + 1 < args.len() => {
                 i += 1;
                 sfx_exe = args[i].trim_matches('"').to_string();
             }
@@ -476,6 +477,7 @@ fn parse_subcommand(
             out_exe: out,
             skip_build_caches,
         }),
+        "extract" => Ok(AgentCommand::ExtractArchive { archive: sfx_exe, dest }),
         "extract-sfx" => Ok(AgentCommand::ExtractSfx { sfx_exe, dest }),
         "pack-iso" => Ok(AgentCommand::PackIso {
             sources,

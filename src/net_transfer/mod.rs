@@ -14,6 +14,8 @@ pub mod birthday_nat;
 pub mod clipboard_portal;
 pub mod discovery;
 pub mod duplex_session;
+pub(crate) mod transfer_archive;
+mod remote_sources;
 pub mod engine;
 pub mod firewall;
 pub mod http_fallback;

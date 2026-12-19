@@ -59,7 +59,8 @@ jobs:
       matrix:
         include:
           - arch_label: win-x64
-            target: x86_64-pc-windows-msvc
+            target: x86_64-win7-windows-msvc
+            win7: true
             run_selftest: true
           - arch_label: win-x86
             target: i686-pc-windows-msvc
@@ -71,7 +72,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Install the pinned Win7 Rust toolchain
+        if: matrix.win7 == true
+        shell: pwsh
+        run: rustup toolchain install nightly-2026-10-13-x86_64-pc-windows-msvc --profile minimal --component rust-src
+
       - name: Install Rust target (${{ matrix.target }})
+        if: matrix.win7 != true
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -85,20 +92,61 @@ jobs:
         shell: pwsh
         run: |
           $relDir = "target\${{ matrix.target }}\release"
-          cargo build --release --target ${{ matrix.target }} --bin supercopy --bin supercopy-cli --bin uninstaller --bin keygen
+          if ('${{ matrix.win7 }}' -eq 'true') {
+            cargo +nightly-2026-10-13-x86_64-pc-windows-msvc build -Z build-std=std,panic_unwind --locked --release --target ${{ matrix.target }} --bin supercopy --bin supercopy-cli --bin uninstaller --bin keygen
+          } else {
+            cargo build --locked --release --target ${{ matrix.target }} --bin supercopy --bin supercopy-cli --bin uninstaller --bin keygen
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "$relDir\supercopy.exe" "dist\SuperCopy.exe" -Force
           Copy-Item "$relDir\uninstaller.exe" "dist\SuperCopyUninstall.exe" -Force
-          cargo build --release --target ${{ matrix.target }} --bin setup
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match Cargo.toml version $version." }
+          }
+          if ('${{ matrix.win7 }}' -eq 'true') {
+            cargo +nightly-2026-10-13-x86_64-pc-windows-msvc build -Z build-std=std,panic_unwind --locked --release --target ${{ matrix.target }} -p supercopy-shell
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:SUPERCOPY_BUILD_SHELL = (Resolve-Path "$relDir\supercopy_shell.dll").Path
+            cargo +nightly-2026-10-13-x86_64-pc-windows-msvc build -Z build-std=std,panic_unwind --locked --release --target ${{ matrix.target }} --bin setup
+          } else {
+            cargo build --locked --release --target ${{ matrix.target }} --bin setup
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $appLen = (Get-Item "$relDir\supercopy.exe").Length
           $setupLen = (Get-Item "$relDir\setup.exe").Length
           if ($setupLen -le $appLen) { throw "setup.exe ($setupLen bytes) is not larger than supercopy.exe ($appLen bytes) — embedded payload missing!" }
+
+      - name: Build unlocked binary (--features no-activation) (${{ matrix.arch_label }})
+        shell: pwsh
+        run: |
+          $relDir = "target\${{ matrix.target }}\release"
+          if ('${{ matrix.win7 }}' -eq 'true') {
+            cargo +nightly-2026-10-13-x86_64-pc-windows-msvc build -Z build-std=std,panic_unwind --locked --release --target ${{ matrix.target }} --features no-activation --bin supercopy
+          } else {
+            cargo build --locked --release --target ${{ matrix.target }} --features no-activation --bin supercopy
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "$relDir\supercopy.exe" "dist\SuperCopy-Unlocked.exe" -Force
+          # Restore standard activation-aware supercopy.exe in $relDir for packaging consistency
+          Copy-Item "dist\SuperCopy.exe" "$relDir\supercopy.exe" -Force
+
+      - name: Check Win7 startup imports
+        if: matrix.win7 == true
+        shell: pwsh
+        run: |
+          $portable = @('supercopy.exe', 'supercopy-cli.exe', 'uninstaller.exe', 'keygen.exe', 'setup.exe', 'supercopy_shell.dll') |
+            ForEach-Object { Join-Path "target/${{ matrix.target }}/release" $_ }
+          ./tools/verify-win7-imports.ps1 -Files ($portable + 'dist/SuperCopy-Unlocked.exe')
 
       - name: Run selftest (x64 / x86)
         if: matrix.run_selftest == true
         shell: pwsh
         run: |
-          .\target\${{ matrix.target }}\release\supercopy.exe --selftest
+          $exe = (Resolve-Path "target/${{ matrix.target }}/release/supercopy.exe").Path
+          $process = Start-Process -FilePath $exe -ArgumentList '--selftest' -Wait -PassThru -WindowStyle Hidden
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
 
       - name: Package artifacts (${{ matrix.arch_label }})
         shell: pwsh
@@ -108,11 +156,14 @@ jobs:
           $outDir = "dist\$arch"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           Copy-Item "$relDir\supercopy.exe" "$outDir\SuperCopy-$arch.exe" -Force
+          Copy-Item "dist\SuperCopy-Unlocked.exe" "$outDir\SuperCopy-Unlocked-$arch.exe" -Force
           Copy-Item "$relDir\supercopy-cli.exe" "$outDir\SuperCopyCLI-$arch.exe" -Force
           Copy-Item "$relDir\setup.exe" "$outDir\SuperCopy-Setup-$arch.exe" -Force
           Copy-Item "$relDir\uninstaller.exe" "$outDir\SuperCopy-Uninstaller-$arch.exe" -Force
           Copy-Item "$relDir\keygen.exe" "$outDir\SuperCopy-KeyGen-$arch.exe" -Force
-          Compress-Archive -Path "$outDir\SuperCopy-$arch.exe", "$outDir\SuperCopyCLI-$arch.exe", "$outDir\SuperCopy-Setup-$arch.exe", "$outDir\SuperCopy-Uninstaller-$arch.exe" -DestinationPath "$outDir\SuperCopy-$arch.zip" -Force
+          if ('${{ matrix.win7 }}' -eq 'true') {
+            Copy-Item "$relDir\supercopy_shell.dll" "$outDir\SuperCopyShell.dll" -Force
+          }
 
       - name: Upload ${{ matrix.arch_label }} artifacts
         uses: actions/upload-artifact@v6
@@ -140,6 +191,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "dist\win-x64\SuperCopy-win-x64.exe" "dist\SuperCopy.exe" -Force
           Copy-Item "dist\win-x64\SuperCopy-Uninstaller-win-x64.exe" "dist\uninstaller.exe" -Force
+          Copy-Item "dist\win-x64\SuperCopyShell.dll" "dist\SuperCopyShell.dll" -Force
           if (Test-Path "dist\win-x64\SuperCopy-KeyGen-win-x64.exe") {
             Copy-Item "dist\win-x64\SuperCopy-KeyGen-win-x64.exe" "dist\SuperCopyKeyGen.exe" -Force
           }
@@ -153,7 +205,12 @@ jobs:
             $env:PATH += ";C:\Program Files (x86)\Inno Setup 6"
           }
           if (Test-Path "installer\SuperCopy.iss") {
-            iscc "installer\SuperCopy.iss"
+            $tagVer = "${{ github.ref_name }}" -replace '^[vV]', ''
+            if ($tagVer -match '^\d+\.\d+\.\d+') {
+              iscc "/DMyAppVersion=$tagVer" "installer\SuperCopy.iss"
+            } else {
+              iscc "installer\SuperCopy.iss"
+            }
             if ($LASTEXITCODE -ne 0) {
               throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
             }
@@ -179,6 +236,10 @@ jobs:
     needs: [ build-matrix, build-inno-installer ]
     runs-on: windows-latest
     steps:
+      - name: Checkout release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@v6
+
       - name: Download all artifacts
         uses: actions/download-artifact@v7
         with:
@@ -188,7 +249,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path publish | Out-Null
-          Get-ChildItem -Path release-files -File -Recurse | ForEach-Object {
+          Get-ChildItem -Path release-files -File -Recurse | Where-Object {
+            $_.Name -match '^SuperCopy-(?:(?:InnoSetup|Setup)-)?win-(?:x64|x86|arm64)\.exe$' -or
+              $_.Name -match '^SuperCopyCLI-win-(?:x64|x86|arm64)\.exe$'
+          } | ForEach-Object {
             Copy-Item $_.FullName "publish\$($_.Name)" -Force
           }
           Get-ChildItem -Path publish -File | Sort-Object Name | ForEach-Object {
@@ -203,9 +267,25 @@ jobs:
           name: supercopy-release-all
           path: publish/
 
+      - name: Prepare versioned release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          entry = re.search(r"^## \[" + re.escape(tag) + r"\][^\n]*\n(.*?)(?=^## |\Z)",
+                            changelog, re.M | re.S)
+          if not entry:
+              raise SystemExit(f"Missing changelog entry for {tag}")
+          Path("release-notes.md").write_text(entry.group(1).strip() + "\n", encoding="utf-8")
+
       - name: Create GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
+          body_path: release-notes.md
           generate_release_notes: true
           files: publish/*

@@ -113,7 +113,7 @@ fn to_color_ref(color: Color) -> COLORREF {
 fn create_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     // size_dip is in device-independent pixels (96 dpi), matching the control layout units.
     let height = -(size_dip * dpi as i32 / 96);
-    let name = to_wide("Segoe UI");
+    let name = to_wide(crate::ui::theme::resolve_installed_ui_font());
     unsafe {
         CreateFontW(
             height,

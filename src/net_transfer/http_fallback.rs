@@ -13,11 +13,172 @@
 //!    `FillRectangle` rendering or inline SVG output.
 
 use crate::net_transfer::protocol::ManifestFileEntry;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Live activity state of a browser or P2P visitor connected to a P2P Share session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareVisitorState {
+    Viewing,
+    Downloading(String),
+    Completed(String),
+    P2pPeer,
+}
+
+/// Snapshot of one connected browser/P2P visitor shown in the Desktop `ShareCodeShow` modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareVisitorInfo {
+    pub ip: String,
+    pub device: String,
+    pub browser: String,
+    pub state: ShareVisitorState,
+    pub last_seen_epoch: u64,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VisitorRecord {
+    ip: String,
+    device: String,
+    browser: String,
+    state: ShareVisitorState,
+    last_seen_epoch: u64,
+    blocked: bool,
+    kicked: bool,
+    kick_gen: u64,
+}
+
+/// Thread-safe registry of live browser visitors & P2P peers connected to a Share session.
+#[derive(Default)]
+pub struct ShareVisitorRegistry {
+    inner: Mutex<BTreeMap<String, VisitorRecord>>,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl ShareVisitorRegistry {
+    pub fn record(&self, ip: &str, user_agent: &str, state: ShareVisitorState) -> u64 {
+        let (device, browser) = if matches!(state, ShareVisitorState::P2pPeer) && user_agent.is_empty() {
+            ("SuperCopy".to_owned(), "P2P".to_owned())
+        } else {
+            crate::net_transfer::web_remote::parse_user_agent_device(user_agent)
+        };
+        let now = now_epoch_secs();
+        let Ok(mut map) = self.inner.lock() else {
+            return 0;
+        };
+        let rec = map.entry(ip.to_owned()).or_insert_with(|| VisitorRecord {
+            ip: ip.to_owned(),
+            device: device.clone(),
+            browser: browser.clone(),
+            state: state.clone(),
+            last_seen_epoch: now,
+            blocked: false,
+            kicked: false,
+            kick_gen: 0,
+        });
+        if !user_agent.trim().is_empty() || matches!(state, ShareVisitorState::P2pPeer) {
+            rec.device = device;
+            rec.browser = browser;
+        }
+        rec.state = state;
+        rec.last_seen_epoch = now;
+        rec.kick_gen
+    }
+
+    pub fn is_blocked(&self, ip: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|m| m.get(ip).map(|r| r.blocked))
+            .unwrap_or(false)
+    }
+
+    pub fn is_kicked(&self, ip: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|m| m.get(ip).map(|r| r.kicked))
+            .unwrap_or(false)
+    }
+
+    pub fn is_denied(&self, ip: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|m| m.get(ip).map(|r| r.blocked || r.kicked))
+            .unwrap_or(false)
+    }
+
+    pub fn is_kicked_or_blocked(&self, ip: &str, expected_gen: u64) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|m| m.get(ip).map(|r| r.blocked || r.kicked || r.kick_gen != expected_gen))
+            .unwrap_or(false)
+    }
+
+    pub fn kick(&self, ip: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            if let Some(rec) = map.get_mut(ip) {
+                rec.kicked = true;
+                rec.kick_gen = rec.kick_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    pub fn set_blocked(&self, ip: &str, blocked: bool) {
+        if let Ok(mut map) = self.inner.lock() {
+            let now = now_epoch_secs();
+            let rec = map.entry(ip.to_owned()).or_insert_with(|| VisitorRecord {
+                ip: ip.to_owned(),
+                device: "Device".to_owned(),
+                browser: "Browser".to_owned(),
+                state: ShareVisitorState::Viewing,
+                last_seen_epoch: now,
+                blocked,
+                kicked: false,
+                kick_gen: 0,
+            });
+            rec.blocked = blocked;
+            if blocked {
+                rec.kick_gen = rec.kick_gen.wrapping_add(1);
+            } else {
+                rec.kicked = false;
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<ShareVisitorInfo> {
+        let Ok(map) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<ShareVisitorInfo> = map
+            .values()
+            .map(|r| ShareVisitorInfo {
+                ip: r.ip.clone(),
+                device: r.device.clone(),
+                browser: r.browser.clone(),
+                state: r.state.clone(),
+                last_seen_epoch: r.last_seen_epoch,
+                blocked: r.blocked,
+            })
+            .collect();
+        out.sort_by(|a, b| b.last_seen_epoch.cmp(&a.last_seen_epoch));
+        out
+    }
+}
 
 /// Maximum bytes read from an incoming HTTP request header (Anti-DoS cap).
 pub const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
@@ -25,10 +186,10 @@ pub const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const HTTP_STREAM_BUF_BYTES: usize = 256 * 1024;
 
 /// Returns `true` when the first 4 peeked bytes of an incoming TCP stream look like an HTTP
-/// browser request (`GET ` or `HEAD`) rather than SuperCopy's binary `"SC"` / `"SCW1"` frames.
+/// browser request (`GET `, `HEAD`, or `OPTI` for `OPTIONS`) rather than SuperCopy's binary frames.
 #[inline]
 pub fn is_http_request_prefix(prefix: &[u8; 4]) -> bool {
-    prefix == b"GET " || prefix == b"HEAD"
+    prefix == b"GET " || prefix == b"HEAD" || prefix == b"OPTI"
 }
 
 fn html_escape(input: &str) -> String {
@@ -61,6 +222,76 @@ fn sanitize_http_download_filename(raw: &str) -> String {
     }
 }
 
+/// Formats an RFC 5987 `Content-Disposition` attachment header preserving UTF-8/CJK filenames
+/// across Chrome, Safari, Edge, and Firefox while keeping an ASCII-safe fallback.
+pub fn content_disposition_attachment(raw_name: &str) -> String {
+    let clean = sanitize_http_download_filename(raw_name);
+    let ascii_fallback: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_clean = if ascii_fallback.trim_matches('_').is_empty() {
+        "file.bin".to_owned()
+    } else {
+        ascii_fallback
+    };
+    let mut pct = String::with_capacity(clean.len() * 3);
+    for &b in clean.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            pct.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut pct, "%{b:02X}");
+        }
+    }
+    format!("attachment; filename=\"{ascii_clean}\"; filename*=UTF-8''{pct}")
+}
+
+/// Extracts the real client IP from `CF-Connecting-IP` or `X-Forwarded-For` when traffic arrives
+/// through a local proxy (`cloudflared` / Bore loopback), falling back to `socket_peer_ip`.
+pub fn resolve_forwarded_client_ip(headers: &str, socket_peer_ip: &str) -> String {
+    let is_loopback = socket_peer_ip == "127.0.0.1"
+        || socket_peer_ip == "::1"
+        || socket_peer_ip.starts_with("127.");
+    if is_loopback {
+        for target_hdr in ["cf-connecting-ip", "x-forwarded-for"] {
+            for line in headers.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case(target_hdr) {
+                        let first = v.split(',').next().unwrap_or("").trim();
+                        if !first.is_empty() && first.len() <= 64 {
+                            return first.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    socket_peer_ip.to_owned()
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_human_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -91,36 +322,66 @@ pub fn qr_cell_and_quiet(card_w: f32, size: usize) -> (f32, f32) {
     (cell, cell * 4.0)
 }
 
-/// Renders a compact (`< 3 KB` base template) responsive dark-mode HTML download index listing all
+/// Renders a modern dark/light-aware, 6-language localized HTML download index listing all
 /// currently shared files.
 pub fn render_download_index_html(files: &[(ManifestFileEntry, PathBuf)]) -> String {
+    let default_lang = crate::ui::i18n::current_language().code();
     let mut rows = String::new();
     for (entry, _) in files {
         rows.push_str(&format!(
-            "<tr><td class=\"n\">{}</td><td class=\"s\">{}</td><td><a class=\"b\" href=\"/download/{}\">Download</a></td></tr>",
+            "<tr><td class=\"n\">{}</td><td class=\"s\">{}</td><td class=\"a\"><a class=\"b\" data-i18n=\"dl\" href=\"/download/{}\">Download</a></td></tr>",
             html_escape(&entry.relative_path),
             format_human_size(entry.size),
             entry.file_id,
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"3\" class=\"e\">Waiting for sender to add files... Refresh in a moment.</td></tr>");
+        rows.push_str("<tr><td colspan=\"3\" class=\"e\" data-i18n=\"empty\">Waiting for sender to add files... Refresh in a moment.</td></tr>");
     }
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>SuperCopy Direct Download</title><style>\
-body{{margin:0;padding:24px;font:15px/1.5 -apple-system,Segoe UI,sans-serif;background:#111317;color:#eef2f7}}\
-.c{{max-width:760px;margin:0 auto;background:#1a1e26;border:1px solid #2b3240;border-radius:12px;padding:20px}}\
-h1{{margin:0 0 6px;font-size:20px}}p{{margin:0 0 16px;color:#9aa4b5;font-size:13px}}\
-table{{width:100%;border-collapse:collapse}}td{{padding:10px 8px;border-top:1px solid #262d3a}}\
-.n{{word-break:break-all}}.s{{white-space:nowrap;color:#9aa4b5;text-align:right}}\
-.b{{display:inline-block;padding:6px 12px;border-radius:6px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:600}}\
-.e{{text-align:center;color:#9aa4b5;padding:24px}}</style></head><body>\
-<div class=\"c\"><h1>SuperCopy Direct Share</h1>\
-<p>Browser fallback mode (no app required). Click any file to download directly.</p>\
-<table>{}</table></div></body></html>",
-        rows
+        r##"<!doctype html><html lang="{default_lang}" data-default-lang="{default_lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuperCopy Direct Share</title><style>
+:root{{color-scheme:dark light;--bg:#0b0d12;--card:#141821;--line:rgba(255,255,255,.10);--ink:#f2f5fa;--muted:#9aa4b5;--acc:#0ea5e9;--acc-h:#38bdf8;--surf:#1c2230;--thumb:rgba(255,255,255,.22)}}
+@media(prefers-color-scheme:light){{:root{{--bg:#f4f6fa;--card:#ffffff;--line:rgba(15,23,42,.10);--ink:#111827;--muted:#64748b;--acc:#0284c7;--acc-h:#0369a1;--surf:#eef2f7;--thumb:rgba(15,23,42,.24)}}}}
+*{{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--thumb) transparent}}
+*::-webkit-scrollbar{{width:7px;height:7px}}*::-webkit-scrollbar-thumb{{background:var(--thumb);border-radius:999px}}
+body{{margin:0;padding:24px 16px;font:14px/1.5 -apple-system,"Segoe UI","Microsoft JhengHei UI","Microsoft YaHei UI","Yu Gothic UI",sans-serif;background:var(--bg);color:var(--ink)}}
+.c{{max-width:780px;margin:0 auto;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,.18)}}
+.top{{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}}
+h1{{margin:0;font-size:20px;font-weight:650}}p{{margin:0 0 16px;color:var(--muted);font-size:13px}}
+select{{padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:var(--surf);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}}
+select:hover{{border-color:var(--acc)}}
+table{{width:100%;border-collapse:collapse}}td{{padding:11px 8px;border-top:1px solid var(--line)}}
+.n{{word-break:break-all;font-weight:500}}.s{{white-space:nowrap;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}}.a{{text-align:right;white-space:nowrap}}
+.b{{display:inline-block;padding:7px 14px;border-radius:9px;background:linear-gradient(180deg,var(--acc-h),var(--acc));color:#fff;text-decoration:none;font-weight:600;transition:filter .15s,transform .12s}}
+.b:hover{{filter:brightness(1.08)}}.b:active{{transform:scale(.97)}}
+.e{{text-align:center;color:var(--muted);padding:26px}}
+</style></head><body><div class="c">
+<div class="top"><h1 data-i18n="title">SuperCopy Direct Share</h1>
+<select id="ls" aria-label="Language" onchange="setL(this.value)">
+<option value="en">EN</option><option value="zh-TW">繁體 (台灣)</option><option value="zh-HK">繁體 (香港)</option><option value="zh-CN">简体中文</option><option value="ja">日本語</option><option value="de">Deutsch</option>
+</select></div>
+<p data-i18n="sub">Browser direct download mode (no app required). Click any file to download directly.</p>
+<p><a class=b href=/archive/zip>ZIP</a> <a class=b href=/archive/7z>7-Zip</a></p>
+<table>{rows}</table></div>
+<script>
+const D={{
+en:{{title:'SuperCopy Direct Share',sub:'Browser direct download mode (no app required). Click any file to download directly.',dl:'Download',empty:'Waiting for sender to add files... Refresh in a moment.'}},
+'zh-TW':{{title:'SuperCopy 直接分享',sub:'瀏覽器直連下載模式（無需安裝 App），點擊任一檔案即可開始下載。',dl:'下載',empty:'等待傳送端加入檔案中… 請稍後重新整理。'}},
+'zh-HK':{{title:'SuperCopy 直接分享',sub:'瀏覽器直連下載模式（無需安裝 App），點擊任一檔案即可開始下載。',dl:'下載',empty:'等待傳送端加入檔案中… 請稍後重新整理。'}},
+'zh-CN':{{title:'SuperCopy 直接分享',sub:'浏览器直连下载模式（无需安装应用），点击任意文件即可直接下载。',dl:'下载',empty:'等待发送端添加文件… 请稍后刷新。'}},
+ja:{{title:'SuperCopy ダイレクト共有',sub:'ブラウザ直接ダウンロードモード（アプリ不要）。ファイルをクリックしてダウンロードできます。',dl:'ダウンロード',empty:'送信側のファイル追加を待機中… しばらくして更新してください。'}},
+de:{{title:'SuperCopy Direktfreigabe',sub:'Browser-Direktdownload (keine App erforderlich). Zum Herunterladen auf eine Datei klicken.',dl:'Herunterladen',empty:'Warte auf Dateien vom Absender… Bitte kurz aktualisieren.'}}
+}};
+function nl(c){{c=String(c||'').toLowerCase();if(c.startsWith('zh-tw'))return'zh-TW';if(c.startsWith('zh-hk'))return'zh-HK';if(c.startsWith('zh'))return'zh-CN';if(c.startsWith('ja'))return'ja';if(c.startsWith('de'))return'de';return'en';}}
+function esc(s){{return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}}
+function setL(c){{const l=nl(c);localStorage.setItem('sc_dl_lang',l);document.getElementById('ls').value=l;const m=D[l]||D.en;document.querySelectorAll('[data-i18n]').forEach(e=>{{const k=e.getAttribute('data-i18n');if(m[k])e.textContent=m[k];}});}}
+setL(localStorage.getItem('sc_dl_lang')||document.documentElement.getAttribute('data-default-lang')||navigator.language||'en');
+let lastSig='';
+async function pollFiles(){{try{{const r=await fetch('/api/files',{{cache:'no-store'}});if(r.status===403){{document.body.innerHTML='<div class="c e"><h2>Access Denied</h2><p>Disconnected or blocked by host.</p></div>';return;}}if(!r.ok)return;const d=await r.json();const sig=JSON.stringify(d.files||[]);if(sig===lastSig)return;lastSig=sig;const tb=document.querySelector('tbody');if(!tb)return;const l=localStorage.getItem('sc_dl_lang')||'en';const m=D[l]||D.en;if(!d.files||!d.files.length){{tb.innerHTML='<tr><td colspan="3" class="e" data-i18n="empty">'+esc(m.empty)+'</td></tr>';return;}}tb.innerHTML=d.files.map(f=>'<tr><td class="n">'+esc(f.name)+'</td><td class="s">'+esc(f.size)+'</td><td class="a"><a class="b" data-i18n="dl" href="/download/'+f.id+'">'+esc(m.dl)+'</a></td></tr>').join('');}}catch(_e){{}}}}
+setInterval(pollFiles,3000);
+</script></body></html>"##
     )
 }
 
@@ -166,12 +427,41 @@ pub fn serve_http_fallback_request(
     stream: &mut TcpStream,
     files: &[(ManifestFileEntry, PathBuf)],
 ) -> Result<(), String> {
+    serve_http_fallback_request_with_registry(stream, files, None, None)
+}
+
+/// Serves one HTTP/1.1 request while optionally tracking live browser visitors and honoring kicks/blocks.
+pub fn serve_http_fallback_request_with_registry(
+    stream: &mut TcpStream,
+    files: &[(ManifestFileEntry, PathBuf)],
+    peer_ip: Option<&str>,
+    registry: Option<&ShareVisitorRegistry>,
+) -> Result<(), String> {
+    serve_http_fallback_request_full(stream, files, peer_ip, registry, None)
+}
+
+/// Serves one HTTP/1.1 request with visitor tracking, kick/block enforcement, real forwarded IP
+/// resolution (`CF-Connecting-IP` / `X-Forwarded-For`), and cooperative cancellation.
+pub fn serve_http_fallback_request_full(
+    stream: &mut TcpStream,
+    files: &[(ManifestFileEntry, PathBuf)],
+    peer_ip: Option<&str>,
+    registry: Option<&ShareVisitorRegistry>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let socket_ip = peer_ip
+        .map(str::to_owned)
+        .or_else(|| stream.peer_addr().ok().map(|a| a.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_owned());
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
     let mut req_buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         let n = stream
             .read(&mut chunk)
             .map_err(|e| format!("HTTP fallback read error: {e}"))?;
@@ -191,21 +481,84 @@ pub fn serve_http_fallback_request(
     }
 
     let req_text = String::from_utf8_lossy(&req_buf);
+    let resolved_ip = resolve_forwarded_client_ip(&req_text, &socket_ip);
+    if let Some(reg) = registry {
+        if reg.is_denied(&resolved_ip) || reg.is_denied(&socket_ip) {
+            let body = if reg.is_blocked(&resolved_ip) || reg.is_blocked(&socket_ip) {
+                "<!doctype html><html><body style=\"font-family:sans-serif;text-align:center;padding:48px\"><h2>403 Forbidden</h2><p>Access blocked by host.</p></body></html>"
+            } else {
+                "<!doctype html><html><body style=\"font-family:sans-serif;text-align:center;padding:48px\"><h2>403 Disconnected</h2><p>Disconnected by host.</p></body></html>"
+            };
+            let hdr = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            return Ok(());
+        }
+    }
     let first_line = req_text.lines().next().unwrap_or("");
+    let user_agent = req_text
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("user-agent") {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
     let path_only = raw_target.split('?').next().unwrap_or("/");
 
+    if method == "OPTIONS" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        return Ok(());
+    }
     if method != "GET" && method != "HEAD" {
         let _ = stream.write_all(
-            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nConnection: close\r\n\r\n",
         );
         return Ok(());
     }
     let is_head = method == "HEAD";
 
+    if path_only == "/api/files" {
+        let mut items = Vec::with_capacity(files.len());
+        for (entry, _) in files {
+            items.push(format!(
+                "{{\"id\":{},\"name\":\"{}\",\"size\":\"{}\"}}",
+                entry.file_id,
+                json_escape_str(&entry.relative_path),
+                format_human_size(entry.size),
+            ));
+        }
+        let json = format!("{{\"files\":[{}]}}", items.join(","));
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            json.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(json.as_bytes());
+        }
+        let _ = stream.flush();
+        return Ok(());
+    }
+
     if path_only == "/" || path_only == "/index.html" {
+        if let Some(reg) = registry {
+            reg.record(&resolved_ip, user_agent, ShareVisitorState::Viewing);
+        }
         let html = render_download_index_html(files);
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -223,6 +576,63 @@ pub fn serve_http_fallback_request(
         return Ok(());
     }
 
+    if let Some(format) = match path_only {
+        "/archive/zip" => Some(super::transfer_archive::Format::Zip),
+        "/archive/7z" => Some(super::transfer_archive::Format::SevenZip),
+        _ => None,
+    } {
+        use std::sync::atomic::AtomicBool;
+        static PACKING: AtomicBool = AtomicBool::new(false);
+        let name = format!("SuperCopy.{}", format.extension());
+        if is_head {
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                content_disposition_attachment(&name));
+            return stream.write_all(response.as_bytes()).map_err(|e| e.to_string());
+        }
+        if PACKING.swap(true, Ordering::AcqRel) {
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
+        }
+        struct PackSlot;
+        impl Drop for PackSlot {
+            fn drop(&mut self) { PACKING.store(false, Ordering::Release); }
+        }
+        let slot = PackSlot;
+        let generation = registry.map(|reg| reg.record(&resolved_ip, user_agent,
+            ShareVisitorState::Downloading(name.clone()))).unwrap_or(0);
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || registry.is_some_and(|reg| reg.is_kicked_or_blocked(&resolved_ip, generation));
+        let archive = match super::transfer_archive::pack(files, &std::env::temp_dir(),
+            "SuperCopy", format, &cancelled) {
+            Ok(archive) => archive,
+            Err(error) => {
+                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return Err(error);
+            }
+        };
+        drop(slot);
+        let mut file = File::open(&archive.path).map_err(|e| e.to_string())?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: {}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            content_disposition_attachment(&name));
+        stream.write_all(response.as_bytes()).map_err(|e| e.to_string())?;
+        let mut buffer = vec![0; HTTP_STREAM_BUF_BYTES];
+        let mut remaining = length;
+        while remaining > 0 && !cancelled() {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let n = file.read(&mut buffer[..want]).map_err(|e| e.to_string())?;
+            if n == 0 { return Err("Prepared archive was truncated".into()); }
+            stream.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+        if remaining == 0 {
+            if let Some(reg) = registry {
+                reg.record(&resolved_ip, user_agent, ShareVisitorState::Completed(name));
+            }
+        }
+        return stream.flush().map_err(|e| e.to_string());
+    }
+
     if let Some(id_str) = path_only.strip_prefix("/download/") {
         if let Ok(file_id) = id_str.parse::<u32>() {
             if let Some((entry, abs_path)) = files.iter().find(|(e, _)| e.file_id == file_id) {
@@ -230,6 +640,15 @@ pub fn serve_http_fallback_request(
                     .map_err(|e| format!("Open shared file {:?}: {e}", abs_path))?;
                 let file_size = file.metadata().map(|m| m.len()).unwrap_or(entry.size);
                 let safe_name = sanitize_http_download_filename(&entry.relative_path);
+                let my_gen = registry
+                    .map(|reg| {
+                        reg.record(
+                            &resolved_ip,
+                            user_agent,
+                            ShareVisitorState::Downloading(safe_name.clone()),
+                        )
+                    })
+                    .unwrap_or(0);
 
                 let (status_line, start, end, content_range_hdr) =
                     if let Some((s, e)) = parse_byte_range(&req_text, file_size) {
@@ -252,8 +671,9 @@ pub fn serve_http_fallback_request(
                 } else {
                     end - start + 1
                 };
+                let disposition = content_disposition_attachment(&entry.relative_path);
                 let hdr = format!(
-                    "{status_line}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nAccept-Ranges: bytes\r\n{content_range_hdr}Content-Length: {to_send}\r\nConnection: close\r\n\r\n"
+                    "{status_line}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: {disposition}\r\nAccept-Ranges: bytes\r\n{content_range_hdr}Content-Length: {to_send}\r\nConnection: close\r\n\r\n"
                 );
                 stream
                     .write_all(hdr.as_bytes())
@@ -265,7 +685,18 @@ pub fn serve_http_fallback_request(
                     }
                     let mut buf = vec![0u8; HTTP_STREAM_BUF_BYTES];
                     let mut remaining = to_send;
+                    let mut aborted = false;
                     while remaining > 0 {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            aborted = true;
+                            break;
+                        }
+                        if let Some(reg) = registry {
+                            if reg.is_kicked_or_blocked(&resolved_ip, my_gen) {
+                                aborted = true;
+                                break;
+                            }
+                        }
                         let want = (remaining as usize).min(buf.len());
                         let n = file
                             .read(&mut buf[..want])
@@ -277,6 +708,15 @@ pub fn serve_http_fallback_request(
                             .write_all(&buf[..n])
                             .map_err(|e| format!("Write HTTP body: {e}"))?;
                         remaining -= n as u64;
+                    }
+                    if !aborted {
+                        if let Some(reg) = registry {
+                            reg.record(
+                                &resolved_ip,
+                                user_agent,
+                                ShareVisitorState::Completed(safe_name),
+                            );
+                        }
                     }
                 }
                 let _ = stream.flush();
@@ -766,7 +1206,26 @@ mod tests {
         h.join().unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK"));
         assert!(resp.contains("/download/7"));
-        assert!(resp.len() < 3072);
+        assert!(resp.contains("/archive/zip"));
+        assert!(resp.contains("/archive/7z"));
+        assert!(resp.len() < 6144);
+        for (ext, magic) in [("zip", &b"PK\x03\x04"[..]), ("7z", &b"7z\xbc\xaf\x27\x1c"[..])] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shared = files.clone();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                serve_http_fallback_request(&mut stream, &shared).unwrap();
+            });
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET /archive/{ext} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            worker.join().unwrap();
+            let offset = response.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(response[offset + 4..].starts_with(magic));
+        }
 
         // 2. GET /download/7 with Range: bytes=4-9 -> 206 Partial Content ("456789")
         let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -824,5 +1283,25 @@ mod tests {
         // Degenerate inputs never divide by zero.
         assert_eq!(qr_cell_and_quiet(0.0, 29), (1.0, 4.0));
         assert_eq!(qr_cell_and_quiet(134.0, 0), (1.0, 4.0));
+    }
+
+    #[test]
+    fn visitor_registry_and_localized_download_html() {
+        let reg = ShareVisitorRegistry::default();
+        let g = reg.record("10.0.0.5", "Mozilla/5.0 (Windows NT 10.0) Edg/124.0", ShareVisitorState::Viewing);
+        assert!(!reg.is_kicked_or_blocked("10.0.0.5", g));
+        reg.kick("10.0.0.5");
+        assert!(reg.is_kicked_or_blocked("10.0.0.5", g));
+        reg.set_blocked("10.0.0.5", true);
+        assert!(reg.is_blocked("10.0.0.5"));
+        let snap = reg.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].browser, "Edge");
+
+        let html = render_download_index_html(&[]);
+        assert!(html.contains("color-scheme:dark light"));
+        assert!(html.contains("'zh-TW'"));
+        assert!(html.contains("ja:"));
+        assert!(html.contains("de:"));
     }
 }

@@ -202,6 +202,36 @@ pub fn is_virtual_fs(file_system: &str) -> bool {
     VIRTUAL_FS.iter().any(|m| fs.contains(m))
 }
 
+/// Returns `true` when `path` targets a WSL2 Plan 9 (9P) share (`\\wsl$\...`,
+/// `\\wsl.localhost\...`, or extended `\\?\UNC\wsl$\...` / `\\?\UNC\wsl.localhost\...`).
+pub fn is_wsl_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix(r"\\?\unc\") {
+        r
+    } else if let Some(r) = lower.strip_prefix(r"\\") {
+        r
+    } else {
+        return false;
+    };
+    rest.starts_with("wsl$\\")
+        || rest == "wsl$"
+        || rest.starts_with("wsl.localhost\\")
+        || rest == "wsl.localhost"
+}
+
+/// Returns `true` when `path` resides on a `DRIVE_CDROM` volume (physical optical drive or
+/// mounted `.iso` virtual drive).
+pub fn is_cdrom_drive(path: &str) -> bool {
+    let Some(letter) = extract_drive_letter(path) else {
+        return false;
+    };
+    let root = format!("{letter}:\\");
+    let wide = to_wide(&root);
+    // SAFETY: `wide` is NUL-terminated.
+    unsafe { GetDriveTypeW(PCWSTR::from_raw(wide.as_ptr())) == DRIVE_CDROM }
+}
+
 /// Classifies a drive into `"Cloud"`, `"Virtual"`, `"Network"`, `"CD-ROM"`, `"RAM disk"`,
 /// `"Removable"`, `"Fixed"`, `"No root"`, or `"Unknown"`.
 pub fn classify_drive_kind(
@@ -643,4 +673,45 @@ mod tests {
             "Virtual"
         );
     }
+
+    #[test]
+    fn wsl_path_detection_handles_standard_and_extended_unc() {
+        assert!(is_wsl_path(r"\\wsl$\Ubuntu\home\user\project"));
+        assert!(is_wsl_path(r"\\WSL.LOCALHOST\Debian\etc\hosts"));
+        assert!(is_wsl_path(r"\\?\UNC\wsl$\Ubuntu\var\log"));
+        assert!(is_wsl_path(r"\\?\UNC\wsl.localhost\Arch\tmp"));
+        assert!(is_wsl_path("//wsl.localhost/Ubuntu/home"));
+        assert!(!is_wsl_path(r"\\fileserver\share\wsl$\file.txt"));
+        assert!(!is_wsl_path(r"C:\wsl$\file.txt"));
+    }
+}
+
+
+/// Reported filesystem capabilities, independent of a drive's media type.
+#[derive(Clone, Debug, Default)]
+pub struct VolumeCapabilities {
+    pub filesystem: String,
+    pub supports_ads: bool,
+    pub supports_acl: bool,
+    pub supports_case_sensitive_names: bool,
+    pub read_only: bool,
+    pub optical: bool,
+}
+
+pub fn volume_capabilities(drive: char) -> Option<VolumeCapabilities> {
+    let name = to_wide(&format!("{}:\\", drive.to_ascii_uppercase()));
+    let mut fs = [0u16; 64];
+    let mut flags = 0;
+    unsafe {
+        GetVolumeInformationW(PCWSTR::from_raw(name.as_ptr()), None, None, None, Some(&mut flags), Some(&mut fs))
+    }.ok()?;
+    let filesystem = String::from_utf16_lossy(&fs[..fs.iter().position(|&v| v == 0).unwrap_or(fs.len())]);
+    Some(VolumeCapabilities {
+        optical: filesystem.eq_ignore_ascii_case("UDF") || filesystem.eq_ignore_ascii_case("CDFS"),
+        filesystem,
+        supports_ads: flags & 0x0004_0000 != 0, // FILE_NAMED_STREAMS
+        supports_acl: flags & 0x0000_0008 != 0, // FILE_PERSISTENT_ACLS
+        supports_case_sensitive_names: flags & 0x0000_0001 != 0,
+        read_only: flags & 0x0008_0000 != 0,
+    })
 }

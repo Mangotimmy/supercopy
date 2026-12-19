@@ -36,6 +36,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
     D2D1_SHADOW_PROP_COLOR, D2D1_SPRITE_OPTIONS_NONE,
 };
+use windows::Win32::Graphics::DirectComposition::{
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_3,
@@ -317,7 +320,11 @@ pub struct D2dBackend {
     sprite_queue: std::cell::RefCell<IconSpriteQueue>,
     pub swap_chain: IDXGISwapChain1,
     pub target_bitmap: Option<ID2D1Bitmap1>,
+    _dcomp_device: Option<IDCompositionDevice>,
+    _dcomp_target: Option<IDCompositionTarget>,
+    _dcomp_visual: Option<IDCompositionVisual>,
     pub uses_composition_alpha: bool,
+    pub system_backdrop_active: bool,
     pub dirty_rect_prev: Option<RECT>,
     pub dirty_rect_curr: Option<RECT>,
     pub has_presented_full_frame: bool,
@@ -416,12 +423,45 @@ impl D2dBackend {
         let dc = unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
             .map_err(|e| format!("CreateDeviceContext failed: {e}"))?;
 
-        // Use `CreateSwapChainForHwnd` (`DXGI_ALPHA_MODE_IGNORE`) with 1px DWM top margin so
-        // native Win32 GDI WS_CHILD controls (`settings_view`, `search_edit`, `edit`) composite
-        // cleanly with exact Fluent colors and zero GDI redirection-surface ghosting.
-        let uses_composition_alpha = false;
-        let _ = apply_win11_system_backdrop(hwnd, false);
-        let swap_chain = Self::create_hwnd_swapchain(&dxgi_factory, &d3d_device, hwnd, width, height)?;
+        // On Windows 11 22H2+ (build >= 22621), create a single permanent DirectComposition
+        // premultiplied-alpha swapchain from startup (`topmost = false` so native WS_CHILD
+        // EDITs composite cleanly on top). Never mixing `CreateSwapChainForHwnd` and
+        // `CreateSwapChainForComposition` on the same HWND eliminates frozen ghost frames
+        // when switching between Solid, Liquid Glass, Mica, Mica Alt, and Acrylic.
+        let (swap_chain, dcomp_device, dcomp_target, dcomp_visual, uses_composition_alpha) =
+            if windows_build >= 22621 {
+                match Self::create_composition_swapchain(
+                    &dxgi_factory,
+                    &d3d_device,
+                    &dxgi_device,
+                    hwnd,
+                    width,
+                    height,
+                ) {
+                    Ok((sc, dev, tgt, vis)) => (sc, Some(dev), Some(tgt), Some(vis), true),
+                    Err(_) => {
+                        let _ = apply_win11_system_backdrop(hwnd, false);
+                        let sc = Self::create_hwnd_swapchain(
+                            &dxgi_factory,
+                            &d3d_device,
+                            hwnd,
+                            width,
+                            height,
+                        )?;
+                        (sc, None, None, None, false)
+                    }
+                }
+            } else {
+                let _ = apply_win11_system_backdrop(hwnd, false);
+                let sc = Self::create_hwnd_swapchain(
+                    &dxgi_factory,
+                    &d3d_device,
+                    hwnd,
+                    width,
+                    height,
+                )?;
+                (sc, None, None, None, false)
+            };
 
         let dc3 = dc.cast::<ID2D1DeviceContext3>().ok();
         let sprite_batch = dc3
@@ -444,7 +484,11 @@ impl D2dBackend {
             sprite_queue: std::cell::RefCell::new(IconSpriteQueue::default()),
             swap_chain,
             target_bitmap: None,
+            _dcomp_device: dcomp_device,
+            _dcomp_target: dcomp_target,
+            _dcomp_visual: dcomp_visual,
             uses_composition_alpha,
+            system_backdrop_active: false,
             dirty_rect_prev: None,
             dirty_rect_curr: None,
             has_presented_full_frame: false,
@@ -453,6 +497,128 @@ impl D2dBackend {
         };
         backend.bind_backbuffer(dpi)?;
         Ok(backend)
+    }
+
+    fn create_composition_swapchain(
+        dxgi_factory: &IDXGIFactory2,
+        d3d_device: &ID3D11Device,
+        dxgi_device: &IDXGIDevice,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+    ) -> Result<
+        (
+            IDXGISwapChain1,
+            IDCompositionDevice,
+            IDCompositionTarget,
+            IDCompositionVisual,
+        ),
+        String,
+    > {
+        use windows::core::{Interface, GUID, PCSTR, PCWSTR};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        type DCompositionCreateDeviceFn = unsafe extern "system" fn(
+            dxgi_device: *mut core::ffi::c_void,
+            iid: *const GUID,
+            dcomp_device: *mut *mut core::ffi::c_void,
+        ) -> HRESULT;
+
+        let wide: Vec<u16> = "dcomp.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) }
+            .map_err(|e| format!("LoadLibraryW(dcomp.dll) failed: {e}"))?;
+        let proc = unsafe { GetProcAddress(module, PCSTR::from_raw(b"DCompositionCreateDevice\0".as_ptr())) }
+            .ok_or_else(|| "DCompositionCreateDevice not found in dcomp.dll".to_string())?;
+        let create_fn: DCompositionCreateDeviceFn = unsafe { std::mem::transmute(proc) };
+
+        let mut raw_dev: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = unsafe { create_fn(dxgi_device.as_raw(), &IDCompositionDevice::IID, &mut raw_dev) };
+        if hr.is_err() || raw_dev.is_null() {
+            return Err(format!("DCompositionCreateDevice failed: 0x{:08X}", hr.0 as u32));
+        }
+        let dcomp_device: IDCompositionDevice = unsafe { IDCompositionDevice::from_raw(raw_dev) };
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width.max(1),
+            Height: height.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain = unsafe {
+            dxgi_factory.CreateSwapChainForComposition(d3d_device, &desc, None)
+        }
+        .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+
+        // topmost = false places the D2D visual BEHIND native Win32 WS_CHILD controls (EDITs)
+        // while letting DWM Mica / Mica Alt / Acrylic shine through transparent pixels.
+        let target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, false) }
+            .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+        let visual = unsafe { dcomp_device.CreateVisual() }
+            .map_err(|e| format!("CreateVisual failed: {e}"))?;
+        unsafe {
+            visual
+                .SetContent(&swap_chain)
+                .map_err(|e| format!("SetContent failed: {e}"))?;
+            target
+                .SetRoot(&visual)
+                .map_err(|e| format!("SetRoot failed: {e}"))?;
+            dcomp_device
+                .Commit()
+                .map_err(|e| format!("DComposition Commit failed: {e}"))?;
+        }
+        Ok((swap_chain, dcomp_device, target, visual))
+    }
+
+    /// Switches live between Windows 11 DirectComposition transparent backdrop
+    /// (`mica`, `mica_alt`, `acrylic`) and opaque HWND swapchain (`solid`, `liquid_glass`).
+    pub fn set_backdrop_material(
+        &mut self,
+        hwnd: HWND,
+        material: &str,
+        _dpi: u32,
+    ) -> Result<bool, String> {
+        self.system_backdrop_active = false;
+        self.has_presented_full_frame = false;
+        self.dirty_rect_prev = None;
+        self.dirty_rect_curr = None;
+        if hwnd.is_invalid() || query_windows_build() < 22621 {
+            return Ok(false);
+        }
+        let requested = match material {
+            "mica" => 2i32,
+            "acrylic" => 3,
+            "mica_alt" => 4,
+            _ => 1,
+        };
+        let enabled = requested != 1 && self.uses_composition_alpha && system_transparency_enabled();
+        let apply = |active: bool| unsafe {
+            let margins = if active {
+                windows::Win32::UI::Controls::MARGINS {
+                    cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1,
+                }
+            } else {
+                windows::Win32::UI::Controls::MARGINS {
+                    cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0,
+                }
+            };
+            let backdrop = if active { requested } else { 1 };
+            windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins)?;
+            DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(38), (&backdrop as *const i32).cast(), 4)
+        };
+        if let Err(error) = apply(enabled) {
+            let _ = apply(false);
+            return Err(error.to_string());
+        }
+        self.system_backdrop_active = enabled;
+        Ok(enabled)
     }
 
     fn create_hwnd_swapchain(
@@ -1273,4 +1439,19 @@ mod tests {
                 .expect("EndDraw must succeed without D2DERR_WRONG_FACTORY");
         }
     }
+}
+
+
+fn system_transparency_enabled() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value = 1u32;
+    let mut size = 4u32;
+    let result = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"), RRF_RT_REG_DWORD, None,
+            Some((&mut value as *mut u32).cast()), Some(&mut size))
+    };
+    result.0 != 0 || value != 0
 }

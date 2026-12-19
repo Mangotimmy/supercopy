@@ -17,5 +17,6 @@
 
 pub mod core;
 pub mod net_transfer;
+pub mod p2p;
 pub mod platform;
 pub mod ui;

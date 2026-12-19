@@ -315,6 +315,20 @@ pub enum ColorToken {
     BadgeDisk,
     /// Document file badge color.
     BadgeDoc,
+    /// Isolated sidebar background (never bleeds into text inputs, dropdowns, or footer).
+    SidebarBackground,
+    /// WCAG AA primary text color paired against `SidebarBackground`.
+    SidebarTextPrimary,
+    /// WCAG AA secondary text color paired against `SidebarBackground`.
+    SidebarTextSecondary,
+    /// WCAG AA primary text color paired against `Surface` (cards).
+    CardTextPrimary,
+    /// WCAG AA secondary text color paired against `Surface` (cards).
+    CardTextSecondary,
+    /// WCAG AA primary text color paired against `Canvas`.
+    CanvasTextPrimary,
+    /// WCAG AA secondary text color paired against `Canvas`.
+    CanvasTextSecondary,
     /// Sentinel (not a color slot); equals the palette length.
     Count,
 }
@@ -374,6 +388,13 @@ pub const fn make_light_palette() -> Palette {
     colors[ColorToken::BadgeArchive as usize] = K_BADGE_ARCHIVE;
     colors[ColorToken::BadgeDisk as usize] = K_BADGE_DISK;
     colors[ColorToken::BadgeDoc as usize] = K_BADGE_DOC;
+    colors[ColorToken::SidebarBackground as usize] = K_FLUENT_SIDEBAR_BG;
+    colors[ColorToken::SidebarTextPrimary as usize] = K_TEXT_PRIMARY;
+    colors[ColorToken::SidebarTextSecondary as usize] = K_TEXT_SECONDARY;
+    colors[ColorToken::CardTextPrimary as usize] = K_TEXT_PRIMARY;
+    colors[ColorToken::CardTextSecondary as usize] = K_TEXT_SECONDARY;
+    colors[ColorToken::CanvasTextPrimary as usize] = K_TEXT_PRIMARY;
+    colors[ColorToken::CanvasTextSecondary as usize] = K_TEXT_SECONDARY;
     Palette { colors }
 }
 
@@ -417,6 +438,13 @@ pub const fn make_dark_palette() -> Palette {
     colors[ColorToken::BadgeArchive as usize] = dark::K_BADGE_ARCHIVE;
     colors[ColorToken::BadgeDisk as usize] = dark::K_BADGE_DISK;
     colors[ColorToken::BadgeDoc as usize] = dark::K_BADGE_DOC;
+    colors[ColorToken::SidebarBackground as usize] = dark::K_SURFACE_SUNKEN;
+    colors[ColorToken::SidebarTextPrimary as usize] = dark::K_TEXT_PRIMARY;
+    colors[ColorToken::SidebarTextSecondary as usize] = dark::K_TEXT_SECONDARY;
+    colors[ColorToken::CardTextPrimary as usize] = dark::K_TEXT_PRIMARY;
+    colors[ColorToken::CardTextSecondary as usize] = dark::K_TEXT_SECONDARY;
+    colors[ColorToken::CanvasTextPrimary as usize] = dark::K_TEXT_PRIMARY;
+    colors[ColorToken::CanvasTextSecondary as usize] = dark::K_TEXT_SECONDARY;
     Palette { colors }
 }
 
@@ -485,6 +513,13 @@ pub fn high_contrast_palette() -> Palette {
     set(ColorToken::BadgeArchive, window_text);
     set(ColorToken::BadgeDisk, highlight);
     set(ColorToken::BadgeDoc, window_text);
+    set(ColorToken::SidebarBackground, window);
+    set(ColorToken::SidebarTextPrimary, window_text);
+    set(ColorToken::SidebarTextSecondary, window_text);
+    set(ColorToken::CardTextPrimary, window_text);
+    set(ColorToken::CardTextSecondary, window_text);
+    set(ColorToken::CanvasTextPrimary, window_text);
+    set(ColorToken::CanvasTextSecondary, window_text);
     palette
 }
 
@@ -496,6 +531,439 @@ pub fn to_d2d1(color: Color) -> D2D1_COLOR_F {
         b: (color.rgb & 0xFF) as f32 / 255.0,
         a: color.alpha,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Built-in Color Theme Presets & WCAG 2.1 AA Accessible Contrast Engine
+// ---------------------------------------------------------------------------------------------
+
+/// Concrete 0xRRGGBB colors for one built-in theme preset (shared by `renderer.rs` and `settings_view.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePresetColors {
+    pub canvas: u32,
+    pub surface: u32,
+    pub surface_raised: u32,
+    pub sidebar: u32,
+    pub border: u32,
+    pub accent: u32,
+}
+
+/// Formats a packed `0xRRGGBB` value as uppercase `#RRGGBB`.
+pub fn rgb_to_hex(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0x00FF_FFFF)
+}
+
+/// Parses `#RRGGBB` into `0xRRGGBB`.
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    raw.trim()
+        .strip_prefix('#')
+        .filter(|h| h.len() == 6)
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+}
+
+/// Returns the canonical colors for any built-in color theme preset (`"default"`, `"nord"`,
+/// `"dracula"`, `"catppuccin"`, `"tokyo_night"`, `"rose_pine"`, `"forest"`, `"ocean"`,
+/// `"midnight_oled"`, `"solarized"`).
+pub fn preset_theme_colors(preset: &str, dark: bool) -> ThemePresetColors {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "nord" => ThemePresetColors {
+            canvas: 0x2E3440,
+            surface: 0x3B4252,
+            surface_raised: 0x434C5E,
+            sidebar: 0x272C36,
+            border: 0x4C566A,
+            accent: 0x88C0D0,
+        },
+        "dracula" => ThemePresetColors {
+            canvas: 0x282A36,
+            surface: 0x313444,
+            surface_raised: 0x3B3F52,
+            sidebar: 0x21222C,
+            border: 0x44475A,
+            accent: 0xBD93F9,
+        },
+        "catppuccin" => ThemePresetColors {
+            canvas: 0x1E1E2E,
+            surface: 0x28283D,
+            surface_raised: 0x313244,
+            sidebar: 0x181825,
+            border: 0x45475A,
+            accent: 0x89B4FA,
+        },
+        "tokyo_night" => ThemePresetColors {
+            canvas: 0x1A1B26,
+            surface: 0x24283B,
+            surface_raised: 0x2C3147,
+            sidebar: 0x16161E,
+            border: 0x3B4261,
+            accent: 0x7AA2F7,
+        },
+        "rose_pine" => ThemePresetColors {
+            canvas: 0x191724,
+            surface: 0x1F1D2E,
+            surface_raised: 0x26233A,
+            sidebar: 0x14121D,
+            border: 0x403D52,
+            accent: 0xEBBCBA,
+        },
+        "forest" => ThemePresetColors {
+            canvas: 0x151D18,
+            surface: 0x1E2A22,
+            surface_raised: 0x26352B,
+            sidebar: 0x101612,
+            border: 0x34473B,
+            accent: 0x34D399,
+        },
+        "ocean" => ThemePresetColors {
+            canvas: 0x0F172A,
+            surface: 0x1E293B,
+            surface_raised: 0x263449,
+            sidebar: 0x0B1120,
+            border: 0x334155,
+            accent: 0x38BDF8,
+        },
+        "midnight_oled" => ThemePresetColors {
+            canvas: 0x000000,
+            surface: 0x0D0D10,
+            surface_raised: 0x16161B,
+            sidebar: 0x050507,
+            border: 0x27272A,
+            accent: 0x0EA5E9,
+        },
+        "solarized" => ThemePresetColors {
+            canvas: 0x002B36,
+            surface: 0x073642,
+            surface_raised: 0x0D4250,
+            sidebar: 0x00212B,
+            border: 0x245361,
+            accent: 0x268BD2,
+        },
+        _ if dark => ThemePresetColors {
+            canvas: dark::K_CANVAS.rgb,
+            surface: dark::K_SURFACE.rgb,
+            surface_raised: dark::K_SURFACE_RAISED.rgb,
+            sidebar: dark::K_SURFACE_SUNKEN.rgb,
+            border: dark::K_BORDER_SUBTLE.rgb,
+            accent: dark::K_ACCENT.rgb,
+        },
+        _ => ThemePresetColors {
+            canvas: K_CANVAS.rgb,
+            surface: K_SURFACE.rgb,
+            surface_raised: K_SURFACE_RAISED.rgb,
+            sidebar: K_FLUENT_SIDEBAR_BG.rgb,
+            border: K_BORDER_SUBTLE.rgb,
+            accent: K_ACCENT.rgb,
+        },
+    }
+}
+
+/// WCAG 2.1 relative luminance (`0.0` black .. `1.0` white) for an sRGB `0xRRGGBB` color.
+pub fn relative_luminance(rgb: u32) -> f32 {
+    fn channel(c: u32) -> f32 {
+        let s = (c & 0xFF) as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = channel(rgb >> 16);
+    let g = channel(rgb >> 8);
+    let b = channel(rgb);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// WCAG 2.1 contrast ratio (`1.0` .. `21.0`) between two `0xRRGGBB` colors.
+pub fn contrast_ratio(fg: u32, bg: u32) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Linearly blends two `0xRRGGBB` colors (`t = 0.0` → `a`, `t = 1.0` → `b`).
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let k = t.clamp(0.0, 1.0);
+    let mix_c = |ca: u32, cb: u32| -> u32 {
+        let va = (ca & 0xFF) as f32;
+        let vb = (cb & 0xFF) as f32;
+        (va + (vb - va) * k).round().clamp(0.0, 255.0) as u32
+    };
+    (mix_c(a >> 16, b >> 16) << 16) | (mix_c(a >> 8, b >> 8) << 8) | mix_c(a, b)
+}
+
+/// Computes a WCAG 2.1 AA (`>= 4.5:1`) `(primary_text, secondary_text)` pair for any background.
+/// Because `max(contrast(#FFFFFF, bg), contrast(#000000, bg)) >= sqrt(21) ≈ 4.58 > 4.5`, every
+/// 24-bit RGB background is mathematically guaranteed to reach WCAG AA readability.
+pub fn best_text_pair_on(bg: u32) -> (u32, u32) {
+    let white_cr = contrast_ratio(0xFFFFFF, bg);
+    let black_cr = contrast_ratio(0x000000, bg);
+    let use_light = white_cr >= black_cr;
+    let primary = if use_light {
+        0xFFFFFF
+    } else if contrast_ratio(0x111113, bg) >= 4.5 {
+        0x111113
+    } else {
+        0x000000
+    };
+    // Try progressively softer secondary shades while strictly preserving >= 4.5:1 AA contrast.
+    let target_soft = if use_light { 0xD4D4D8 } else { 0x3F3F46 };
+    let secondary = if contrast_ratio(target_soft, bg) >= 4.5 {
+        target_soft
+    } else {
+        let mut best = primary;
+        for step in [0.18f32, 0.12, 0.06] {
+            let cand = mix_rgb(primary, bg, step);
+            if contrast_ratio(cand, bg) >= 4.5 {
+                best = cand;
+                break;
+            }
+        }
+        best
+    };
+    (primary, secondary)
+}
+
+/// Computes a WCAG 2.1 AA-friendly `(border_control, border_subtle)` pair for any surface.
+pub fn best_border_on(bg: u32) -> (u32, u32) {
+    let is_dark = relative_luminance(bg) < 0.22;
+    let pole = if is_dark { 0xFFFFFF } else { 0x000000 };
+    let mut ctrl = mix_rgb(bg, pole, 0.45);
+    if contrast_ratio(ctrl, bg) < 3.0 {
+        for t in [0.55f32, 0.65, 0.78, 0.90, 1.0] {
+            let cand = mix_rgb(bg, pole, t);
+            ctrl = cand;
+            if contrast_ratio(cand, bg) >= 3.0 {
+                break;
+            }
+        }
+    }
+    let subtle = mix_rgb(bg, pole, 0.18);
+    (ctrl, subtle)
+}
+
+/// Derives a clean, legible input/dropdown fill from the active card/canvas color (isolated from sidebar).
+pub fn derive_input_surface(card_rgb: u32, canvas_rgb: u32) -> u32 {
+    let lum = relative_luminance(card_rgb);
+    if lum < 0.22 {
+        // Dark or rich card: subtly darken toward canvas/black so input wells stay crisp and distinct.
+        mix_rgb(card_rgb, mix_rgb(canvas_rgb, 0x09090B, 0.55), 0.42)
+    } else {
+        // Light/bright card: clean subtle neutral well.
+        mix_rgb(card_rgb, 0xF3F4F6, 0.55)
+    }
+}
+
+/// Derives a subtle hover fill relative to a surface.
+pub fn derive_hover_surface(surface_rgb: u32) -> u32 {
+    if relative_luminance(surface_rgb) < 0.22 {
+        mix_rgb(surface_rgb, 0xFFFFFF, 0.10)
+    } else {
+        mix_rgb(surface_rgb, 0x000000, 0.08)
+    }
+}
+
+/// Derives an elevated/popover surface relative to a card surface.
+pub fn derive_raised_surface(surface_rgb: u32) -> u32 {
+    if relative_luminance(surface_rgb) < 0.22 {
+        mix_rgb(surface_rgb, 0xFFFFFF, 0.07)
+    } else {
+        mix_rgb(surface_rgb, 0xFFFFFF, 0.35)
+    }
+}
+
+/// Derives `(accent_hover, accent_pressed, accent_subtle, text_on_accent)` with WCAG AA text contrast.
+pub fn derive_accent_variants(accent_rgb: u32, surface_rgb: u32) -> (u32, u32, u32, u32) {
+    let is_dark_accent = relative_luminance(accent_rgb) < 0.28;
+    let hover = if is_dark_accent {
+        mix_rgb(accent_rgb, 0xFFFFFF, 0.14)
+    } else {
+        mix_rgb(accent_rgb, 0x000000, 0.12)
+    };
+    let pressed = mix_rgb(accent_rgb, 0x000000, 0.22);
+    let subtle = mix_rgb(surface_rgb, accent_rgb, 0.20);
+    let text_on_accent = if contrast_ratio(0xFFFFFF, accent_rgb) >= contrast_ratio(0x000000, accent_rgb) {
+        0xFFFFFF
+    } else if contrast_ratio(0x111113, accent_rgb) >= 4.5 {
+        0x111113
+    } else {
+        0x000000
+    };
+    (hover, pressed, subtle, text_on_accent)
+}
+
+/// Returns `true` when any custom color would fail WCAG AA (`< 4.5:1`) with the default dark/light
+/// text color, indicating that automatic WCAG AA contrast adjustment is actively protecting readability.
+pub fn custom_colors_triggered_contrast_guard(
+    canvas: Option<u32>,
+    surface: Option<u32>,
+    sidebar: Option<u32>,
+    accent: Option<u32>,
+    dark: bool,
+) -> bool {
+    let default_text = if dark { dark::K_TEXT_PRIMARY.rgb } else { K_TEXT_PRIMARY.rgb };
+    let default_sec = if dark { dark::K_TEXT_SECONDARY.rgb } else { K_TEXT_SECONDARY.rgb };
+    for bg in [canvas, surface, sidebar].into_iter().flatten() {
+        if contrast_ratio(default_text, bg) < 4.5 || contrast_ratio(default_sec, bg) < 4.5 {
+            return true;
+        }
+    }
+    if let Some(acc) = accent {
+        let default_on_acc = if dark { dark::K_TEXT_ON_ACCENT.rgb } else { K_TEXT_ON_ACCENT.rgb };
+        if contrast_ratio(default_on_acc, acc) < 4.5 {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Installed CJK-Safe UI Font Fallback Resolver (Zero `口` Tofu Boxes across Windows Locales)
+// ---------------------------------------------------------------------------------------------
+
+/// Returns the BCP-47 locale tag for DirectWrite `CreateTextFormat` matching `lang`.
+pub fn bcp47_locale_for_language(lang: crate::ui::i18n::Language) -> &'static str {
+    use crate::ui::i18n::Language;
+    match lang {
+        Language::English => "en-US",
+        Language::TraditionalChineseTw => "zh-TW",
+        Language::TraditionalChineseHk => "zh-HK",
+        Language::SimplifiedChinese => "zh-CN",
+        Language::Japanese => "ja-JP",
+        Language::German => "de-DE",
+    }
+}
+
+/// Probes all font family names installed on this Windows machine once per process via `EnumFontFamiliesExW`.
+fn installed_font_families_lower() -> &'static [String] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+        };
+        unsafe extern "system" fn enum_proc(
+            lpelfe: *const LOGFONTW,
+            _lpntme: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> i32 {
+            if lpelfe.is_null() || lparam.0 == 0 {
+                return 1;
+            }
+            let out = &mut *(lparam.0 as *mut Vec<String>);
+            let face = &(*lpelfe).lfFaceName;
+            let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+            if len > 0 {
+                let name = String::from_utf16_lossy(&face[..len]);
+                if !name.starts_with('@') {
+                    out.push(name.to_ascii_lowercase());
+                }
+            }
+            1
+        }
+        let mut names: Vec<String> = Vec::with_capacity(256);
+        unsafe {
+            let dc = GetDC(HWND::default());
+            if !dc.is_invalid() {
+                let mut lf = LOGFONTW::default();
+                lf.lfCharSet = DEFAULT_CHARSET;
+                EnumFontFamiliesExW(
+                    dc,
+                    &lf,
+                    Some(enum_proc),
+                    windows::Win32::Foundation::LPARAM(&mut names as *mut Vec<String> as isize),
+                    0,
+                );
+                let _ = ReleaseDC(HWND::default(), dc);
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    })
+}
+
+/// Checks whether a font family is actually installed on this Windows installation.
+pub fn is_font_installed(family: &str) -> bool {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    installed_font_families_lower()
+        .binary_search(&needle)
+        .is_ok()
+}
+
+/// Resolves the best *installed* CJK-capable system UI font for `lang`, guaranteeing zero `口` tofu
+/// boxes on Windows 7 SP1 through Windows 11 regardless of OS UI language or stripped font packs.
+pub fn resolve_installed_ui_font_for_language(lang: crate::ui::i18n::Language) -> &'static str {
+    use crate::ui::i18n::Language;
+    let candidates: &[&str] = match lang {
+        Language::TraditionalChineseTw | Language::TraditionalChineseHk => &[
+            "Microsoft JhengHei UI",
+            "Microsoft JhengHei",
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "PMingLiU",
+            "SimSun",
+            "Yu Gothic UI",
+            "Meiryo UI",
+            "Segoe UI",
+        ],
+        Language::SimplifiedChinese => &[
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "Microsoft JhengHei UI",
+            "Microsoft JhengHei",
+            "SimSun",
+            "Yu Gothic UI",
+            "Segoe UI",
+        ],
+        Language::Japanese => &[
+            "Yu Gothic UI",
+            "Meiryo UI",
+            "Meiryo",
+            "MS UI Gothic",
+            "Microsoft JhengHei UI",
+            "Microsoft YaHei UI",
+            "Segoe UI",
+        ],
+        Language::English | Language::German => &[
+            "Segoe UI",
+            "Microsoft JhengHei UI",
+            "Microsoft YaHei UI",
+            "Tahoma",
+            "Arial",
+        ],
+    };
+    for &cand in candidates {
+        if is_font_installed(cand) {
+            return cand;
+        }
+    }
+    FONT_FAMILY_FALLBACK
+}
+
+/// Resolves the best installed UI font for the currently active `i18n::current_language()`.
+pub fn resolve_installed_ui_font() -> &'static str {
+    resolve_installed_ui_font_for_language(crate::ui::i18n::current_language())
+}
+
+/// Resolves a DirectWrite font family name: keeps `requested` if installed, otherwise falls back
+/// to the best installed font for `lang` (preferring `Segoe UI Variable Text` on Win11 for Latin).
+pub fn resolve_dwrite_font_family(requested: &str, lang: crate::ui::i18n::Language) -> String {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() && is_font_installed(trimmed) {
+        return trimmed.to_owned();
+    }
+    use crate::ui::i18n::Language;
+    if matches!(lang, Language::English | Language::German) && is_font_installed(FONT_FAMILY_VARIABLE) {
+        return FONT_FAMILY_VARIABLE.to_owned();
+    }
+    resolve_installed_ui_font_for_language(lang).to_owned()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1080,8 +1548,10 @@ mod tests {
             assert_eq!(hex(value), rgb_value, "{token:?} packed rgb");
             assert_eq!(value.alpha, alpha, "{token:?} alpha");
         }
-        assert_eq!(COLOR_TOKEN_COUNT, 37);
+        assert_eq!(COLOR_TOKEN_COUNT, 44);
         assert_eq!(ColorToken::Count as usize, COLOR_TOKEN_COUNT);
+        assert_eq!(hex(palette.colors[token_index(ColorToken::SidebarBackground)]), K_FLUENT_SIDEBAR_BG.rgb);
+        assert_eq!(hex(palette.colors[token_index(ColorToken::SidebarTextPrimary)]), K_TEXT_PRIMARY.rgb);
         assert_eq!(hex(palette.colors[token_index(ColorToken::FolderFill)]), 0xC9_9224);
         assert_eq!(hex(palette.colors[token_index(ColorToken::BadgeVideo)]), 0x88_1798);
         assert_eq!(hex(palette.colors[token_index(ColorToken::BadgeArchive)]), 0xB8_5C00);
@@ -1428,5 +1898,58 @@ mod tests {
         assert_eq!(px(11.0, 120), 14); // 13.75 rounds to 14
         assert_eq!(dip_to_px(24.0, 120), 30.0);
         assert_eq!(dip_to_px(24.0, 0), 24.0);
+    }
+
+    #[test]
+    fn wcag_contrast_engine_guarantees_aa_across_extreme_custom_colors() {
+        for bg in [0x8B5CF6, 0x6C7088, 0x004040, 0xFFFFFF, 0x000000, 0xFCE100, 0x0EA5E9] {
+            let (pri, sec) = best_text_pair_on(bg);
+            assert!(
+                contrast_ratio(pri, bg) >= 4.5,
+                "primary text on #{bg:06X} failed WCAG AA: {}",
+                contrast_ratio(pri, bg)
+            );
+            assert!(
+                contrast_ratio(sec, bg) >= 4.5,
+                "secondary text on #{bg:06X} failed WCAG AA: {}",
+                contrast_ratio(sec, bg)
+            );
+            let (border, _) = best_border_on(bg);
+            assert!(
+                contrast_ratio(border, bg) >= 3.0,
+                "control border on #{bg:06X} failed WCAG 3:1: {}",
+                contrast_ratio(border, bg)
+            );
+            let (_, _, _, on_acc) = derive_accent_variants(bg, 0x1F1F1F);
+            assert!(
+                contrast_ratio(on_acc, bg) >= 4.5,
+                "text on accent #{bg:06X} failed WCAG AA: {}",
+                contrast_ratio(on_acc, bg)
+            );
+        }
+        assert!(custom_colors_triggered_contrast_guard(
+            Some(0x004040),
+            Some(0x6C7088),
+            Some(0x8B5CF6),
+            Some(0x0078D4),
+            true
+        ));
+    }
+
+    #[test]
+    fn preset_theme_colors_and_locale_mapping_cover_all_presets() {
+        let ocean = preset_theme_colors("ocean", true);
+        assert_eq!(rgb_to_hex(ocean.canvas), "#0F172A");
+        assert_eq!(rgb_to_hex(ocean.surface), "#1E293B");
+        assert_eq!(rgb_to_hex(ocean.sidebar), "#0B1120");
+        assert_eq!(rgb_to_hex(ocean.accent), "#38BDF8");
+        assert_eq!(
+            bcp47_locale_for_language(crate::ui::i18n::Language::TraditionalChineseTw),
+            "zh-TW"
+        );
+        assert!(!resolve_installed_ui_font_for_language(
+            crate::ui::i18n::Language::TraditionalChineseTw
+        )
+        .is_empty());
     }
 }

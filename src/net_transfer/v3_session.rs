@@ -374,21 +374,32 @@ pub fn decode_v3_hello_frame(body: &[u8]) -> Option<V3PeerHello> {
 }
 
 /// Bridges [`crate::net_transfer::duplex_session::DuplexEvent`] to [`ShareCodeEvent`].
-fn map_duplex_event_to_share(
+pub(crate) fn map_duplex_event_to_share(
     ev: crate::net_transfer::duplex_session::DuplexEvent,
     on_status: &(dyn Fn(ShareCodeEvent) + Send + Sync),
 ) {
     use crate::net_transfer::duplex_session::DuplexEvent;
     match ev {
+        DuplexEvent::DuplexProgress(snapshot) => on_status(ShareCodeEvent::DuplexProgress(snapshot)),
         DuplexEvent::BatchStarted {
             sending,
             title,
             file_count,
+            total_bytes,
             ..
         } => {
-            if !sending {
+            if sending {
+                on_status(ShareCodeEvent::TransferProgress {
+                    sending: true,
+                    current_file: title,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    bytes_per_sec: 0,
+                    eta_seconds: 0,
+                });
+            } else {
                 on_status(ShareCodeEvent::ReceivingFile {
-                    name: title,
+                    name: String::new(),
                     index: 1,
                     total: file_count.max(1),
                 });
@@ -441,6 +452,9 @@ fn map_duplex_event_to_share(
         DuplexEvent::ClipboardSent { is_image, bytes } => {
             on_status(ShareCodeEvent::ClipboardSent { is_image, bytes });
         }
+        DuplexEvent::PeerStagedFiles { files } => {
+            on_status(ShareCodeEvent::PeerStagedFiles { files });
+        }
         DuplexEvent::Disconnected { .. } => {}
     }
 }
@@ -457,6 +471,7 @@ pub fn serve_v3_encrypted_peer_duplex(
     data_stream_rx: &mpsc::Receiver<AcceptedDataStream>,
     clipboard_rx: mpsc::Receiver<ClipboardPayload>,
     local_duplex: bool,
+    sha256_verify: bool,
     local_transport_mode: &str,
     dest_dir: PathBuf,
     outbound_batch_rx: mpsc::Receiver<Vec<PathBuf>>,
@@ -487,10 +502,18 @@ pub fn serve_v3_encrypted_peer_duplex(
     let _ = stream.flush();
 
     let mut peer_hello = V3PeerHello::default();
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(3000)));
     let mut probe = [0u8; 1];
-    if matches!(stream.peek(&mut probe), Ok(n) if n > 0) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let peek_ok = loop {
+        match stream.peek(&mut probe) {
+            Ok(n) => break n > 0,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+    };
+    if peek_ok {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         if let Ok((_, body)) = codec.read_frame(&mut stream) {
             if let Some(parsed) = decode_v3_hello_frame(&body) {
                 peer_hello = parsed;
@@ -499,12 +522,12 @@ pub fn serve_v3_encrypted_peer_duplex(
     }
 
     let peer_name = peer_hello.hostname.clone();
-    let peer_mode = peer_hello.transport_mode.clone();
+    let _peer_mode = peer_hello.transport_mode.clone();
 
     if local_duplex && peer_hello.duplex {
         on_status(ShareCodeEvent::SenderPeerConnected {
             peer_name: peer_name.clone(),
-            peer_mode,
+            peer_mode: "duplex".to_string(),
         });
         // Flush any batches that were queued before the peer connected directly into duplex.
         if let Some(pre) = take_pending_paths(pending_paths) {
@@ -518,13 +541,15 @@ pub fn serve_v3_encrypted_peer_duplex(
         if let Ok((writer, reader)) = codec.into_split() {
             let ev_cb = Arc::clone(&on_status);
             duplex_live.store(true, Ordering::SeqCst);
-            let res = crate::net_transfer::duplex_session::run_duplex_session(
+            // Duplex stays connected after every batch, so a clean EOF still means
+            // the peer left. Only a local reset or cancellation suppresses that event.
+            let _ = crate::net_transfer::duplex_session::run_duplex_session(
                 stream,
                 crate::net_transfer::duplex_session::DuplexTransport::Encrypted { writer, reader },
                 local_hostname(),
                 peer_name,
                 dest_dir,
-                true,
+                sha256_verify,
                 true,
                 outbound_batch_rx,
                 Some(clipboard_rx),
@@ -537,15 +562,12 @@ pub fn serve_v3_encrypted_peer_duplex(
             duplex_live.store(false, Ordering::SeqCst);
             if cancel.load(Ordering::Relaxed) || peer_reset.swap(false, Ordering::SeqCst) {
                 peer_end.mark_local_stop();
-            } else if res.is_ok() {
-                peer_end.mark_batch_finished();
             }
             if let Ok(mut guard) = state.lock() {
                 *guard = ShareSessionState::WaitingForPeer;
             }
             return;
         }
-        peer_end.mark_batch_finished();
         return;
     }
 
@@ -579,6 +601,7 @@ pub fn receive_v3_encrypted_stream_duplex(
     parallel_streams: usize,
     dest_dir: &Path,
     local_duplex: bool,
+    sha256_verify: bool,
     local_transport_mode: &str,
     cancel: &Arc<AtomicBool>,
     max_wait: Duration,
@@ -605,12 +628,20 @@ pub fn receive_v3_encrypted_stream_duplex(
     );
     let _ = ctrl_stream.flush();
 
-    // Wait briefly for the host's HELLO frame to check `"duplex":1` capability.
-    let _ = ctrl_stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    // Wait for the host's HELLO frame to check `"duplex":1` capability (3s handles WAN/relay RTT).
+    let _ = ctrl_stream.set_nonblocking(false);
+    let _ = ctrl_stream.set_read_timeout(Some(Duration::from_millis(3000)));
     let mut early_body: Option<Vec<u8>> = None;
     let mut probe = [0u8; 1];
-    if matches!(ctrl_stream.peek(&mut probe), Ok(n) if n > 0) {
-        let _ = ctrl_stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let peek_ok = loop {
+        match ctrl_stream.peek(&mut probe) {
+            Ok(n) => break n > 0,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+    };
+    if peek_ok {
+        let _ = ctrl_stream.set_read_timeout(Some(Duration::from_secs(3)));
         let (_, body) = ctrl_codec.read_frame(&mut ctrl_stream)?;
         if let Some(hello) = decode_v3_hello_frame(&body) {
             peer_hostname = hello.hostname;
@@ -640,7 +671,7 @@ pub fn receive_v3_encrypted_stream_duplex(
             local_hostname(),
             peer_hostname,
             dest_dir.to_path_buf(),
-            true,
+            sha256_verify,
             true,
             batch_rx,
             outbound_clipboard_rx,
@@ -656,6 +687,9 @@ pub fn receive_v3_encrypted_stream_duplex(
         return Ok(0);
     }
 
+    // Legacy 1-way peer: drop outbound_batch_rx immediately so the UI never silently queues
+    // files into an unread channel.
+    drop(outbound_batch_rx);
     let clip_ref = outbound_clipboard_rx.as_ref();
     let pre_hello = if !peer_hostname.is_empty() || !peer_relay_mode.is_empty() {
         Some(V3PeerHello {
@@ -2158,6 +2192,19 @@ fn receive_lane_a_striped_sequence(
                         if hdr.chunk_index == u64::MAX && hdr.uncompressed_len == 0 {
                             break;
                         }
+                        if hdr
+                            .offset
+                            .checked_add(plain.len() as u64)
+                            .map(|end| end > expected_size)
+                            .unwrap_or(true)
+                        {
+                            return Err(format!(
+                                "Lane A chunk offset {} + {} exceeds declared size {}",
+                                hdr.offset,
+                                plain.len(),
+                                expected_size
+                            ));
+                        }
                         file.seek(SeekFrom::Start(hdr.offset))
                             .map_err(|e| format!("Lane A seek {}: {e}", hdr.offset))?;
                         file.write_all(&plain)
@@ -2179,6 +2226,9 @@ fn receive_lane_a_striped_sequence(
         let mut hasher = CngSha256::new()?;
         let mut vbuf = vec![0u8; HIGH_BDP_IO_SLICE_BYTES];
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_string());
+            }
             let n = vf
                 .read(&mut vbuf)
                 .map_err(|e| format!("Read Lane A verify: {e}"))?;
@@ -2275,6 +2325,19 @@ fn receive_lane_b_control_stream(
                     open_large_files.insert(hdr.file_id, f);
                 }
                 let file = open_large_files.get_mut(&hdr.file_id).unwrap();
+                if hdr
+                    .offset
+                    .checked_add(plain.len() as u64)
+                    .map(|end| end > entry.size)
+                    .unwrap_or(true)
+                {
+                    return Err(format!(
+                        "Lane B chunk offset {} + {} exceeds declared size {}",
+                        hdr.offset,
+                        plain.len(),
+                        entry.size
+                    ));
+                }
                 file.seek(SeekFrom::Start(hdr.offset))
                     .map_err(|e| format!("Seek .scpart {}: {e}", hdr.offset))?;
                 file.write_all(&plain)
@@ -2353,6 +2416,9 @@ fn receive_lane_b_control_stream(
                     let mut hasher = CngSha256::new()?;
                     let mut vbuf = vec![0u8; HIGH_BDP_IO_SLICE_BYTES];
                     loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled".to_string());
+                        }
                         let n = vf
                             .read(&mut vbuf)
                             .map_err(|e| format!("Read verify {:?}: {e}", part_path))?;

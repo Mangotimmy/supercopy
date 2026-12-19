@@ -129,6 +129,35 @@ struct JobDialogState {
     accent_color: COLORREF,
 }
 
+impl Drop for JobDialogState {
+    fn drop(&mut self) {
+        self.sched_alive.store(false, Ordering::Release);
+        unsafe {
+            if !self.canvas_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.canvas_brush.0));
+            }
+            if !self.surface_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.surface_brush.0));
+            }
+            if !self.sunken_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.sunken_brush.0));
+            }
+            if !self.border_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.border_brush.0));
+            }
+            if !self.accent_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.accent_brush.0));
+            }
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            if !self.bold_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bold_font.0));
+            }
+        }
+    }
+}
+
 pub struct JobDialogResult {
     pub loaded_job: Option<JobDefinition>,
 }
@@ -246,7 +275,7 @@ pub fn show_job_dialog(
     );
 
     JobDialogResult {
-        loaded_job: state.loaded_job,
+        loaded_job: state.loaded_job.clone(),
     }
 }
 
@@ -1173,16 +1202,30 @@ unsafe fn handle_job_dlg_msg(
                         crate::core::types::TransferMode::DiffSizeDate
                     };
 
+                    let existing = state.jobs.iter().find(|j| j.name == name).cloned();
                     let new_job = JobDefinition {
                         name: name.clone(),
                         source,
                         destination: dest,
                         mode: selected_mode.label().to_string(),
-                        include_filter: String::new(),
-                        exclude_filter: String::new(),
-                        verify: selected_mode == crate::core::types::TransferMode::VerifyOnly,
-                        preserve_acl: false,
-                        preserve_timestamps: true,
+                        include_filter: existing
+                            .as_ref()
+                            .map(|j| j.include_filter.clone())
+                            .unwrap_or_default(),
+                        exclude_filter: existing
+                            .as_ref()
+                            .map(|j| j.exclude_filter.clone())
+                            .unwrap_or_default(),
+                        verify: existing
+                            .as_ref()
+                            .map(|j| j.verify)
+                            .unwrap_or(false)
+                            || selected_mode == crate::core::types::TransferMode::VerifyOnly,
+                        preserve_acl: existing.as_ref().map(|j| j.preserve_acl).unwrap_or(false),
+                        preserve_timestamps: existing
+                            .as_ref()
+                            .map(|j| j.preserve_timestamps)
+                            .unwrap_or(true),
                         schedule: time,
                     };
 
@@ -1276,33 +1319,9 @@ unsafe fn handle_job_dlg_msg(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            let _ = hwnd;
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 state.sched_alive.store(false, Ordering::Release);
-                unsafe {
-                    if !state.canvas_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.canvas_brush.0));
-                    }
-                    if !state.surface_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.surface_brush.0));
-                    }
-                    if !state.sunken_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.sunken_brush.0));
-                    }
-                    if !state.border_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.border_brush.0));
-                    }
-                    if !state.accent_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.accent_brush.0));
-                    }
-                    if !state.font.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.font.0));
-                    }
-                    if !state.bold_font.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.bold_font.0));
-                    }
-                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

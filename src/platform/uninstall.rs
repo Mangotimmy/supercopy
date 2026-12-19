@@ -204,36 +204,112 @@ fn is_registered_install() -> bool {
 ///
 /// Returns `(launched, command)` so the report records exactly what was scheduled.
 fn schedule_self_delete(exe: &Path) -> (bool, String) {
-    let escape = |path: &Path| path.to_string_lossy().replace('\'', "''");
-    let exe_path = escape(exe);
-    let dir_path = exe
-        .parent()
-        .map(escape)
-        .unwrap_or_else(|| exe_path.clone());
-    let script = format!(
-        "$p='{exe_path}'; $d='{dir_path}'; for($i=0; $i -lt 40; $i++) {{ \
-         Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; \
-         if (-not (Test-Path -LiteralPath $p)) {{ \
-           Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue; \
-           if (-not (Test-Path -LiteralPath $d)) {{ break }} }} ; \
-         Start-Sleep -Milliseconds 250 }}"
-    );
+    let dir = exe.parent().unwrap_or(exe);
+    let script = "\
+        $p = $env:SC_UNINST_EXE; $d = $env:SC_UNINST_DIR; \
+        for ($i = 0; $i -lt 40; $i++) { \
+          Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; \
+          if (-not (Test-Path -LiteralPath $p)) { \
+            Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue; \
+            if (-not (Test-Path -LiteralPath $d)) { break } } ; \
+          Start-Sleep -Milliseconds 250 }";
 
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let launched = std::process::Command::new("powershell.exe")
+        .env("SC_UNINST_EXE", exe)
+        .env("SC_UNINST_DIR", dir)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &script,
+            script,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .is_ok();
     (launched, format!("powershell -Command {script}"))
+}
+
+/// Only unregister an Explorer extension belonging to this installation.
+pub fn unregister_owned_drag_drop(dir: &Path) -> Result<(), String> {
+    let dll = dir.join(crate::platform::shell::DRAG_DROP_DLL);
+    if read_reg_string(crate::platform::shell::DRAG_DROP_SERVER, "")
+        .is_some_and(|registered| registered.eq_ignore_ascii_case(&dll.to_string_lossy()))
+    {
+        crate::platform::shell::unregister_drag_drop()?;
+    }
+    Ok(())
+}
+
+fn uninstall_drag_drop(dir: &Path, report: &mut UninstallReport) {
+    if let Err(error) = unregister_owned_drag_drop(dir) {
+        report.errors.push(format!("Explorer right-drag: {error}"));
+        return;
+    }
+    for file in [crate::platform::shell::DRAG_DROP_DLL, "SuperCopyShell.dll.old"] {
+        let path = dir.join(file);
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            let wide = to_wide(&path.to_string_lossy());
+            use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+            if unsafe { MoveFileExW(PCWSTR(wide.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT) }.is_ok() {
+                let _ = writeln!(report.log, "explorer_file_remove_on_restart={file}");
+            } else {
+                report.errors.push(format!("{file}: {error}"));
+            }
+        }
+    }
+}
+
+/// Removes the registered installation from `InstallLocation` without self-deleting the caller
+/// (used when `SuperCopySetup.exe` in Downloads/Desktop runs Uninstall).
+pub fn perform_registered_from_setup() -> UninstallReport {
+    let mut report = UninstallReport::default();
+    let _ = writeln!(
+        report.log,
+        "uninstall(setup) start elevated={}",
+        crate::platform::security::is_process_elevated()
+    );
+    let Some(install_loc) = read_reg_string(UNINSTALL_REG_SUBKEY, "InstallLocation") else {
+        let _ = writeln!(report.log, "registered_install=false");
+        report.errors.push("No registered SuperCopy installation found.".to_owned());
+        report.log_path = diagnostics::append_log("SuperCopySetup", &report.log);
+        return report;
+    };
+    let install_dir = PathBuf::from(install_loc.trim_end_matches('\\'));
+    uninstall_drag_drop(&install_dir, &mut report);
+    let _ = writeln!(report.log, "registered_install_dir=\"{}\"", install_dir.display());
+    if let Err(error) = ShellIntegration::uninstall() {
+        let _ = writeln!(report.log, "shell_verbs=failed error={error}");
+        report.errors.push(format!("shell verbs: {error}"));
+    } else {
+        let _ = writeln!(report.log, "shell_verbs=removed");
+    }
+    let cleaned = cleanup_duplicate_shortcuts();
+    let _ = writeln!(report.log, "duplicate_shortcuts_cleaned={cleaned}");
+    let subkey = to_wide(UNINSTALL_REG_SUBKEY);
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR::from_raw(subkey.as_ptr())) };
+    let _ = writeln!(report.log, "uninstall_key={status:?}");
+    let _ = firewall::remove_all_supercopy_firewall_rules_elevated();
+    for file in ["SuperCopy.exe", "SuperCopyUninstall.exe", "SuperCopyCLI.exe"] {
+        let p = install_dir.join(file);
+        if p.exists() {
+            if let Err(e) = std::fs::remove_file(&p) {
+                let _ = writeln!(report.log, "remove_file={file} failed error={e}");
+                report.errors.push(format!("{file}: {e}"));
+            } else {
+                let _ = writeln!(report.log, "remove_file={file} removed");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&install_dir);
+    report.log_path = diagnostics::append_log("SuperCopySetup", &report.log);
+    report
 }
 
 /// Removes the installed copy: shell verbs, shortcuts, uninstall entry, firewall rules, files, and
@@ -249,14 +325,13 @@ pub fn perform() -> UninstallReport {
     let registered = is_registered_install();
     let _ = writeln!(report.log, "registered_install={registered}");
 
-    if let Err(error) = ShellIntegration::uninstall() {
-        let _ = writeln!(report.log, "shell_verbs=failed error={error}");
-        report.errors.push(format!("shell verbs: {error}"));
-    } else {
-        let _ = writeln!(report.log, "shell_verbs=removed");
-    }
-
     if registered {
+        if let Err(error) = ShellIntegration::uninstall() {
+            let _ = writeln!(report.log, "shell_verbs=failed error={error}");
+            report.errors.push(format!("shell verbs: {error}"));
+        } else {
+            let _ = writeln!(report.log, "shell_verbs=removed");
+        }
         let cleaned = cleanup_duplicate_shortcuts();
         let _ = writeln!(report.log, "duplicate_shortcuts_cleaned={cleaned}");
         for (label, path) in [
@@ -305,6 +380,9 @@ pub fn perform() -> UninstallReport {
 
     if let Ok(current) = std::env::current_exe() {
         if let Some(dir) = current.parent() {
+            if registered {
+                uninstall_drag_drop(dir, &mut report);
+            }
             let app = dir.join("SuperCopy.exe");
             if app.exists() {
                 match std::fs::remove_file(&app) {

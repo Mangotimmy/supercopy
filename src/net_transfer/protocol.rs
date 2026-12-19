@@ -268,8 +268,22 @@ pub fn resolve_safe_destination_path(dest_root: &Path, raw_rel: &str) -> Result<
             raw_rel
         ));
     }
-    // Also verify the deepest existing ancestor stays within canonical_root (blocks symlink escapes).
+    // Also verify both the leaf (if it already exists as a symlink/reparse point) and the deepest
+    // existing ancestor stay within canonical_root (blocks symlink escapes & leaf-symlink overwrites).
     if let Some(canon_root) = root_canon.as_deref() {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                let canon_leaf = std::fs::canonicalize(&candidate).map_err(|_| {
+                    format!("Refusing to overwrite unresolved symlink: {}", raw_rel)
+                })?;
+                if !canon_leaf.starts_with(canon_root) {
+                    return Err(format!(
+                        "Destination leaf symlink escapes target directory: {}",
+                        raw_rel
+                    ));
+                }
+            }
+        }
         let mut probe = candidate.as_path();
         while let Some(parent) = probe.parent() {
             if parent.exists() {

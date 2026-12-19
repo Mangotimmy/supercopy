@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -91,7 +92,7 @@ fn format_changelog_for_display(raw: &str) -> String {
 
 /// Displays the Fluent scrollable "What's New" dialog after upgrading to a new SuperCopy version.
 pub fn show_whats_new_dialog(parent: HWND, is_dark: bool, dpi: u32) {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("SUPERCOPY_VERSION");
     let title = fill_template(tf("whats_new.title"), &[version]);
     let heading = fill_template(tf("whats_new.heading"), &[version]);
     let body = format_changelog_for_display(EMBEDDED_CHANGELOG);
@@ -998,67 +999,289 @@ unsafe fn draw_fluent_item_glyph(
     }
 }
 
-/// One row of the received-files list. Kept as an owned model so the dialog can draw it with
-/// explicit colors and copy its path without depending on a raw pointer into a stack `Vec`.
+/// One visible row of the received-files tree-list. Kept as an owned model so the dialog can draw
+/// it with explicit colors and copy its path without depending on a raw pointer into a stack `Vec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecvRow {
     path: PathBuf,
     name: String,
     size_text: String,
     is_dir: bool,
+    depth: u8,
+    node_idx: usize,
+    expandable: bool,
+    expanded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RecvNode {
+    path: PathBuf,
+    name: String,
+    size_text: String,
+    is_dir: bool,
+    expanded: bool,
+    children_loaded: bool,
+    children: Vec<RecvRow>,
+}
+
+/// Expandable tree model backing the Received Files modal.
+#[derive(Debug, Clone)]
+struct RecvTree {
+    nodes: Vec<RecvNode>,
+    folder_label: String,
+}
+
+fn collect_folder_children_from_disk(dir: &Path, node_idx: usize, limit: usize) -> Vec<RecvRow> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for path in entries {
+            if out.len() >= limit {
+                break;
+            }
+            let meta = std::fs::metadata(&path).ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            let size_text = meta
+                .map(|m| format_recv_size(m.len()))
+                .unwrap_or_else(|| "—".to_string());
+            out.push(RecvRow {
+                path,
+                name: if rel.trim().is_empty() {
+                    "(unknown item)".to_string()
+                } else {
+                    rel
+                },
+                size_text,
+                is_dir: false,
+                depth: 1,
+                node_idx,
+                expandable: false,
+                expanded: false,
+            });
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+impl RecvTree {
+    fn build(receive_dir: &Path, items: &[PathBuf], folder_label: &str) -> Self {
+        let mut nodes: Vec<RecvNode> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut folder_map: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        for p in items {
+            let full = if p.is_absolute() {
+                p.clone()
+            } else {
+                receive_dir.join(p)
+            };
+            let key = full.to_string_lossy().to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+
+            // If this received file lives inside a subdirectory of `receive_dir`
+            // (e.g. `<receive_dir>/MyFolder/a.txt`), group it under an expandable `MyFolder` node.
+            if let Ok(rel) = full.strip_prefix(receive_dir) {
+                let comps: Vec<String> = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                if comps.len() >= 2 {
+                    let top_name = comps[0].clone();
+                    let top_key = top_name.to_ascii_lowercase();
+                    let folder_path = receive_dir.join(&top_name);
+                    let node_idx = if let Some(&idx) = folder_map.get(&top_key) {
+                        idx
+                    } else {
+                        let idx = nodes.len();
+                        folder_map.insert(top_key, idx);
+                        nodes.push(RecvNode {
+                            path: folder_path,
+                            name: top_name,
+                            size_text: folder_label.to_string(),
+                            is_dir: true,
+                            expanded: false,
+                            children_loaded: true,
+                            children: Vec::new(),
+                        });
+                        idx
+                    };
+                    let meta = std::fs::metadata(&full).ok();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    if !is_dir {
+                        let child_rel = comps[1..].join("/");
+                        let size_text = meta
+                            .map(|m| format_recv_size(m.len()))
+                            .unwrap_or_else(|| "—".to_string());
+                        nodes[node_idx].children.push(RecvRow {
+                            path: full,
+                            name: child_rel,
+                            size_text,
+                            is_dir: false,
+                            depth: 1,
+                            node_idx,
+                            expandable: false,
+                            expanded: false,
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            let meta = std::fs::metadata(&full).ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size_text = if is_dir {
+                folder_label.to_string()
+            } else {
+                meta.map(|m| format_recv_size(m.len()))
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            let mut name = full
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| full.to_string_lossy().into_owned());
+            if name.trim().is_empty() {
+                name = full.to_string_lossy().into_owned();
+            }
+            if name.trim().is_empty() {
+                name = "(unknown item)".to_string();
+            }
+            if is_dir {
+                let top_key = name.to_ascii_lowercase();
+                if folder_map.contains_key(&top_key) {
+                    continue;
+                }
+                let idx = nodes.len();
+                folder_map.insert(top_key, idx);
+                nodes.push(RecvNode {
+                    path: full,
+                    name,
+                    size_text,
+                    is_dir: true,
+                    expanded: false,
+                    children_loaded: false,
+                    children: Vec::new(),
+                });
+            } else {
+                nodes.push(RecvNode {
+                    path: full,
+                    name,
+                    size_text,
+                    is_dir: false,
+                    expanded: false,
+                    children_loaded: true,
+                    children: Vec::new(),
+                });
+            }
+        }
+
+        // Refresh folder item counts and auto-expand a single small folder (<= 10 files)
+        // so users immediately see what arrived.
+        let single_folder = nodes.len() == 1 && nodes[0].is_dir;
+        for node in &mut nodes {
+            if node.is_dir && !node.children.is_empty() {
+                node.size_text = format!("{} ({})", folder_label, node.children.len());
+                if single_folder && node.children.len() <= 10 {
+                    node.expanded = true;
+                }
+            }
+        }
+
+        if nodes.is_empty() {
+            let mut fallback = receive_dir.to_string_lossy().into_owned();
+            if fallback.trim().is_empty() {
+                fallback = "(unknown item)".to_string();
+            }
+            nodes.push(RecvNode {
+                path: receive_dir.to_path_buf(),
+                name: fallback,
+                size_text: folder_label.to_string(),
+                is_dir: true,
+                expanded: false,
+                children_loaded: false,
+                children: Vec::new(),
+            });
+        }
+
+        Self {
+            nodes,
+            folder_label: folder_label.to_string(),
+        }
+    }
+
+    fn visible_rows(&self) -> Vec<RecvRow> {
+        let mut out = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            out.push(RecvRow {
+                path: node.path.clone(),
+                name: node.name.clone(),
+                size_text: node.size_text.clone(),
+                is_dir: node.is_dir,
+                depth: 0,
+                node_idx: idx,
+                expandable: node.is_dir,
+                expanded: node.expanded,
+            });
+            if node.is_dir && node.expanded {
+                out.extend(node.children.iter().cloned());
+            }
+        }
+        out
+    }
+
+    fn toggle_node(&mut self, node_idx: usize) -> bool {
+        let Some(node) = self.nodes.get_mut(node_idx) else {
+            return false;
+        };
+        if !node.is_dir {
+            return false;
+        }
+        if !node.children_loaded {
+            node.children = collect_folder_children_from_disk(&node.path, node_idx, 500);
+            node.children_loaded = true;
+            if !node.children.is_empty() {
+                node.size_text = format!("{} ({})", self.folder_label, node.children.len());
+            }
+        }
+        node.expanded = !node.expanded;
+        true
+    }
+
+    fn top_level_paths(&self) -> Vec<PathBuf> {
+        self.nodes.iter().map(|n| n.path.clone()).collect()
+    }
 }
 
 /// Builds the deduplicated received-files rows (fallback: the receive folder itself).
+#[cfg(test)]
 fn build_received_rows(receive_dir: &Path, items: &[PathBuf], folder_label: &str) -> Vec<RecvRow> {
-    let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for p in items {
-        let full = if p.is_absolute() {
-            p.clone()
-        } else {
-            receive_dir.join(p)
-        };
-        let key = full.to_string_lossy().to_ascii_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        let meta = std::fs::metadata(&full).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let size_text = if is_dir {
-            folder_label.to_string()
-        } else {
-            meta.map(|m| format_recv_size(m.len())).unwrap_or_else(|| "—".to_string())
-        };
-        let mut name = full
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| full.to_string_lossy().into_owned());
-        if name.trim().is_empty() {
-            name = full.to_string_lossy().into_owned();
-        }
-        if name.trim().is_empty() {
-            name = "(unknown item)".to_string();
-        }
-        rows.push(RecvRow {
-            path: full,
-            name,
-            size_text,
-            is_dir,
-        });
-    }
-    if rows.is_empty() {
-        let mut fallback = receive_dir.to_string_lossy().into_owned();
-        if fallback.trim().is_empty() {
-            fallback = "(unknown item)".to_string();
-        }
-        rows.push(RecvRow {
-            path: receive_dir.to_path_buf(),
-            name: fallback,
-            size_text: folder_label.to_string(),
-            is_dir: true,
-        });
-    }
-    rows
+    RecvTree::build(receive_dir, items, folder_label).visible_rows()
 }
 
 /// Shows a Fluent dark/light modal listing all received P2P files and folders on the target PC.
@@ -1088,9 +1311,11 @@ pub fn show_p2p_received_dialog(
     let verified_lbl = t("lan.received_dialog.verified").to_string();
     let folder_lbl = t("lan.received_dialog.folder").to_string();
 
-    // Build deduplicated display entries; if items list is empty, fall back to receive_dir contents.
-    let rows: Arc<Mutex<Vec<RecvRow>>> =
-        Arc::new(Mutex::new(build_received_rows(receive_dir, items, &folder_lbl)));
+    // Build deduplicated expandable tree; if items list is empty, fall back to receive_dir.
+    let initial_tree = RecvTree::build(receive_dir, items, &folder_lbl);
+    let initial_rows = initial_tree.visible_rows();
+    let tree: Arc<Mutex<RecvTree>> = Arc::new(Mutex::new(initial_tree));
+    let rows: Arc<Mutex<Vec<RecvRow>>> = Arc::new(Mutex::new(initial_rows));
     let recv_dir_owned = receive_dir.to_path_buf();
     let mut list_hwnd = HWND::default();
     let list_hwnd_ptr = &mut list_hwnd as *mut HWND;
@@ -1302,6 +1527,15 @@ pub fn show_p2p_received_dialog(
         },
         |hwnd, msg, wparam, lparam, theme| unsafe {
             match msg {
+                WM_GETMINMAXINFO => {
+                    if lparam.0 != 0 {
+                        let mmi = &mut *(lparam.0
+                            as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+                        mmi.ptMinTrackSize.x = theme.px(540);
+                        mmi.ptMinTrackSize.y = theme.px(320);
+                    }
+                    Some(LRESULT(0))
+                }
                 WM_SIZE => {
                     layout_children(hwnd, theme);
                     let _ = InvalidateRect(hwnd, None, true);
@@ -1531,10 +1765,38 @@ pub fn show_p2p_received_dialog(
                             .ok()
                             .and_then(|rows| rows.get(dis.itemID as usize).cloned());
                         if let Some(row) = row {
+                            let indent = if row.depth > 0 { theme.px(22) } else { 0 };
+                            let chevron_slot = theme.px(16);
+                            let chevron_x = dis.rcItem.left + theme.px(12) + indent;
                             let icon_sz = theme.px(16);
-                            let icon_x = dis.rcItem.left + theme.px(16);
+                            let icon_x = chevron_x + chevron_slot + theme.px(2);
                             let icon_y =
                                 dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - icon_sz) / 2;
+                            SetBkMode(hdc, TRANSPARENT);
+                            if row.expandable {
+                                let old_f = SelectObject(hdc, HGDIOBJ(theme.font.0));
+                                SetTextColor(
+                                    hdc,
+                                    if selected {
+                                        theme.text_color
+                                    } else {
+                                        theme.muted_color
+                                    },
+                                );
+                                let mut chev_rc = RECT {
+                                    left: chevron_x,
+                                    top: dis.rcItem.top,
+                                    right: chevron_x + chevron_slot,
+                                    bottom: dis.rcItem.bottom,
+                                };
+                                draw_text_line(
+                                    hdc,
+                                    if row.expanded { "▾" } else { "▸" },
+                                    &mut chev_rc,
+                                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                                );
+                                let _ = SelectObject(hdc, old_f);
+                            }
                             draw_fluent_item_glyph(
                                 hdc,
                                 icon_x,
@@ -1544,7 +1806,6 @@ pub fn show_p2p_received_dialog(
                                 theme.is_dark,
                             );
 
-                            SetBkMode(hdc, TRANSPARENT);
                             let old = SelectObject(
                                 hdc,
                                 HGDIOBJ(if selected { theme.bold_font.0 } else { theme.font.0 }),
@@ -1629,12 +1890,11 @@ pub fn show_p2p_received_dialog(
                             Some(LRESULT(0))
                         }
                         ID_BTN_RECV_SEND_BACK => {
-                            // Two-way transfer: the receiver can send the received files back by
-                            // hosting a reverse share session (the caller starts it after the
-                            // modal closes and copies the code for the peer).
-                            let paths: Vec<std::path::PathBuf> = rows
+                            // Two-way transfer: collect only top-level received files/folders so
+                            // expanding a folder tree never duplicates child paths when sending back.
+                            let paths: Vec<std::path::PathBuf> = tree
                                 .lock()
-                                .map(|rows| rows.iter().map(|row| row.path.clone()).collect())
+                                .map(|t| t.top_level_paths())
                                 .unwrap_or_default();
                             if let Ok(mut slot) = send_back_for_cmd.lock() {
                                 *slot = Some(paths);
@@ -1657,8 +1917,6 @@ pub fn show_p2p_received_dialog(
                             Some(LRESULT(0))
                         }
                         ID_LIST_RECV_ITEMS if code == LBN_SELCHANGE => {
-                            // Selecting a row copies its full path (the row shows a copy glyph);
-                            // double-click still opens it.
                             let idx = SendMessageW(
                                 *list_hwnd_ptr,
                                 LB_GETCURSEL,
@@ -1667,14 +1925,59 @@ pub fn show_p2p_received_dialog(
                             )
                             .0;
                             if idx >= 0 {
-                                let path = rows
+                                let clicked_row = rows
                                     .lock()
                                     .ok()
-                                    .and_then(|rows| {
-                                        rows.get(idx as usize).map(|r| r.path.to_string_lossy().into_owned())
-                                    });
-                                if let Some(path) = path {
-                                    crate::ui::main_window::copy_text_to_clipboard(hwnd, &path);
+                                    .and_then(|rows| rows.get(idx as usize).cloned());
+                                if let Some(row) = clicked_row {
+                                    // Single-clicking the chevron zone on a folder row expands/collapses it.
+                                    let mut pt = POINT::default();
+                                    let clicked_chevron = row.expandable
+                                        && GetCursorPos(&mut pt).is_ok()
+                                        && ScreenToClient(*list_hwnd_ptr, &mut pt).as_bool()
+                                        && pt.x >= 0
+                                        && pt.x <= theme.px(36);
+                                    if clicked_chevron {
+                                        let toggled = tree
+                                            .lock()
+                                            .map(|mut t| t.toggle_node(row.node_idx))
+                                            .unwrap_or(false);
+                                        if toggled {
+                                            let next_rows = tree
+                                                .lock()
+                                                .map(|t| t.visible_rows())
+                                                .unwrap_or_default();
+                                            let _ = SendMessageW(
+                                                *list_hwnd_ptr,
+                                                LB_RESETCONTENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                            for r in &next_rows {
+                                                let w = to_wide(&r.name);
+                                                let _ = SendMessageW(
+                                                    *list_hwnd_ptr,
+                                                    LB_ADDSTRING,
+                                                    WPARAM(0),
+                                                    LPARAM(w.as_ptr() as isize),
+                                                );
+                                            }
+                                            if let Ok(mut slot) = rows.lock() {
+                                                *slot = next_rows;
+                                            }
+                                            let _ = SendMessageW(
+                                                *list_hwnd_ptr,
+                                                LB_SETCURSEL,
+                                                WPARAM(idx as usize),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    } else {
+                                        crate::ui::main_window::copy_text_to_clipboard(
+                                            hwnd,
+                                            &row.path.to_string_lossy(),
+                                        );
+                                    }
                                 }
                             }
                             Some(LRESULT(0))
@@ -1683,12 +1986,49 @@ pub fn show_p2p_received_dialog(
                             let idx =
                                 SendMessageW(*list_hwnd_ptr, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                             if idx >= 0 {
-                                let path = rows
+                                let clicked_row = rows
                                     .lock()
                                     .ok()
-                                    .and_then(|rows| rows.get(idx as usize).map(|r| r.path.clone()));
-                                if let Some(path) = path {
-                                    shell_open_path(hwnd, &path);
+                                    .and_then(|rows| rows.get(idx as usize).cloned());
+                                if let Some(row) = clicked_row {
+                                    if row.expandable {
+                                        let toggled = tree
+                                            .lock()
+                                            .map(|mut t| t.toggle_node(row.node_idx))
+                                            .unwrap_or(false);
+                                        if toggled {
+                                            let next_rows = tree
+                                                .lock()
+                                                .map(|t| t.visible_rows())
+                                                .unwrap_or_default();
+                                            let _ = SendMessageW(
+                                                *list_hwnd_ptr,
+                                                LB_RESETCONTENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                            for r in &next_rows {
+                                                let w = to_wide(&r.name);
+                                                let _ = SendMessageW(
+                                                    *list_hwnd_ptr,
+                                                    LB_ADDSTRING,
+                                                    WPARAM(0),
+                                                    LPARAM(w.as_ptr() as isize),
+                                                );
+                                            }
+                                            if let Ok(mut slot) = rows.lock() {
+                                                *slot = next_rows;
+                                            }
+                                            let _ = SendMessageW(
+                                                *list_hwnd_ptr,
+                                                LB_SETCURSEL,
+                                                WPARAM(idx as usize),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    } else {
+                                        shell_open_path(hwnd, &row.path);
+                                    }
                                 }
                             }
                             Some(LRESULT(0))
@@ -1709,8 +2049,69 @@ pub fn show_p2p_received_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_received_rows, compute_verified_badge_width_px};
+    use super::{build_received_rows, compute_verified_badge_width_px, RecvTree};
     use std::path::PathBuf;
+
+    #[test]
+    fn received_tree_groups_nested_files_and_toggles_expand_collapse() {
+        let root = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("target")
+            .join("tmp")
+            .join(format!("recv-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Photos").join("day1")).unwrap();
+        std::fs::write(root.join("Photos").join("a.jpg"), b"123456").unwrap();
+        std::fs::write(root.join("Photos").join("day1").join("b.jpg"), b"12").unwrap();
+        std::fs::write(root.join("readme.txt"), b"hi").unwrap();
+
+        let items = vec![
+            root.join("Photos").join("a.jpg"),
+            root.join("Photos").join("day1").join("b.jpg"),
+            root.join("readme.txt"),
+        ];
+        let mut tree = RecvTree::build(&root, &items, "Folder");
+        // Multiple top-level items: folder starts collapsed.
+        let collapsed = tree.visible_rows();
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed[0].expandable);
+        assert!(!collapsed[0].expanded);
+        assert_eq!(collapsed[0].name, "Photos");
+        assert_eq!(collapsed[0].size_text, "Folder (2)");
+        assert_eq!(collapsed[1].name, "readme.txt");
+        assert_eq!(collapsed[1].size_text, "2 B");
+
+        // Expand folder -> reveals both nested files at depth 1.
+        assert!(tree.toggle_node(0));
+        let expanded = tree.visible_rows();
+        assert_eq!(expanded.len(), 4);
+        assert!(expanded[0].expanded);
+        assert_eq!(expanded[1].depth, 1);
+        assert_eq!(expanded[1].name, "a.jpg");
+        assert_eq!(expanded[1].size_text, "6 B");
+        assert_eq!(expanded[2].depth, 1);
+        assert_eq!(expanded[2].name, "day1/b.jpg");
+        assert_eq!(expanded[2].size_text, "2 B");
+
+        // Send-back top-level paths stay deduplicated even when expanded.
+        let top = tree.top_level_paths();
+        assert_eq!(top, vec![root.join("Photos"), root.join("readme.txt")]);
+
+        // Single small folder auto-expands immediately.
+        let single = RecvTree::build(
+            &root,
+            &[
+                root.join("Photos").join("a.jpg"),
+                root.join("Photos").join("day1").join("b.jpg"),
+            ],
+            "Folder",
+        );
+        let single_rows = single.visible_rows();
+        assert_eq!(single_rows.len(), 3);
+        assert!(single_rows[0].expanded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn received_rows_are_deduplicated_and_keep_dirs_sizes_and_missing_paths() {

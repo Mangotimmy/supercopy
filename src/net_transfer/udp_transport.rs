@@ -396,6 +396,7 @@ where
 
         // Wait for SACK response(s)
         let mut received_any_sack = false;
+        let mut received_sack_gap = false;
         let wait_deadline = Instant::now() + rto;
         while Instant::now() < wait_deadline {
             match sock.recv_from(&mut sack_buf) {
@@ -407,6 +408,9 @@ where
                         continue;
                     }
                     received_any_sack = true;
+                    if sack.sack_bitmap != 0 {
+                        received_sack_gap = true;
+                    }
 
                     // Remove all packets acknowledged cumulatively (`< sack.base_seq`) or selectively
                     let keys: Vec<u32> = inflight.keys().copied().collect();
@@ -453,8 +457,9 @@ where
                     .map_err(|e| format!("RUDP retransmit failed: {e}"))?;
                 stats.packets_retransmitted += 1;
             }
-        } else if !inflight.is_empty() {
-            // Fast retransmit the oldest unacknowledged base packet if newer packets were SACKed
+        } else if !inflight.is_empty() && received_sack_gap {
+            // Fast retransmit the oldest unacknowledged base packet only when newer packets
+            // were selectively SACKed (actual out-of-order gap, not healthy in-order pipeline).
             let count = inflight.len();
             if let Some((&_oldest_seq, (wire, _plen, retries))) = inflight.iter_mut().next() {
                 if count > 1 {
@@ -597,12 +602,19 @@ where
                     base_seq,
                     sack_bitmap: bitmap,
                 };
-                let _ = sock.send_to(&sack.to_bytes(), sender_addr);
+                let sack_bytes = sack.to_bytes();
+                let _ = sock.send_to(&sack_bytes, sender_addr);
 
                 if completed {
                     writer
                         .flush()
                         .map_err(|e| format!("RUDP flush failed: {e}"))?;
+                    // Redundantly send spaced EOF_ACKs so a single lost UDP datagram
+                    // cannot stall the sender waiting for completion confirmation.
+                    for _ in 0..2 {
+                        std::thread::sleep(Duration::from_millis(8));
+                        let _ = sock.send_to(&sack_bytes, sender_addr);
+                    }
                     return Ok(total_written);
                 }
             }

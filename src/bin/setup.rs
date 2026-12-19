@@ -43,6 +43,15 @@ use supercopy::ui::theme::draw_fluent_button;
 
 /// Localized installer strings for all 6 supported languages following Windows UI language.
 fn tr(lang: Language, key: &str) -> &'static str {
+    if key == "opt_explorer" && !has_shell_payload() {
+        return match lang {
+            Language::TraditionalChineseTw | Language::TraditionalChineseHk => "整合檔案總管右鍵選單",
+            Language::SimplifiedChinese => "集成资源管理器右键菜单",
+            Language::Japanese => "エクスプローラーの右クリックメニューに統合",
+            Language::German => "In Explorer-Kontextmenü integrieren",
+            _ => "Integrate Explorer Context Menu",
+        };
+    }
     match (lang, key) {
         (Language::TraditionalChineseTw, "win_title") => "SuperCopy 安裝程式",
         (Language::TraditionalChineseHk, "win_title") => "SuperCopy 安裝程式",
@@ -100,12 +109,12 @@ fn tr(lang: Language, key: &str) -> &'static str {
         (Language::German, "opt_startmenu") => "Startmenü-Verknüpfung erstellen",
         (_, "opt_startmenu") => "Create Start Menu Shortcut",
 
-        (Language::TraditionalChineseTw, "opt_explorer") => "整合檔案總管右鍵選單 (Explorer Context Menu)",
-        (Language::TraditionalChineseHk, "opt_explorer") => "整合檔案總管右鍵選單 (Explorer Context Menu)",
-        (Language::SimplifiedChinese, "opt_explorer") => "集成资源管理器右键菜单 (Explorer Context Menu)",
-        (Language::Japanese, "opt_explorer") => "エクスプローラーの右クリックメニューに統合",
-        (Language::German, "opt_explorer") => "In Explorer-Kontextmenü integrieren",
-        (_, "opt_explorer") => "Integrate Explorer Context Menu",
+        (Language::TraditionalChineseTw, "opt_explorer") => "整合檔案總管選單與右鍵拖放",
+        (Language::TraditionalChineseHk, "opt_explorer") => "整合檔案總管選單與右鍵拖放",
+        (Language::SimplifiedChinese, "opt_explorer") => "集成资源管理器菜单和右键拖放",
+        (Language::Japanese, "opt_explorer") => "エクスプローラーのメニューと右ドラッグに統合",
+        (Language::German, "opt_explorer") => "Explorer-Menü und Rechtsziehen integrieren",
+        (_, "opt_explorer") => "Enable Explorer menus and right-drag",
 
         (Language::TraditionalChineseTw, "opt_launch") => "完成後立即啟動 SuperCopy",
         (Language::TraditionalChineseHk, "opt_launch") => "完成後立即啟動 SuperCopy",
@@ -201,7 +210,29 @@ const PAYLOAD_EXE: &[u8] = include_bytes!(env!("SUPERCOPY_PAYLOAD_PATH"));
 /// Empty only when the file was missing during `cargo check`; the installer then falls back to
 /// copying itself (the historical 4 MB behaviour).
 const UNINSTALLER_EXE: &[u8] = include_bytes!(env!("SUPERCOPY_UNINSTALLER_PATH"));
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SHELL_DLL: &[u8] = include_bytes!(env!("SUPERCOPY_SHELL_PATH"));
+// A native ARM64 Explorer cannot load an x64 DLL, even if this installer runs under emulation.
+fn has_shell_payload() -> bool {
+    if SHELL_DLL.is_empty() {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe {
+        use windows::Win32::Foundation::{BOOL, HANDLE};
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let Ok(kernel) = GetModuleHandleW(windows::core::w!("kernel32.dll")) else { return false };
+        let Some(probe) = GetProcAddress(kernel, windows::core::s!("IsWow64Process2")) else {
+            return true; // Older x64 Windows does not have ARM64 x64 emulation.
+        };
+        let probe: unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL =
+            std::mem::transmute(probe);
+        let (mut process, mut native) = (0, 0);
+        probe(GetCurrentProcess(), &mut process, &mut native).as_bool() && native == 0x8664
+    })
+}
+
+const APP_VERSION: &str = env!("SUPERCOPY_VERSION");
 const BUILD_DATE: &str = match option_env!("SUPERCOPY_BUILD_DATE") {
     Some(d) => d,
     None => "2026-01-01",
@@ -419,7 +450,7 @@ fn run_uninstall(silent: bool) {
         }
     }
 
-    let report = supercopy::platform::uninstall::perform();
+    let report = supercopy::platform::uninstall::perform_registered_from_setup();
 
     if silent {
         if report.succeeded() {
@@ -628,8 +659,10 @@ fn normalize_install_dir_owner(install_dir: &Path, log: &mut String) {
 /// falsely fail as a folder permission error.
 fn safe_write_exe(target_exe: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     let parent = target_exe.parent().unwrap_or(Path::new("."));
-    let tmp = parent.join(format!("SuperCopy.exe.tmp.{}", std::process::id()));
-    let old = parent.join("SuperCopy.exe.old");
+    let name = target_exe.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid payload name"))?;
+    let tmp = parent.join(format!("{name}.tmp.{}", std::process::id()));
+    let old = parent.join(format!("{name}.old"));
     let _ = std::fs::remove_file(&old);
 
     std::fs::write(&tmp, bytes)?;
@@ -826,6 +859,17 @@ fn perform_install_logged(
     if install_explorer {
         // Register Explorer context menu pointing to the installed SuperCopy.exe (HKCU, no admin required).
         let _ = ShellIntegration::install_for_executable(&target_exe.to_string_lossy());
+        if has_shell_payload() {
+            let dll = install_dir.join(supercopy::platform::shell::DRAG_DROP_DLL);
+            safe_write_exe(&dll, SHELL_DLL).map_err(|error| {
+                InstallError::Other(format!("SuperCopyShell.dll: {error}"))
+            })?;
+            supercopy::platform::shell::register_drag_drop(&dll).map_err(InstallError::Other)?;
+            let _ = writeln!(log, "explorer_right_drag=installed");
+        }
+    } else if has_shell_payload() {
+        supercopy::platform::uninstall::unregister_owned_drag_drop(install_dir)
+            .map_err(InstallError::Other)?;
     }
 
     // When this install ran elevated, grant the machine-wide port range once. Later standard-user
@@ -878,7 +922,7 @@ unsafe fn get_edit_text(hwnd: HWND) -> String {
 
 unsafe fn create_font(dpi: u32, pt: i32, bold: bool) -> HFONT {
     let h = -((pt * dpi as i32) / 72);
-    let face = to_wide("Segoe UI");
+    let face = to_wide(supercopy::ui::theme::resolve_installed_ui_font());
     CreateFontW(
         h,
         0,

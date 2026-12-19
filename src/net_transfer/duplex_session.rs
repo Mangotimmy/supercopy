@@ -33,8 +33,7 @@ use crate::net_transfer::small_file_batch::{
     DEFAULT_RECEIVER_WRITER_THREADS, SMALL_FILE_THRESHOLD_BYTES,
 };
 use crate::net_transfer::striped_transport::{
-    check_file_unchanged_fast, configure_high_bdp_tcp_stream, preallocate_file_win32,
-    MAX_HIGH_BDP_SOCKET_BUF_BYTES,
+    check_file_unchanged_fast,
 };
 use crate::net_transfer::wan_crypto::{
     AutoCloseStatus, AutoCloseWatchdog, EncryptedFrameKind, EncryptedFrameReader,
@@ -65,12 +64,101 @@ const OP_PING: u8 = 1;
 const OP_PONG: u8 = 2;
 const OP_CLIPBOARD: u8 = 3;
 const OP_CLOSE: u8 = 4;
+const OP_STAGED_PREVIEW: u8 = 5;
+
+/// Lightweight staged-file preview entry synced over `CH_SYS / OP_STAGED_PREVIEW` so the
+/// connected peer can immediately see which files the sender has staged before clicking Send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFileEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+static LOCAL_STAGED_SNAPSHOT: std::sync::OnceLock<Mutex<(u64, Vec<StagedFileEntry>)>> =
+    std::sync::OnceLock::new();
+
+fn staged_snapshot_store() -> &'static Mutex<(u64, Vec<StagedFileEntry>)> {
+    LOCAL_STAGED_SNAPSHOT.get_or_init(|| Mutex::new((0, Vec::new())))
+}
+
+/// Updates the process-wide staged file preview list broadcast to any active full-duplex peer.
+pub fn set_local_staged_files(files: Vec<StagedFileEntry>) {
+    let mut g = staged_snapshot_store()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if g.1 != files {
+        g.0 = g.0.wrapping_add(1).max(1);
+        g.1 = files;
+    }
+}
+
+fn encode_staged_preview(files: &[StagedFileEntry]) -> Vec<u8> {
+    let mut out = String::new();
+    for entry in files.iter().take(100) {
+        let clean_name: String = entry
+            .name
+            .chars()
+            .filter(|c| *c != '\t' && *c != '\r' && *c != '\n')
+            .collect();
+        let line = format!(
+            "{}\t{}\t{}\n",
+            clean_name,
+            entry.size_bytes,
+            if entry.is_dir { 1 } else { 0 }
+        );
+        if out.len() + line.len() > 16 * 1024 {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.into_bytes()
+}
+
+fn decode_staged_preview(raw: &[u8]) -> Vec<StagedFileEntry> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines().take(100) {
+        let mut parts = line.splitn(3, '\t');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let size_bytes = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let is_dir = parts.next().map(|s| s == "1").unwrap_or(false);
+        out.push(StagedFileEntry {
+            name: name.to_string(),
+            size_bytes,
+            is_dir,
+        });
+    }
+    out
+}
+
+// Offer/accept param was zero and ignored by older peers. Only upgraded
+// pairs use existing FILE_VERIFY_ACK frames to bound the receiver clone backlog.
+const CAP_DUP_ACK: u64 = 1;
+const CAP_PHASE_PROGRESS: u64 = 2;
+const CAP_OPTIONAL_HASH: u64 = 4;
+const CAP_WANT_HASH: u64 = 8;
+const CAP_WANT_DEDUPE: u64 = 16;
+const CAPABILITIES: u64 = CAP_DUP_ACK | CAP_PHASE_PROGRESS | CAP_OPTIONAL_HASH;
+const DUP_ACK_WINDOW: usize = 32;
 
 const OP_BATCH_OFFER: u8 = 10;
 const OP_BATCH_ACCEPT: u8 = 11;
 const OP_BATCH_DECLINE: u8 = 12;
 const OP_WAVE_DONE: u8 = 13;
 const OP_BATCH_DONE_ACK: u8 = 14;
+const OP_STAGE_PROGRESS: u8 = 16;
+const OP_BATCH_PREPARING: u8 = 17;
 #[allow(dead_code)]
 const OP_BATCH_ABORT: u8 = 15;
 
@@ -98,9 +186,112 @@ pub enum DuplexOfferDecision {
     Decline(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplexPhase {
+    Preparing, WaitingForPeer, Hashing, Packing, Transferring, Verifying,
+    FileCompleted, Extracting, Finalizing, Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplexProgress {
+    pub sending: bool,
+    pub batch_id: u32,
+    pub phase: DuplexPhase,
+    pub current_file: String,
+    pub file_bytes: u64,
+    pub file_size: u64,
+    pub files_completed: usize,
+    pub phase_files_completed: usize,
+    pub files_total: usize,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub eta_seconds: u64,
+}
+
+type EventHandlerRef<'a> = dyn Fn(DuplexEvent) + Send + Sync + 'a;
+
+/// Logical bytes exclude pack headers. Completion counts are advanced only after
+/// a receiver commit or its acknowledgement. Throttle snapshots, never completions.
+struct Meter {
+    snapshot: DuplexProgress,
+    last_emit: Instant,
+    last_bytes: u64,
+    last_files: usize,
+    fps: f64,
+    bps: f64,
+    all_verified: bool,
+}
+
+impl Meter {
+    fn new(sending: bool, batch_id: u32, total_bytes: u64, files_total: usize) -> Self {
+        Self {
+            snapshot: DuplexProgress {
+                sending, batch_id, phase: DuplexPhase::Preparing,
+                current_file: String::new(), file_bytes: 0, file_size: 0,
+                files_completed: 0, phase_files_completed: 0, files_total, bytes_transferred: 0, total_bytes,
+                bytes_per_sec: 0, eta_seconds: 0,
+            },
+            last_emit: Instant::now(), last_bytes: 0, last_files: 0,
+            fps: 0.0, bps: 0.0, all_verified: true,
+        }
+    }
+
+    fn report(&mut self, phase: DuplexPhase, name: &str, progress: u64, size: u64,
+              total_done: u64, emit: &EventHandlerRef<'_>) {
+        let snap = &mut self.snapshot;
+        let dt = self.last_emit.elapsed().as_secs_f64();
+        let terminal = phase == DuplexPhase::FileCompleted;
+        let refresh = dt >= 0.09 || matches!(phase, DuplexPhase::Completed |
+            DuplexPhase::WaitingForPeer | DuplexPhase::Finalizing | DuplexPhase::Preparing
+            | DuplexPhase::Extracting);
+        if !terminal && !refresh && (phase == snap.phase || snap.phase == DuplexPhase::FileCompleted) {
+            return;
+        }
+        snap.current_file.clear();
+        snap.current_file.push_str(name);
+        snap.phase = phase;
+        snap.file_bytes = progress;
+        snap.file_size = size;
+        snap.bytes_transferred = total_done.min(snap.total_bytes);
+        if terminal {
+            snap.files_completed += 1;
+        }
+        if dt >= 0.09 {
+            let blend = if self.bps == 0.0 && self.fps == 0.0 { 1.0 } else { 1.0 - (-dt/1.2).exp() };
+            self.bps += blend * (snap.bytes_transferred.saturating_sub(self.last_bytes) as f64 / dt - self.bps);
+            self.fps += blend * (snap.files_completed.saturating_sub(self.last_files) as f64 / dt - self.fps);
+            self.last_bytes = snap.bytes_transferred;
+            self.last_files = snap.files_completed;
+            self.last_emit = Instant::now();
+        }
+        let seconds = |remaining: u64, rate: f64| if rate > 0.0 { remaining as f64 / rate } else { 0.0 };
+        snap.bytes_per_sec = self.bps as u64;
+        snap.eta_seconds = seconds(snap.total_bytes - snap.bytes_transferred, self.bps)
+            .max(seconds(snap.files_total.saturating_sub(snap.files_completed) as u64, self.fps)).ceil() as u64;
+        if refresh && !matches!(phase, DuplexPhase::Preparing | DuplexPhase::WaitingForPeer) {
+            emit(DuplexEvent::Progress {
+                sending: snap.sending, current_file: name.to_owned(),
+                bytes_transferred: snap.bytes_transferred, total_bytes: snap.total_bytes,
+                bytes_per_sec: snap.bytes_per_sec, eta_seconds: snap.eta_seconds,
+            });
+        }
+        emit(DuplexEvent::DuplexProgress(snap.clone()));
+    }
+
+    fn complete(&mut self, entry: &ManifestFileEntry, done: u64, verified: bool, emit: &EventHandlerRef<'_>) {
+        self.all_verified &= verified;
+        self.report(DuplexPhase::FileCompleted, &entry.relative_path, entry.size, entry.size, done, emit);
+        emit(DuplexEvent::FileDone {
+            sending: self.snapshot.sending, name: entry.relative_path.clone(), verified,
+        });
+    }
+}
+
 /// Unified status events emitted by the symmetric full-duplex session engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexEvent {
+    DuplexProgress(DuplexProgress),
     BatchStarted {
         sending: bool,
         batch_id: u32,
@@ -125,6 +316,9 @@ pub enum DuplexEvent {
     },
     BatchDone {
         sending: bool,
+        files: u64,
+        elapsed_ms: u64,
+        all_verified: bool,
         bytes: u64,
         first_item: String,
     },
@@ -138,6 +332,9 @@ pub enum DuplexEvent {
     ClipboardSent {
         is_image: bool,
         bytes: usize,
+    },
+    PeerStagedFiles {
+        files: Vec<StagedFileEntry>,
     },
     Disconnected {
         clean: bool,
@@ -386,6 +583,21 @@ pub struct DuplexSessionController {
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Dial an optional link-local interface without changing the framing or codec.
+pub fn connect_on_interface(
+    target: std::net::SocketAddrV4,
+    local: Option<std::net::SocketAddrV4>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    match local {
+        Some(addr) if addr.port() == 0 && !addr.ip().is_unspecified() => {
+            super::multipath_nic::connect_tcp_bound_to_local_ip(*addr.ip(), target, timeout)
+        }
+        Some(_) => Err("Expected an assigned IPv4 address and ephemeral port".into()),
+        None => TcpStream::connect_timeout(&target.into(), timeout).map_err(|e| e.to_string()),
+    }
+}
+
 /// Executes a symmetric, single-socket, true full-duplex session on `stream`.
 ///
 /// Both endpoints run this exact same loop concurrently:
@@ -409,11 +621,8 @@ pub fn run_duplex_session(
     confirm_offer: Arc<dyn Fn(&ManifestOffer) -> DuplexOfferDecision + Send + Sync>,
     on_event: Arc<dyn Fn(DuplexEvent) + Send + Sync>,
 ) -> Result<(), String> {
-    configure_high_bdp_tcp_stream(&stream, 30, MAX_HIGH_BDP_SOCKET_BUF_BYTES);
     let tuning = crate::net_transfer::tcp_tuning::apply_optimal_tcp_socket_tuning(&stream);
-    if tuning.bbr_enabled {
-        crate::platform::console::log_event("P2P-TCP", "Enabled native Windows TCP BBRv2 congestion control");
-    }
+    crate::platform::console::log_event("P2P-TCP", &format!("Effective socket settings {tuning:?}"));
     let mut tx_stream = stream
         .try_clone()
         .map_err(|e| format!("Failed cloning duplex TCP socket: {e}"))?;
@@ -432,6 +641,53 @@ pub fn run_duplex_session(
     let remote_closed = Arc::new(AtomicBool::new(false));
     let (out_reply_tx, out_reply_rx) = mpsc::channel::<MuxFrame>();
     let (in_msg_tx, in_msg_rx) = mpsc::channel::<MuxFrame>();
+
+    // Forward local staged-file preview changes onto the high-priority mux queue so the peer
+    // immediately sees which files we have added to our queue (even before clicking Send).
+    {
+        let mux_staged = mux.clone();
+        let done_staged = Arc::clone(&session_done);
+        let cancel_staged = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let mut last_sent_rev: u64 = u64::MAX;
+            while !done_staged.load(Ordering::Relaxed) && !cancel_staged.load(Ordering::Relaxed) {
+                let maybe_send = {
+                    let g = staged_snapshot_store()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if last_sent_rev == u64::MAX {
+                        last_sent_rev = g.0;
+                        if g.1.is_empty() {
+                            None
+                        } else {
+                            Some(g.1.clone())
+                        }
+                    } else if g.0 != last_sent_rev {
+                        last_sent_rev = g.0;
+                        Some(g.1.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(files) = maybe_send {
+                    if mux_staged
+                        .send_hi(MuxFrame {
+                            channel: CH_SYS,
+                            op: OP_STAGED_PREVIEW,
+                            batch_id: 0,
+                            file_id: 0,
+                            param: 0,
+                            body: encode_staged_preview(&files),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
 
     // Optional forwarding from caller's clipboard channel onto the high-priority mux queue.
     if let Some(clip_rx) = clipboard_rx {
@@ -478,7 +734,7 @@ pub fn run_duplex_session(
     let writer_handle = std::thread::spawn(move || -> Result<(), String> {
         let mut backend = tx_backend;
         let mut last_ping = Instant::now();
-        while !done_writer.load(Ordering::Relaxed) {
+        loop {
             let local_stop = cancel_writer.load(Ordering::Relaxed)
                 || peer_reset_writer
                     .as_ref()
@@ -502,6 +758,9 @@ pub fn run_duplex_session(
                 return Ok(());
             }
 
+            if done_writer.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(ref wd) = wd_writer {
                 if wd.evaluate() == AutoCloseStatus::ExpiredConnectedIdle {
                     cancel_writer.store(true, Ordering::SeqCst);
@@ -530,6 +789,12 @@ pub fn run_duplex_session(
                     return Ok(());
                 }
             } else if mux_writer.is_closed() {
+                if cancel_writer.load(Ordering::Acquire)
+                    || peer_reset_writer.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    // Woke because the main loop cancelled. Send CLOSE on the next pass.
+                    continue;
+                }
                 break;
             } else if last_ping.elapsed() >= HEARTBEAT_INTERVAL {
                 last_ping = Instant::now();
@@ -632,6 +897,10 @@ pub fn run_duplex_session(
                                 ev_reader(DuplexEvent::ClipboardReceived { payload });
                             }
                         }
+                        (CH_SYS, OP_STAGED_PREVIEW) => {
+                            let files = decode_staged_preview(&frame.body);
+                            ev_reader(DuplexEvent::PeerStagedFiles { files });
+                        }
                         (CH_SYS, OP_CLOSE) => {
                             remote_closed_reader.store(true, Ordering::SeqCst);
                             mux_reader.close();
@@ -720,14 +989,18 @@ pub fn run_duplex_session(
                     &remote_closed,
                     &*on_event,
                 ) {
-                    Ok((bytes, first_item)) => {
+                    Ok((bytes, first_item, files, elapsed_ms, all_verified)) => {
                         on_event(DuplexEvent::BatchDone {
-                            sending: true,
+                            sending: true, files, elapsed_ms, all_verified,
                             bytes,
                             first_item,
                         });
                     }
                     Err(detail) => {
+                        let _ = mux.send_data(MuxFrame {
+                            channel: CH_CTRL, op: OP_BATCH_ABORT, batch_id,
+                            file_id: 0, param: 0, body: Vec::new(),
+                        }, &cancel);
                         on_event(DuplexEvent::BatchFailed {
                             sending: true,
                             detail,
@@ -771,13 +1044,60 @@ fn send_outbound_duplex_batch(
     cancel: &Arc<AtomicBool>,
     remote_closed: &Arc<AtomicBool>,
     on_event: &(dyn Fn(DuplexEvent) + Send + Sync),
-) -> Result<(u64, String), String> {
-    let (files_with_paths, total_bytes) = collect_manifest_files(paths)?;
+) -> Result<(u64, String, u64, u64, bool), String> {
+    let started = Instant::now();
+    let mut meter = Meter::new(true, batch_id, 0, 0);
+    meter.report(DuplexPhase::Preparing, "", 0, 0, 0, on_event);
+    mux.send_hi(MuxFrame { channel: CH_CTRL, op: OP_BATCH_PREPARING, batch_id,
+        file_id: 0, param: 0, body: Vec::new() })?;
+    let (pack_folders, _) = super::transfer_archive::configured();
+    let mut archives = Vec::new();
+    let mut sources = Vec::with_capacity(paths.len());
+    let mut remote_stage = None;
+    let mut payload_is_dir = false;
+    for (index, path) in paths.iter().enumerate() {
+        let endpoint = crate::core::remote::RemoteEndpoint::parse(&path.to_string_lossy());
+        let path = if endpoint.is_remote() {
+            if remote_stage.is_none() {
+                remote_stage = Some(super::remote_sources::RemoteSources::new()?);
+            }
+            let staging = remote_stage.as_ref().ok_or("Remote staging unavailable")?;
+            let name = crate::core::relay::remote_file_name(
+                crate::core::relay::remote_endpoint_path(&endpoint).trim_end_matches('/')
+            );
+            meter.report(DuplexPhase::Preparing, &name, 0, 0, 0, on_event);
+            staging.download(&endpoint, index, path.to_string_lossy().ends_with('/'), cancel)?
+        } else {
+            path.clone()
+        };
+        let is_directory = path.is_dir();
+        payload_is_dir |= is_directory;
+        if pack_folders && is_directory {
+            let (mut entries, _) = collect_manifest_files(std::slice::from_ref(&path))?;
+            let name = path.file_name().and_then(|v| v.to_str()).ok_or("Invalid folder name")?;
+            for (entry, source) in &mut entries {
+                let relative = source.strip_prefix(&path).map_err(|_| "Invalid folder entry")?;
+                entry.relative_path = relative.to_str().ok_or("Invalid folder entry")?.replace('\\', "/");
+            }
+            meter.report(DuplexPhase::Packing, name, 0, 0, 0, on_event);
+            mux.send_hi(MuxFrame { channel: CH_CTRL, op: OP_BATCH_PREPARING, batch_id,
+                file_id: 0, param: 1, body: Vec::new() })?;
+            let archive = super::transfer_archive::pack(&entries, &std::env::temp_dir(), name,
+                super::transfer_archive::Format::Zip,
+                &|| cancel.load(Ordering::Acquire) || remote_closed.load(Ordering::Acquire))?;
+            sources.push(archive.path.clone());
+            archives.push(archive);
+        } else {
+            sources.push(path);
+        }
+    }
+    let (files_with_paths, total_bytes) = collect_manifest_files(&sources)?;
+    meter.snapshot.total_bytes = total_bytes;
+    meter.snapshot.files_total = files_with_paths.len();
     if files_with_paths.is_empty() {
         return Err("No files matched for transfer".to_string());
     }
-    let payload_is_dir = paths.iter().any(|p| p.is_dir());
-    let first_item = paths
+    let first_item = sources
         .first()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
@@ -813,32 +1133,34 @@ fn send_outbound_duplex_batch(
         payload_is_dir,
     });
 
+    let want_dedupe = super::transfer_archive::dedupe_enabled();
     mux.send_hi(MuxFrame {
         channel: CH_CTRL,
         op: OP_BATCH_OFFER,
         batch_id,
         file_id: 0,
-        param: 0,
+        param: CAPABILITIES
+            | if sha256_verify { CAP_WANT_HASH } else { 0 }
+            | if want_dedupe { CAP_WANT_DEDUPE } else { 0 },
         body: offer.to_json().into_bytes(),
     })?;
 
-    // Wait up to 65s for remote accept/decline (allows peer confirm UI prompt on LAN)
-    let accept = wait_for_reply(reply_rx, batch_id, cancel, remote_closed, Duration::from_secs(65), |f| {
-        if f.op == OP_BATCH_DECLINE {
-            let reason = String::from_utf8_lossy(&f.body).into_owned();
-            return Some(Err(if reason.is_empty() {
-                "Peer declined transfer".to_string()
-            } else {
-                reason
-            }));
-        }
+    meter.report(DuplexPhase::WaitingForPeer, &first_item, 0, 0, 0, on_event);
+    let (accept, caps) = wait_for_reply(reply_rx, batch_id, cancel, remote_closed,
+        "manifest acceptance", Duration::from_secs(120 + (offer.files.len() as u64 / 100).min(600)), |f| {
         if f.op == OP_BATCH_ACCEPT {
             let json = String::from_utf8_lossy(&f.body);
-            return Some(ManifestAccept::from_json(&json));
+            return Some(ManifestAccept::from_json(&json).map(|ack| (ack, f.param)));
         }
         None
     })?;
-
+    if accept.session_token != offer.session_token {
+        return Err("Mismatched manifest session token".into());
+    }
+    let requested_hash = sha256_verify || caps & CAP_WANT_HASH != 0;
+    let hash_files = caps & CAP_OPTIONAL_HASH == 0 || requested_hash;
+    let dedupe_enabled = want_dedupe && !requested_hash
+        && caps & CAP_OPTIONAL_HASH != 0 && caps & CAP_DUP_ACK != 0;
     let mut resume_map: HashMap<u32, u64> = HashMap::new();
     let mut skipped_bytes = 0u64;
     for r in &accept.resume_offsets {
@@ -846,7 +1168,6 @@ fn send_outbound_duplex_batch(
         skipped_bytes = skipped_bytes.saturating_add(r.offset);
     }
 
-    let started = Instant::now();
     let mut done_bytes = skipped_bytes;
     let mut last_emit = Instant::now() - Duration::from_millis(200);
     let mut dedupe = SessionDedupeTracker::new();
@@ -856,9 +1177,14 @@ fn send_outbound_duplex_batch(
     let mut large_items: Vec<(ManifestFileEntry, PathBuf, u64)> = Vec::new();
     let mut dup_items: Vec<(ManifestFileEntry, DuplicateOfEntry)> = Vec::new();
     let mut read_buf = vec![0u8; DUPLEX_CHUNK_BYTES];
-    let mut sent_files_count = 0usize;
+    meter.last_bytes = skipped_bytes;
+    meter.last_emit = Instant::now();
+    let mut pending_small = Vec::<ManifestFileEntry>::new();
 
-    let send_small_packet = |pkt: SmallFileBatchPacket| -> Result<(), String> {
+    const PACKED_ACK_WINDOW: usize = 4;
+    let mut inflight = VecDeque::with_capacity(PACKED_ACK_WINDOW);
+    let send_small_packet = |pkt: SmallFileBatchPacket, pending: &mut Vec<ManifestFileEntry>,
+                             inflight: &mut VecDeque<(u64, Vec<ManifestFileEntry>)>| -> Result<(), String> {
         let raw_bytes = pkt.to_wire_bytes();
         let file_count = pkt.file_count as u32;
         mux.send_data(
@@ -872,12 +1198,18 @@ fn send_outbound_duplex_batch(
             },
             cancel,
         )?;
+        inflight.push_back((pkt.batch_id, std::mem::take(pending)));
+        Ok(())
+    };
+    let confirm_small_packet = |(packet_id, pending): (u64, Vec<ManifestFileEntry>),
+                                meter: &mut Meter, done: &mut u64| -> Result<(), String> {
+        let file_count = pending.len() as u32;
         let ack = wait_for_reply(
             reply_rx,
             batch_id,
             cancel,
             remote_closed,
-            Duration::from_secs(45),
+            "packed file confirmation", Duration::from_secs(90 + (file_count as u64 / 50).min(300)),
             |f| {
                 if f.op == OP_SMALL_BATCH_ACK {
                     return Some(BatchAck::from_bytes(&f.body));
@@ -885,12 +1217,19 @@ fn send_outbound_duplex_batch(
                 None
             },
         )?;
-        if ack.files_written < file_count {
-            return Err("Small-file batch short write on receiver".to_string());
+        if ack.batch_id != packet_id || ack.files_written != file_count {
+            return Err(format!("Invalid packed ACK #{} (expected #{} and {} files, got {})",
+                ack.batch_id, packet_id, file_count, ack.files_written));
+        }
+        for entry in pending {
+            *done = done.saturating_add(entry.size);
+            meter.complete(&entry, *done, false, on_event);
         }
         Ok(())
     };
 
+    let mut stage_tick = Instant::now() - Duration::from_millis(200);
+    let mut hashed_files = 0usize;
     for (entry, src_path) in &files_with_paths {
         if cancel.load(Ordering::Relaxed) || remote_closed.load(Ordering::Relaxed) {
             return Err("Transfer cancelled".to_string());
@@ -901,40 +1240,56 @@ fn send_outbound_duplex_batch(
             .unwrap_or(0)
             .min(entry.size);
         if off == entry.size && entry.size > 0 {
-            let _ = dedupe.check_or_register(&entry.relative_path, src_path, entry.size);
-            on_event(DuplexEvent::FileDone {
-                sending: true,
-                name: entry.relative_path.clone(),
-                verified: true,
-            });
+            meter.complete(entry, done_bytes, false, on_event);
             continue;
         }
-        if off == 0 {
-            if let Ok(Some(dup)) =
-                dedupe.check_or_register(&entry.relative_path, src_path, entry.size)
-            {
+        // Legacy receivers do not confirm duplicate writes. Send ordinary files
+        // to those peers so the final wave never hides unbounded unconfirmed I/O.
+        if dedupe_enabled && off == 0 {
+            meter.snapshot.phase_files_completed = hashed_files;
+            meter.report(DuplexPhase::Hashing, &entry.relative_path, 0, entry.size, done_bytes, on_event);
+            if caps & CAP_PHASE_PROGRESS != 0 && stage_tick.elapsed() >= Duration::from_millis(100) {
+                mux.send_hi(MuxFrame { channel: CH_CTRL, op: OP_STAGE_PROGRESS, batch_id,
+                    file_id: entry.file_id, param: hashed_files as u64, body: vec![1] })?;
+                stage_tick = Instant::now();
+            }
+            let duplicate = dedupe.check_or_register(&entry.relative_path, src_path, entry.size);
+            hashed_files += 1;
+            if let Ok(Some(dup)) = duplicate {
                 // Defer OP_DUP_ENTRY until after both small and large source files are finalized
                 // on the receiver so local CopyFileW always finds the source file on disk.
                 dup_items.push((entry.clone(), dup));
                 continue;
             }
         }
-        if off == 0 && entry.size <= SMALL_FILE_THRESHOLD_BYTES {
+        if !requested_hash && off == 0 && entry.size <= SMALL_FILE_THRESHOLD_BYTES {
             packed_items.push((entry.clone(), src_path.clone()));
         } else {
             large_items.push((entry.clone(), src_path.clone(), off));
         }
     }
 
+    let mut packed_files = 0usize;
+    stage_tick = Instant::now() - Duration::from_millis(200);
     // Stream small files via SmallFilePacker
+    let mut data = Vec::new();
     for (entry, src_path) in packed_items {
         if cancel.load(Ordering::Relaxed) || remote_closed.load(Ordering::Relaxed) {
             return Err("Transfer cancelled".to_string());
         }
-        let mut data = Vec::with_capacity(entry.size as usize);
+        meter.snapshot.phase_files_completed = packed_files;
+        meter.report(DuplexPhase::Packing, &entry.relative_path, 0, entry.size, done_bytes, on_event);
+        if caps & CAP_PHASE_PROGRESS != 0 && stage_tick.elapsed() >= Duration::from_millis(100) {
+            mux.send_hi(MuxFrame { channel: CH_CTRL, op: OP_STAGE_PROGRESS, batch_id,
+                file_id: entry.file_id, param: packed_files as u64, body: vec![2] })?;
+            stage_tick = Instant::now();
+        }
+        packed_files += 1;
+        data.clear();
+        data.reserve(entry.size as usize);
         let read_ok = open_shared_read_resilient(&src_path)
             .ok()
-            .and_then(|mut f| f.read_to_end(&mut data).ok())
+            .and_then(|f| f.take(entry.size + 1).read_to_end(&mut data).ok())
             .is_some();
         if !read_ok || data.len() as u64 != entry.size {
             // Changed or unreadable mid-batch: stream it on the chunked path instead.
@@ -944,29 +1299,44 @@ fn send_outbound_duplex_batch(
         if let Some(pkt) =
             packer.push_file(&entry.relative_path, entry.last_write_time_100ns, &data)?
         {
-            send_small_packet(pkt)?;
+            send_small_packet(pkt, &mut pending_small, &mut inflight)?;
         }
-        done_bytes = done_bytes.saturating_add(entry.size);
-        sent_files_count += 1;
-        if last_emit.elapsed() >= Duration::from_millis(90) {
-            last_emit = Instant::now();
-            emit_progress(true, &entry.relative_path, done_bytes, total_bytes, started, on_event);
+        pending_small.push(entry);
+        // Limit both pending file metadata and worst-case disk latency per ACK.
+        if pending_small.len() >= 256 {
+            if let Some(pkt) = packer.flush() {
+                send_small_packet(pkt, &mut pending_small, &mut inflight)?;
+            }
+        }
+        if inflight.len() >= PACKED_ACK_WINDOW {
+            if let Some(packet) = inflight.pop_front() {
+                confirm_small_packet(packet, &mut meter, &mut done_bytes)?;
+            }
         }
     }
     if let Some(pkt) = packer.flush() {
-        send_small_packet(pkt)?;
+        send_small_packet(pkt, &mut pending_small, &mut inflight)?;
+    }
+    while let Some(packet) = inflight.pop_front() {
+        confirm_small_packet(packet, &mut meter, &mut done_bytes)?;
     }
 
-    // Stream large / resumed files in interleaved 128 KiB chunks on the same single stream
+    // Stream large / resumed files in interleaved 128 KiB chunks on the same single stream.
+    // Use shared OS mmap (`OutgoingFileReader`) for >= 4 MiB files, falling back transparently
+    // to `open_shared_read_resilient` (including VSS shadow-copy fallback for locked files).
     for (entry, src_path, start_offset) in large_items {
-        let mut f = open_shared_read_resilient(&src_path)?;
-        let mut hasher = CngSha256::new()?;
+        let mut f: Box<dyn Read> =
+            match crate::net_transfer::mmap_cache::OutgoingFileReader::open(&src_path, entry.size) {
+                Ok(reader) => Box::new(reader),
+                Err(_) => Box::new(open_shared_read_resilient(&src_path)?),
+            };
+        let mut hasher = hash_files.then(CngSha256::new).transpose()?;
         let mut rem_prefix = start_offset;
         while rem_prefix > 0 {
             let n = rem_prefix.min(read_buf.len() as u64) as usize;
             f.read_exact(&mut read_buf[..n])
                 .map_err(|e| format!("Read resume prefix failed: {e}"))?;
-            hasher.update(&read_buf[..n])?;
+            if let Some(hasher) = &mut hasher { hasher.update(&read_buf[..n])?; }
             rem_prefix -= n as u64;
         }
         mux.send_data(
@@ -987,7 +1357,7 @@ fn send_outbound_duplex_batch(
             let n = remaining.min(DUPLEX_CHUNK_BYTES as u64) as usize;
             f.read_exact(&mut read_buf[..n])
                 .map_err(|e| format!("Read file chunk failed: {e}"))?;
-            hasher.update(&read_buf[..n])?;
+            if let Some(hasher) = &mut hasher { hasher.update(&read_buf[..n])?; }
 
             let (comp_flag, comp_owned): (CompressionFlag, Option<Vec<u8>>) = if skip_comp {
                 (CompressionFlag::Raw, None)
@@ -1021,18 +1391,12 @@ fn send_outbound_duplex_batch(
             done_bytes = done_bytes.saturating_add(n as u64);
             if remaining == 0 || last_emit.elapsed() >= Duration::from_millis(90) {
                 last_emit = Instant::now();
-                emit_progress(
-                    true,
-                    &entry.relative_path,
-                    done_bytes,
-                    total_bytes,
-                    started,
-                    on_event,
-                );
+                meter.report(DuplexPhase::Transferring, &entry.relative_path, entry.size - remaining,
+                    entry.size, done_bytes, on_event);
             }
         }
 
-        let digest = hasher.finalize()?;
+        let digest = hasher.map(|hasher| hasher.finalize().map(|bytes| bytes.to_vec())).transpose()?.unwrap_or_default();
         mux.send_data(
             MuxFrame {
                 channel: CH_DATA,
@@ -1040,67 +1404,38 @@ fn send_outbound_duplex_batch(
                 batch_id,
                 file_id: entry.file_id,
                 param: entry.size,
-                body: digest.to_vec(),
+                body: digest,
             },
             cancel,
         )?;
-        if sha256_verify {
-            let ok = wait_for_reply(
-                reply_rx,
-                batch_id,
-                cancel,
-                remote_closed,
-                Duration::from_secs(30),
-                |f| {
-                    if f.op == OP_FILE_VERIFY_ACK && f.file_id == entry.file_id {
-                        return Some(Ok(f.body.first().copied().unwrap_or(0) == 1));
-                    }
-                    None
-                },
-            )?;
-            if !ok {
-                return Err(format!("Receiver SHA-256 verification failed for {}", entry.relative_path));
-            }
+        if hash_files && (last_emit.elapsed() >= Duration::from_millis(90) || entry.size >= 4 * 1024 * 1024) {
+            meter.report(DuplexPhase::Verifying, &entry.relative_path, entry.size, entry.size, done_bytes, on_event);
         }
-        sent_files_count += 1;
-        on_event(DuplexEvent::FileDone {
-            sending: true,
-            name: entry.relative_path.clone(),
-            verified: sha256_verify,
-        });
+        // The peer always acknowledges publication even when hashing is off.
+        wait_for_file_ack(reply_rx, batch_id, &entry, cancel, remote_closed)?;
+        meter.complete(&entry, done_bytes, hash_files, on_event);
     }
 
-    // Now that every source file (small & large) has been written and verified on the receiver,
-    // emit deferred DuplicateOf local-clone instructions.
-    for (entry, dup) in dup_items {
-        if cancel.load(Ordering::Relaxed) || remote_closed.load(Ordering::Relaxed) {
-            return Err("Transfer cancelled".to_string());
-        }
-        let dup_wire = format!("{}|{}", dup.target_rel_path, dup.source_rel_path);
-        mux.send_data(
-            MuxFrame {
-                channel: CH_DATA,
-                op: OP_DUP_ENTRY,
-                batch_id,
-                file_id: entry.file_id,
+    // At most a window of uncommitted local copies can accumulate. Each ACK
+    // advances the timeout independently even for tens of thousands of clones.
+    for window in dup_items.chunks(DUP_ACK_WINDOW) {
+        for (entry, dup) in window {
+            mux.send_data(MuxFrame {
+                channel: CH_DATA, op: OP_DUP_ENTRY, batch_id, file_id: entry.file_id,
                 param: entry.last_write_time_100ns,
-                body: dup_wire.into_bytes(),
-            },
-            cancel,
-        )?;
-        done_bytes = done_bytes.saturating_add(entry.size);
-        sent_files_count += 1;
-        if last_emit.elapsed() >= Duration::from_millis(50) {
-            last_emit = Instant::now();
-            emit_progress(true, &entry.relative_path, done_bytes, total_bytes, started, on_event);
+                body: format!("{}|{}", dup.target_rel_path, dup.source_rel_path).into_bytes(),
+            }, cancel)?;
         }
-        on_event(DuplexEvent::FileDone {
-            sending: true,
-            name: entry.relative_path.clone(),
-            verified: true,
-        });
+        for (entry, _) in window {
+            wait_for_file_ack(reply_rx, batch_id, entry, cancel, remote_closed)?;
+            done_bytes = done_bytes.saturating_add(entry.size);
+            meter.complete(entry, done_bytes, false, on_event);
+        }
     }
-
+    if done_bytes != total_bytes || meter.snapshot.files_completed != meter.snapshot.files_total {
+        return Err("Duplex acknowledgements did not cover the manifest".into());
+    }
+    meter.report(DuplexPhase::Finalizing, &first_item, 0, 0, done_bytes, on_event);
     mux.send_data(
         MuxFrame {
             channel: CH_CTRL,
@@ -1118,13 +1453,28 @@ fn send_outbound_duplex_batch(
         batch_id,
         cancel,
         remote_closed,
-        Duration::from_secs(30),
+        "final batch acknowledgement", Duration::from_secs(90 + (total_bytes / (8 * 1024 * 1024)).min(900)),
         |f| if f.op == OP_BATCH_DONE_ACK { Some(Ok(())) } else { None },
     )?;
 
-    let _ = sent_files_count;
-    emit_progress(true, &first_item, total_bytes, total_bytes, started, on_event);
-    Ok((total_bytes, first_item))
+    meter.report(DuplexPhase::Completed, &first_item, 0, 0, total_bytes, on_event);
+    Ok((total_bytes, first_item, meter.snapshot.files_completed as u64,
+        started.elapsed().as_millis().max(1) as u64, meter.all_verified))
+}
+
+fn wait_for_file_ack(
+    replies: &mpsc::Receiver<MuxFrame>, batch_id: u32, entry: &ManifestFileEntry,
+    cancel: &AtomicBool, remote_closed: &AtomicBool,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(90 + (entry.size / (1024 * 1024)).min(900));
+    wait_for_reply(replies, batch_id, cancel, remote_closed, "file commit", timeout, |f| {
+        if f.op != OP_FILE_VERIFY_ACK { return None; }
+        Some(if f.file_id != entry.file_id || f.body != [1] {
+            Err(format!("Receiver failed to confirm {}", entry.relative_path))
+        } else {
+            Ok(())
+        })
+    })
 }
 
 fn wait_for_reply<T, F>(
@@ -1132,6 +1482,7 @@ fn wait_for_reply<T, F>(
     expected_batch: u32,
     cancel: &AtomicBool,
     remote_closed: &AtomicBool,
+    phase: &str,
     timeout: Duration,
     mut match_fn: F,
 ) -> Result<T, String>
@@ -1143,22 +1494,29 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err("Transfer cancelled".to_string());
         }
-        if remote_closed.load(Ordering::Relaxed) {
-            return Err("Peer disconnected".to_string());
-        }
         if Instant::now() >= deadline {
-            return Err("Timed out waiting for peer response".to_string());
+            return Err(format!("Timed out waiting for {phase} (batch {expected_batch}, {}s)", timeout.as_secs()));
         }
         match reply_rx.recv_timeout(Duration::from_millis(120)) {
             Ok(f) => {
                 if f.batch_id != expected_batch {
                     continue;
                 }
+                if f.op == OP_BATCH_DECLINE {
+                    let reason = String::from_utf8_lossy(&f.body);
+                    return Err(if reason.is_empty() { "Peer declined transfer".into() } else { reason.into_owned() });
+                }
                 if let Some(res) = match_fn(f) {
                     return res;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // CLOSE and EOF can follow a final ACK immediately. Read the already
+                // queued reply before classifying the connection as disconnected.
+                if remote_closed.load(Ordering::Acquire) {
+                    return Err("Peer disconnected before confirming the transfer".into());
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("Duplex reply channel closed".to_string());
             }
@@ -1191,12 +1549,21 @@ fn run_inbound_receiver_loop(
         current_file_id: Option<u32>,
         current_writer: Option<File>,
         current_hasher: Option<CngSha256>,
+        hash_files: bool,
+        extract_paths: Vec<PathBuf>,
+        write_failed: bool,
+        current_written: u64,
+        pending: HashMap<String, u32>,
+        ready: HashMap<String, u64>,
+        caps: u64,
+        meter: Meter,
     }
 
     let dir_cache = DirCache::new();
     let sf_receiver =
         SmallFileBatchReceiver::new(dest_dir.to_path_buf(), DEFAULT_RECEIVER_WRITER_THREADS);
     let mut batches: HashMap<u32, ActiveInBatch> = HashMap::new();
+    let mut preparing = None;
 
     while !done.load(Ordering::Relaxed)
         && !cancel.load(Ordering::Relaxed)
@@ -1208,10 +1575,37 @@ fn run_inbound_receiver_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
+        let reject = |detail: String| {
+            let _ = mux.send_hi(MuxFrame {
+                channel: CH_CTRL, op: OP_BATCH_DECLINE, batch_id: frame.batch_id,
+                file_id: 0, param: 0, body: detail.as_bytes().to_vec(),
+            });
+            on_event(DuplexEvent::BatchFailed { sending: false, detail });
+            if let Some(wd) = watchdog { wd.set_transfer_active(false); }
+        };
         match (frame.channel, frame.op) {
+            (CH_CTRL, OP_BATCH_ABORT) => {
+                let was_preparing = preparing == Some(frame.batch_id);
+                if was_preparing { preparing = None; }
+                if batches.remove(&frame.batch_id).is_some() || was_preparing {
+                    on_event(DuplexEvent::BatchFailed {
+                        sending: false, detail: "Sender aborted the batch".into(),
+                    });
+                    if let Some(wd) = watchdog { wd.set_transfer_active(false); }
+                }
+            }
+            (CH_CTRL, OP_BATCH_PREPARING) => {
+                if batches.is_empty() && (preparing.is_none() || preparing == Some(frame.batch_id)) {
+                    preparing = Some(frame.batch_id);
+                    let phase = if frame.param == 1 { DuplexPhase::Packing } else { DuplexPhase::Preparing };
+                    Meter::new(false, frame.batch_id, 0, 0).report(phase, "", 0, 0, 0, on_event);
+                }
+            }
             (CH_CTRL, OP_BATCH_OFFER) => {
+                preparing = None;
                 let json = String::from_utf8_lossy(&frame.body);
                 let Ok(offer) = ManifestOffer::from_json(&json) else {
+                    reject("Invalid duplex manifest".into());
                     continue;
                 };
                 if let DuplexOfferDecision::Decline(reason) = confirm_offer(&offer) {
@@ -1231,20 +1625,32 @@ fn run_inbound_receiver_loop(
                 let _ = std::fs::create_dir_all(dest_dir);
                 let mut file_map = HashMap::with_capacity(offer.files.len());
                 let mut resume_offsets = Vec::with_capacity(offer.files.len());
+                let mut pending = HashMap::new();
+                let mut ready = HashMap::new();
+                let caps = frame.param & CAPABILITIES;
+                let hash_files = caps & CAP_OPTIONAL_HASH == 0 || sha256_verify || frame.param & CAP_WANT_HASH != 0;
+                let mut meter = Meter::new(false, frame.batch_id, offer.total_bytes, offer.files.len());
+                let mut projected_paths = std::collections::HashSet::new();
                 let mut resumed_bytes = 0u64;
                 for f in &offer.files {
                     let Ok(target) = resolve_safe_destination_path(dest_dir, &f.relative_path) else {
                         continue;
                     };
                     let part_path = PathBuf::from(format!("{}.scpart", target.display()));
-                    let off = if check_file_unchanged_fast(&target, f.size, f.last_write_time_100ns) {
+                    let key = f.relative_path.replace('\\', "/");
+                    if !projected_paths.insert(key.to_uppercase()) { break; }
+                    let off = if !hash_files && frame.param & CAP_WANT_DEDUPE == 0
+                        && f.size > 0 && check_file_unchanged_fast(&target, f.size, f.last_write_time_100ns) {
+                        ready.insert(key, f.size);
                         f.size
-                    } else if resume_scpart && part_path.exists() {
-                        std::fs::metadata(&part_path)
-                            .map(|m| m.len().min(f.size))
-                            .unwrap_or(0)
                     } else {
-                        0
+                        pending.insert(key, f.file_id);
+                        // A full-sized .scpart may be an interrupted preallocation,
+                        // and must never count as a published file.
+                        if resume_scpart {
+                            std::fs::metadata(&part_path).ok().map(|m| m.len())
+                                .filter(|&len| len < f.size).unwrap_or(0)
+                        } else { 0 }
                     };
                     resumed_bytes = resumed_bytes.saturating_add(off);
                     resume_offsets.push(ResumeOffset {
@@ -1252,6 +1658,12 @@ fn run_inbound_receiver_loop(
                         offset: off,
                     });
                     file_map.insert(f.file_id, (f.clone(), target, part_path));
+                }
+                if file_map.len() != offer.files.len() ||
+                    offer.files.iter().try_fold(0u64, |n,f| n.checked_add(f.size)) != Some(offer.total_bytes)
+                {
+                    reject("Duplicate, unsafe or inconsistent manifest entry".into());
+                    continue;
                 }
                 let first_item = offer
                     .files
@@ -1281,9 +1693,22 @@ fn run_inbound_receiver_loop(
                     op: OP_BATCH_ACCEPT,
                     batch_id: frame.batch_id,
                     file_id: 0,
-                    param: 0,
+                    param: caps | if sha256_verify { CAP_WANT_HASH } else { 0 },
                     body: accept.to_json().into_bytes(),
                 });
+                meter.last_bytes = resumed_bytes;
+                for f in &offer.files {
+                    if ready.contains_key(&f.relative_path.replace('\\', "/")) {
+                        meter.complete(f, resumed_bytes, false, on_event);
+                    }
+                }
+                let extract_paths = if super::transfer_archive::configured().1 {
+                    offer.files.iter().filter_map(|entry| {
+                        let (_, path, _) = file_map.get(&entry.file_id)?;
+                        (pending.contains_key(&entry.relative_path.replace('\\', "/"))
+                            && super::transfer_archive::is_archive(path)).then(|| path.clone())
+                    }).collect()
+                } else { Vec::new() };
                 batches.insert(
                     frame.batch_id,
                     ActiveInBatch {
@@ -1296,6 +1721,10 @@ fn run_inbound_receiver_loop(
                         current_file_id: None,
                         current_writer: None,
                         current_hasher: None,
+                        hash_files,
+                        extract_paths,
+                        write_failed: false,
+                        pending, ready, caps, meter, current_written: 0,
                     },
                 );
             }
@@ -1303,96 +1732,93 @@ fn run_inbound_receiver_loop(
                 let Some(batch) = batches.get_mut(&frame.batch_id) else {
                     continue;
                 };
-                match SmallFileBatchPacket::from_wire_bytes(&frame.body).and_then(|pkt| {
-                    let approx = pkt.uncompressed_len as u64;
-                    sf_receiver.write_batch(&pkt).map(|ack| (ack, approx))
-                }) {
-                    Ok((ack, approx)) => {
-                        batch.bytes_done = batch
-                            .bytes_done
-                            .saturating_add(approx)
-                            .min(batch.offer.total_bytes);
-                        emit_progress(
-                            false,
-                            &batch.first_item,
-                            batch.bytes_done,
-                            batch.offer.total_bytes,
-                            batch.started,
-                            on_event,
-                        );
-                        let _ = mux.send_hi(MuxFrame {
-                            channel: CH_DATA,
-                            op: OP_SMALL_BATCH_ACK,
-                            batch_id: frame.batch_id,
-                            file_id: 0,
-                            param: 0,
-                            body: ack.to_bytes().to_vec(),
-                        });
+                let result = SmallFileBatchPacket::from_wire_bytes(&frame.body).and_then(|pkt| {
+                    let (data, slices) = super::small_file_batch::unpack_small_file_batch(&pkt)?;
+                    let mut ids = Vec::with_capacity(slices.len());
+                    for part in &slices {
+                        let id = batch.pending.remove(&part.rel_path)
+                            .ok_or("Duplicate or unlisted packed entry")?;
+                        if batch.file_map[&id].0.size != part.byte_range.len() as u64 {
+                            return Err("Packed file size differs from manifest".into());
+                        }
+                        ids.push(id);
                     }
-                    Err(e) => {
-                        // Send a 0-written ACK so the sender fails immediately instead of stalling 45s.
-                        let fail_ack = BatchAck {
-                            batch_id: frame.batch_id as u64,
-                            files_written: 0,
-                        };
+                    let ack = sf_receiver.write_unpacked(&pkt, data, &slices)?;
+                    Ok((ack, ids))
+                });
+                let (ack, ids) = match result {
+                    Ok(pair) => pair,
+                    Err(detail) => {
+                        // Legacy senders expect a short write indication.
                         let _ = mux.send_hi(MuxFrame {
-                            channel: CH_DATA,
-                            op: OP_SMALL_BATCH_ACK,
-                            batch_id: frame.batch_id,
-                            file_id: 0,
-                            param: 0,
-                            body: fail_ack.to_bytes().to_vec(),
-                        });
-                        on_event(DuplexEvent::BatchFailed {
-                            sending: false,
-                            detail: e,
+                            channel: CH_DATA, op: OP_SMALL_BATCH_ACK, batch_id: frame.batch_id,
+                            file_id: 0, param: 0,
+                            body: BatchAck { batch_id: 0, files_written: 0 }.to_bytes().to_vec(),
                         });
                         batches.remove(&frame.batch_id);
+                        reject(detail);
+                        continue;
                     }
+                };
+                let _ = mux.send_hi(MuxFrame {
+                    channel: CH_DATA, op: OP_SMALL_BATCH_ACK, batch_id: frame.batch_id,
+                    file_id: 0, param: 0, body: ack.to_bytes().to_vec(),
+                });
+                for id in ids {
+                    let entry = &batch.file_map[&id].0;
+                    batch.bytes_done += entry.size;
+                    batch.ready.insert(entry.relative_path.replace('\\', "/"), entry.size);
+                    batch.meter.complete(entry, batch.bytes_done, false, on_event);
+                }
+            }
+            (CH_CTRL, OP_STAGE_PROGRESS) => {
+                let Some(batch) = batches.get_mut(&frame.batch_id) else { continue };
+                if batch.caps & CAP_PHASE_PROGRESS == 0 || batch.current_file_id.is_some() { continue; }
+                let phase = match frame.body.as_slice() {
+                    [1] => DuplexPhase::Hashing,
+                    [2] => DuplexPhase::Packing,
+                    _ => continue,
+                };
+                if let Some((entry, _, _)) = batch.file_map.get(&frame.file_id) {
+                    batch.meter.snapshot.phase_files_completed =
+                        frame.param.min(batch.offer.files.len() as u64) as usize;
+                    batch.meter.report(phase, &entry.relative_path, 0, entry.size, batch.bytes_done, on_event);
                 }
             }
             (CH_DATA, OP_DUP_ENTRY) => {
-                let Some(batch) = batches.get_mut(&frame.batch_id) else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&frame.body);
-                if let Some((new_rel, src_rel)) = text.split_once('|') {
-                    let dup = DuplicateOfEntry {
-                        target_rel_path: new_rel.to_string(),
-                        source_rel_path: src_rel.to_string(),
-                        size: 0,
-                    };
-                    match apply_duplicate_local_clone(dest_dir, &dup, &dir_cache) {
-                        Ok(()) => {
-                            if let Some((entry, _, _)) = batch.file_map.get(&frame.file_id) {
-                                batch.bytes_done = batch
-                                    .bytes_done
-                                    .saturating_add(entry.size)
-                                    .min(batch.offer.total_bytes);
-                            }
-                            if batch.last_emit.elapsed() >= Duration::from_millis(50) {
-                                batch.last_emit = Instant::now();
-                                emit_progress(
-                                    false,
-                                    new_rel,
-                                    batch.bytes_done,
-                                    batch.offer.total_bytes,
-                                    batch.started,
-                                    on_event,
-                                );
-                            }
-                            on_event(DuplexEvent::FileDone {
-                                sending: false,
-                                name: new_rel.to_string(),
-                                verified: true,
-                            });
-                        }
-                        Err(e) => {
-                            on_event(DuplexEvent::BatchFailed {
-                                sending: false,
-                                detail: format!("Duplicate clone failed for {new_rel}: {e}"),
-                            });
-                        }
+                let Some(batch) = batches.get_mut(&frame.batch_id) else { continue; };
+                let result = (|| -> Result<ManifestFileEntry, String> {
+                    let text = std::str::from_utf8(&frame.body).map_err(|_| "Invalid duplicate path")?;
+                    let (new_rel, src_rel) = text.split_once('|').ok_or("Missing duplicate path")?;
+                    let target = new_rel.replace('\\', "/");
+                    let source = src_rel.replace('\\', "/");
+                    if batch.pending.remove(&target) != Some(frame.file_id) {
+                        return Err("Duplicate target differs from manifest".into());
+                    }
+                    let entry = &batch.file_map[&frame.file_id].0;
+                    if batch.ready.get(&source) != Some(&entry.size) {
+                        return Err("Duplicate source has not completed".into());
+                    }
+                    apply_duplicate_local_clone(dest_dir, &DuplicateOfEntry {
+                        target_rel_path: target.clone(), source_rel_path: source, size: entry.size,
+                    }, &dir_cache)?;
+                    batch.ready.insert(target, entry.size);
+                    Ok(entry.clone())
+                })();
+                if batch.caps & CAP_DUP_ACK != 0 {
+                    let _ = mux.send_hi(MuxFrame {
+                        channel: CH_DATA, op: OP_FILE_VERIFY_ACK, batch_id: frame.batch_id,
+                        file_id: frame.file_id, param: 0, body: vec![u8::from(result.is_ok())],
+                    });
+                }
+                match result {
+                    Ok(entry) => {
+                        batch.bytes_done += entry.size;
+                        batch.meter.complete(&entry, batch.bytes_done, false, on_event);
+                    }
+                    Err(detail) => {
+                        batches.remove(&frame.batch_id);
+                        reject(detail);
                     }
                 }
             }
@@ -1407,17 +1833,27 @@ fn run_inbound_receiver_loop(
                     let _ = dir_cache.ensure_dir(parent);
                 }
                 let start_off = frame.param.min(entry.size);
+                if batch.current_file_id.is_some()
+                    || batch.pending.remove(&entry.relative_path.replace('\\', "/")) != Some(entry.file_id)
+                    || frame.param != start_off
+                {
+                    batches.remove(&frame.batch_id);
+                    reject("Unexpected file start".into());
+                    continue;
+                }
+                batch.current_written = start_off;
+                batch.write_failed = false;
                 if let Ok(mut file) = OpenOptions::new()
                     .create(true)
                     .read(true)
                     .write(true)
+                    .truncate(start_off == 0)
                     .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
                     .open(&scpart)
                 {
-                    if start_off == 0 && entry.size > 0 {
-                        let _ = preallocate_file_win32(&file, entry.size);
-                    }
-                    let mut hasher = CngSha256::new().ok();
+                    // Keep EOF equal to received bytes so an interrupted .scpart
+                    // provides a truthful resume offset.
+                    let mut hasher = if batch.hash_files { CngSha256::new().ok() } else { None };
                     if start_off > 0 {
                         if let Some(ref mut h) = hasher {
                             let mut rem = start_off;
@@ -1426,17 +1862,25 @@ fn run_inbound_receiver_loop(
                             while rem > 0 {
                                 let n = rem.min(tmp.len() as u64) as usize;
                                 if file.read_exact(&mut tmp[..n]).is_err() {
+                                    batch.write_failed = true;
                                     break;
                                 }
                                 let _ = h.update(&tmp[..n]);
                                 rem -= n as u64;
                             }
                         }
-                        let _ = file.seek(SeekFrom::Start(start_off));
+                        if file.seek(SeekFrom::Start(start_off)).is_err() {
+                            batch.write_failed = true;
+                        }
                     }
                     batch.current_file_id = Some(entry.file_id);
                     batch.current_writer = Some(file);
                     batch.current_hasher = hasher;
+                } else {
+                    batch.current_file_id = Some(entry.file_id);
+                    batch.current_writer = None;
+                    batch.current_hasher = None;
+                    batch.write_failed = true;
                 }
             }
             (CH_DATA, OP_FILE_CHUNK) => {
@@ -1453,6 +1897,11 @@ fn run_inbound_receiver_loop(
                     frame.body[3],
                     frame.body[4],
                 ]) as usize;
+                if orig_len > MAX_DATA_CHUNK_LEN || orig_len as u64 != frame.param
+                    || batch.current_written.saturating_add(frame.param) > batch.file_map[&frame.file_id].0.size {
+                    batch.write_failed = true;
+                    continue;
+                }
                 let data_slice = &frame.body[5..];
                 let decoded: Vec<u8>;
                 let write_slice: &[u8] = if flag == CompressionFlag::Raw {
@@ -1461,14 +1910,22 @@ fn run_inbound_receiver_loop(
                     decoded = v;
                     &decoded
                 } else {
+                    batch.write_failed = true;
                     continue;
                 };
+                if write_slice.len() != orig_len || batch.write_failed { batch.write_failed = true; continue; }
                 if let Some(ref mut w) = batch.current_writer {
-                    let _ = w.write_all(write_slice);
+                    if w.write_all(write_slice).is_err() {
+                        batch.write_failed = true;
+                    }
+                } else {
+                    batch.write_failed = true;
                 }
                 if let Some(ref mut h) = batch.current_hasher {
-                    let _ = h.update(write_slice);
+                    if h.update(write_slice).is_err() { batch.write_failed = true; }
                 }
+                if batch.write_failed { continue; }
+                batch.current_written += write_slice.len() as u64;
                 batch.bytes_done = batch.bytes_done.saturating_add(write_slice.len() as u64);
                 if batch.last_emit.elapsed() >= Duration::from_millis(40)
                     || batch.bytes_done >= batch.offer.total_bytes
@@ -1479,14 +1936,8 @@ fn run_inbound_receiver_loop(
                         .get(&frame.file_id)
                         .map(|(e, _, _)| e.relative_path.clone())
                         .unwrap_or_default();
-                    emit_progress(
-                        false,
-                        &name,
-                        batch.bytes_done,
-                        batch.offer.total_bytes,
-                        batch.started,
-                        on_event,
-                    );
+                    batch.meter.report(DuplexPhase::Transferring, &name, batch.current_written,
+                        batch.file_map[&frame.file_id].0.size, batch.bytes_done, on_event);
                 }
             }
             (CH_DATA, OP_FILE_END) => {
@@ -1494,110 +1945,70 @@ fn run_inbound_receiver_loop(
                     continue;
                 };
                 if let Some(mut w) = batch.current_writer.take() {
-                    let _ = w.flush();
-                }
-                let local_sha = batch
-                    .current_hasher
-                    .take()
-                    .and_then(|h| h.finalize().ok())
-                    .unwrap_or([0u8; 32]);
-                let mut ok = !sha256_verify
-                    || (frame.body.len() == 32 && local_sha.as_slice() == frame.body.as_slice());
-                let mut name = String::new();
-                if let Some((entry, final_p, scpart)) = batch.file_map.get(&frame.file_id).cloned() {
-                    name = entry.relative_path.clone();
-                    if ok {
-                        if finalize_scpart_file_with_backoff(&scpart, &final_p, entry.last_write_time_100ns)
-                            .is_err()
-                        {
-                            ok = false;
-                        }
-                    }
-                    if !ok {
-                        let _ = std::fs::remove_file(&scpart);
+                    if w.flush().is_err() {
+                        batch.write_failed = true;
                     }
                 }
+                let local_sha = batch.current_hasher.take().and_then(|h| h.finalize().ok());
+                let verified = local_sha.as_ref().is_some_and(|hash| hash.as_slice() == frame.body.as_slice());
+                let mut ok = !batch.write_failed && (!batch.hash_files || verified)
+                    && batch.current_file_id.take() == Some(frame.file_id);
+                if let Some((entry, final_p, scpart)) = batch.file_map.get(&frame.file_id) {
+                    ok = ok && batch.current_written == entry.size && frame.param == entry.size
+                        && finalize_scpart_file_with_backoff(scpart, final_p, entry.last_write_time_100ns).is_ok();
+                } else { ok = false; }
                 let _ = mux.send_hi(MuxFrame {
-                    channel: CH_DATA,
-                    op: OP_FILE_VERIFY_ACK,
-                    batch_id: frame.batch_id,
-                    file_id: frame.file_id,
-                    param: 0,
-                    body: vec![u8::from(ok)],
+                    channel: CH_DATA, op: OP_FILE_VERIFY_ACK, batch_id: frame.batch_id,
+                    file_id: frame.file_id, param: u64::from(verified), body: vec![u8::from(ok)],
                 });
-                if !name.is_empty() {
-                    emit_progress(
-                        false,
-                        &name,
-                        batch.bytes_done.min(batch.offer.total_bytes),
-                        batch.offer.total_bytes,
-                        batch.started,
-                        on_event,
-                    );
-                    on_event(DuplexEvent::FileDone {
-                        sending: false,
-                        name,
-                        verified: ok && sha256_verify,
-                    });
+                if !ok {
+                    batches.remove(&frame.batch_id);
+                    reject("File commit or verification failed".into());
+                    continue;
                 }
+                let entry = &batch.file_map[&frame.file_id].0;
+                batch.ready.insert(entry.relative_path.replace('\\', "/"), entry.size);
+                batch.meter.complete(entry, batch.bytes_done, verified, on_event);
             }
             (CH_CTRL, OP_WAVE_DONE) => {
-                if let Some(batch) = batches.remove(&frame.batch_id) {
-                    let _ = mux.send_hi(MuxFrame {
-                        channel: CH_CTRL,
-                        op: OP_BATCH_DONE_ACK,
-                        batch_id: frame.batch_id,
-                        file_id: 0,
-                        param: 0,
-                        body: Vec::new(),
-                    });
-                    emit_progress(
-                        false,
-                        &batch.first_item,
-                        batch.offer.total_bytes,
-                        batch.offer.total_bytes,
-                        batch.started,
-                        on_event,
-                    );
+                if let Some(mut batch) = batches.remove(&frame.batch_id) {
+                    let bytes = batch.offer.total_bytes;
+                    if !batch.pending.is_empty() || batch.write_failed || batch.current_file_id.is_some()
+                        || batch.bytes_done != bytes || batch.ready.len() != batch.offer.files.len()
+                    {
+                        reject("Incomplete batch at final acknowledgement".into());
+                        continue;
+                    }
+                    let mut extraction_error = None;
+                    for path in &batch.extract_paths {
+                        batch.meter.report(DuplexPhase::Extracting, &path.to_string_lossy(), 0, 0, bytes, on_event);
+                        if let Err(reason) = super::transfer_archive::extract_sibling(path,
+                            &|| cancel.load(Ordering::Acquire) || remote_closed.load(Ordering::Acquire)) {
+                            extraction_error = Some(format!("{}: {reason}", path.display()));
+                            break;
+                        }
+                    }
+                    if let Some(reason) = extraction_error {
+                        reject(reason);
+                        continue;
+                    }
+                    if mux.send_hi(MuxFrame {
+                        channel: CH_CTRL, op: OP_BATCH_DONE_ACK, batch_id: frame.batch_id,
+                        file_id: 0, param: 0, body: Vec::new(),
+                    }).is_err() { break; }
+                    batch.meter.report(DuplexPhase::Completed, &batch.first_item, 0, 0, bytes, on_event);
                     on_event(DuplexEvent::BatchDone {
-                        sending: false,
-                        bytes: batch.offer.total_bytes,
-                        first_item: batch.first_item,
+                        sending: false, bytes, first_item: batch.first_item,
+                        elapsed_ms: batch.started.elapsed().as_millis().max(1) as u64,
+                        files: batch.ready.len() as u64,
+                        all_verified: batch.meter.all_verified,
                     });
                 }
-                if let Some(wd) = watchdog {
-                    wd.set_transfer_active(false);
-                }
+                if let Some(wd) = watchdog { wd.set_transfer_active(false); }
             }
             _ => {}
         }
     }
-}
-
-fn emit_progress(
-    sending: bool,
-    current_file: &str,
-    done_bytes: u64,
-    total_bytes: u64,
-    started: Instant,
-    on_event: &(dyn Fn(DuplexEvent) + Send + Sync),
-) {
-    let total = total_bytes.max(done_bytes).max(1);
-    let elapsed = started.elapsed().as_secs_f64().max(0.05);
-    let bps = (done_bytes as f64 / elapsed) as u64;
-    let eta = if bps > 0 {
-        total.saturating_sub(done_bytes) / bps
-    } else {
-        0
-    };
-    on_event(DuplexEvent::Progress {
-        sending,
-        current_file: current_file.to_string(),
-        bytes_transferred: done_bytes.min(total),
-        total_bytes: total,
-        bytes_per_sec: bps,
-        eta_seconds: eta,
-    });
 }
 
 #[cfg(test)]
@@ -1609,7 +2020,26 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
 
     #[test]
+    fn final_reply_can_arrive_before_peer_closes() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(MuxFrame {
+            channel: CH_CTRL, op: OP_BATCH_DONE_ACK, batch_id: 9,
+            file_id: 0, param: 0, body: Vec::new(),
+        }).unwrap();
+        drop(tx);
+        assert!(wait_for_reply(&rx, 9, &AtomicBool::new(false), &AtomicBool::new(true),
+            "final confirmation", Duration::from_secs(1),
+            |frame| (frame.op == OP_BATCH_DONE_ACK).then_some(Ok(()))
+        ).is_ok());
+    }
+
+    #[test]
     fn simultaneous_bidirectional_transfers_and_clipboard_over_single_encrypted_wan_socket() {
+        exercise_bidirectional_duplex(false);
+        exercise_bidirectional_duplex(true);
+    }
+
+    fn exercise_bidirectional_duplex(verify: bool) {
         let dir_a = std::env::temp_dir().join(format!("sc_duplex_a_{}", std::process::id()));
         let dir_b = std::env::temp_dir().join(format!("sc_duplex_b_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir_a);
@@ -1628,6 +2058,13 @@ mod tests {
         std::fs::write(dir_b.join("src").join("b_big.bin"), &big_b).unwrap();
         std::fs::write(dir_b.join("src").join("b_small.txt"), &small_b).unwrap();
 
+        // In packed mode, exceed the four-packet acknowledgement window.
+        let extra = if verify { small_a.clone() } else { vec![0x5B; 120 * 1024] };
+        let duplicates: Vec<_> = (0..52).map(|n| {
+            let path = dir_a.join("src").join(format!("duplicate-{n}.txt"));
+            std::fs::write(&path, &extra).unwrap();
+            path
+        }).collect();
         let secret = generate_session_secret().unwrap();
         let keys_a = derive_session_keys(&secret, 9001).unwrap();
         let keys_b = derive_session_keys(&secret, 9001).unwrap();
@@ -1668,7 +2105,7 @@ mod tests {
                 "PC-A".to_string(),
                 "PC-B".to_string(),
                 a_recv_dir,
-                true,
+                verify,
                 true,
                 batch_a_rx,
                 Some(clip_a_rx),
@@ -1716,7 +2153,7 @@ mod tests {
                 "PC-B".to_string(),
                 "PC-A".to_string(),
                 b_recv_dir,
-                true,
+                false, // The other peer requests SHA-256 for both directions.
                 true,
                 batch_b_rx,
                 Some(clip_b_rx),
@@ -1746,10 +2183,8 @@ mod tests {
 
         // Fire BOTH directions AND bidirectional clipboard at the exact same moment!
         batch_a_tx
-            .send(vec![
-                dir_a.join("src").join("a_big.bin"),
-                dir_a.join("src").join("a_small.txt"),
-            ])
+            .send([dir_a.join("src").join("a_big.bin"), dir_a.join("src").join("a_small.txt")]
+                .into_iter().chain(duplicates.iter().cloned()).collect())
             .unwrap();
         batch_b_tx
             .send(vec![
@@ -1774,6 +2209,9 @@ mod tests {
             std::fs::read(dir_b.join("recv").join("a_small.txt")).unwrap(),
             small_a
         );
+        for path in duplicates {
+            assert_eq!(std::fs::read(dir_b.join("recv").join(path.file_name().unwrap())).unwrap(), extra);
+        }
         assert_eq!(std::fs::read(dir_a.join("recv").join("b_big.bin")).unwrap(), big_b);
         assert_eq!(
             std::fs::read(dir_a.join("recv").join("b_small.txt")).unwrap(),
@@ -1908,5 +2346,25 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn staged_preview_round_trip_preserves_files_and_dirs() {
+        let input = vec![
+            StagedFileEntry {
+                name: "phison_flash_id-history.txt".to_string(),
+                size_bytes: 7475,
+                is_dir: false,
+            },
+            StagedFileEntry {
+                name: "Photos".to_string(),
+                size_bytes: 0,
+                is_dir: true,
+            },
+        ];
+        let wire = encode_staged_preview(&input);
+        let decoded = decode_staged_preview(&wire);
+        assert_eq!(decoded, input);
+        assert!(decode_staged_preview(&[]).is_empty());
     }
 }

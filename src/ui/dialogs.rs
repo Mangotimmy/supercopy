@@ -73,7 +73,7 @@ pub fn ask_conflict(owner: HWND, item: &JobItem, existing_destination: &str) -> 
         .button("Overwrite", false)
         .button("Rename", false)
         .button("Skip", true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, true, dpi) {
         Some(result) => match result.button_index {
             0 => ConflictResolution::Overwrite,
@@ -99,7 +99,7 @@ pub fn show_close_while_running(owner: HWND, can_minimize: bool) -> CloseWhileRu
     spec = spec
         .button(crate::ui::i18n::t("dialog.close_running.cancel_exit"), false)
         .button(crate::ui::i18n::t("dialog.close_running.keep"), true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let is_dark = crate::ui::fluent_dialog::current_ui_dark_mode();
     match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, is_dark, dpi) {
         Some(result) => {
@@ -178,7 +178,7 @@ pub fn show_host_key_prompt(owner: HWND, prompt: &HostKeyPrompt) -> HostKeyDecis
         .button(t("ssh.hostkey.trust_save"), false)
         .button(t("ssh.hostkey.trust_once"), false)
         .button(t("ssh.hostkey.abort"), true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, true, dpi) {
         Some(result) => match result.button_index {
             0 => HostKeyDecision::TrustAndSave,

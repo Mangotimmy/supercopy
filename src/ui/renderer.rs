@@ -154,6 +154,7 @@ pub enum FluentModalKind {
     #[default]
     None,
     ShareCodeShow,
+    DirectCodeShow,
     ShareCodeEnter,
     /// A share code was detected on the clipboard; ask before connecting.
     ShareCodeDetected,
@@ -161,6 +162,80 @@ pub enum FluentModalKind {
     About,
     LanIncomingOffer,
     ConfirmTransfer,
+    /// Modern Win11 ContentDialog for Exclude Files / Exclude Folders pattern lists.
+    ListEditor,
+    /// Modern Win11 ContentDialog for selecting an SMB share on a discovered host.
+    SmbSharePicker,
+    /// Modern Win11 ContentDialog for Job Management & Windows Task Scheduler.
+    JobManager,
+    /// Compact Win11 ContentDialog for Quick Mount (URL bar + 4 minimal fields + saved chips).
+    QuickMount,
+    /// Modern Win11 ContentDialog for Phone Web Remote (LAN QR + PIN + Copy/Stop/Close).
+    PhoneWebRemote,
+    /// Modern Win11 ContentDialog for Daily / Frequent & Recent Folder Paths (`Ctrl+R`).
+    QuickFolders,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalQuickFoldersView {
+    /// 0 = Daily / Frequent, 1 = Recent
+    pub tab: u8,
+    pub entries: Vec<crate::platform::recent_folders::FolderUsageEntry>,
+    pub selected: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalPhoneRemoteView {
+    pub url: String,
+    pub pin: String,
+    pub qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    pub copied: bool,
+    pub clients: Vec<crate::net_transfer::web_remote::WebRemoteClientInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalListEditorView {
+    pub title: String,
+    pub is_folder: bool,
+    pub items: Vec<String>,
+    pub selected: Option<usize>,
+    pub input: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalSmbPickerView {
+    pub host: String,
+    pub shares: Vec<String>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalJobManagerView {
+    pub jobs: Vec<crate::platform::jobs::JobDefinition>,
+    pub selected: Option<usize>,
+    pub name: String,
+    pub source: String,
+    pub dest: String,
+    pub mode_label: String,
+    pub schedule: String,
+    pub time_picker_open: bool,
+    pub scheduled_tasks: Vec<String>,
+    pub selected_task: Option<usize>,
+    pub active_field: usize,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalQuickMountView {
+    pub url: String,
+    pub protocol_label: String,
+    pub host: String,
+    pub username: String,
+    pub password_masked: String,
+    pub show_password: bool,
+    pub active_field: usize,
+    pub saved_mounts: Vec<(String, String, String)>,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +376,7 @@ pub struct UiModel {
     pub jobs_selected: usize,
     /// Live text of the search box.
     pub search_query: String,
+    pub search_edit_visible: bool,
     pub search_open: bool,
     pub search_selected: i32,
     pub search_hits: Vec<crate::ui::search::SearchHit>,
@@ -402,10 +478,21 @@ pub struct UiModel {
     pub onboarding_step: usize,
     pub onboarding_spotlight: D2D_RECT_F,
     pub onboarding_pulse_phase: f32,
+    pub onboarding_hover: u8,
+    pub onboarding_pressed: u8,
+    pub live_girl_active: bool,
+    pub live_puppet_source: Option<crate::ui::puppet::PuppetSource>,
+    pub live_girl_phase: f32,
+    pub live_girl_cursor: (f32, f32),
+    pub live_girl_transfer_t: f32,
+    pub live_girl_complete_t: f32,
+    pub live_girl_reduced_motion: bool,
+    pub live_girl_freeze: bool,
     pub sidebar_devices_scroll: usize,
     pub modal_kind: FluentModalKind,
     pub modal_anim_t: f32,
     pub modal_share_code: String,
+    pub modal_direct_status: String,
     pub modal_share_meta: String,
     pub modal_share_status: String,
     pub modal_share_copied: bool,
@@ -414,8 +501,10 @@ pub struct UiModel {
     pub modal_share_url: String,
     /// `true` when that URL only works from the same LAN/VPN.
     pub modal_share_url_private: bool,
+    pub modal_share_url_copied: bool,
     pub modal_share_skip_cache: bool,
     pub modal_share_clipboard_sync: bool,
+    pub modal_share_visitors: Vec<crate::net_transfer::http_fallback::ShareVisitorInfo>,
     pub modal_input_text: String,
     pub modal_input_error: String,
     pub modal_speed_mb: u32,
@@ -472,6 +561,12 @@ pub struct UiModel {
     pub lan_peer_drop_page_open: bool,
     /// Pure Direct2D SwapChain1 Settings view snapshot (active when `sidebar_tab == 2`).
     pub settings_view: crate::ui::settings_view::SettingsViewSnapshot,
+    pub modal_list_editor: ModalListEditorView,
+    pub modal_smb_picker: ModalSmbPickerView,
+    pub modal_job_manager: ModalJobManagerView,
+    pub modal_quick_mount: ModalQuickMountView,
+    pub modal_phone_remote: ModalPhoneRemoteView,
+    pub modal_quick_folders: ModalQuickFoldersView,
 }
 
 /// Visual snapshot of a removed file row animating out to the right.
@@ -520,6 +615,10 @@ pub struct RemoteSitesViewModel {
     pub pro_active: bool,
     pub smb_scanning: bool,
     pub smb_hosts: Vec<(String, String, u16)>,
+    /// Current text values of the 8 Site Manager inputs `[name, host, port, user, pass, path, timeout, keepalive]`.
+    pub field_texts: [String; 8],
+    /// Index (`0..8`) of the Site Manager input whose native `EDIT` HWND is actively focused, if any.
+    pub focused_field: Option<u8>,
 }
 
 impl Default for RemoteSitesViewModel {
@@ -551,6 +650,8 @@ impl Default for RemoteSitesViewModel {
             pro_active: false,
             smb_scanning: false,
             smb_hosts: Vec::new(),
+            field_texts: Default::default(),
+            focused_field: None,
         }
     }
 }
@@ -644,6 +745,13 @@ pub struct JobRowModel {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LanTransferViewModel {
+    pub direct_label: String,
+    pub direct_badge: String,
+    pub direct_session: bool,
+    pub refresh_phase: f32,
+    pub wan_session: bool,
+    pub direct_available: bool,
+    pub hotspot_session: bool,
     pub local_ips_text: String,
     pub active_port: u16,
     pub firewall_ok: bool,
@@ -664,6 +772,10 @@ pub struct LanTransferViewModel {
     pub has_resume_scpart: bool,
     pub transport_mode: String,
     pub transport_mode_label: String,
+    /// Actual negotiated transport mode while connected (`Some("duplex" | "udp" | "tcp")`), or `None` when idle.
+    pub active_transport_mode: Option<String>,
+    /// True when the active LAN or WAN session confirmed full-duplex bidirectional send-back.
+    pub duplex_negotiated: bool,
     /// Active segmented tab on the right panel (`Send` vs `Receive`).
     pub active_right_tab: LanRightTab,
     /// True while OS files are being dragged over the LAN dropzone.
@@ -676,6 +788,7 @@ pub struct LanTransferViewModel {
     pub phase: P2pPhase,
     /// Per-file rows shown while transferring and in the completion card.
     pub file_rows: Vec<LanFileRow>,
+    pub activity: (String, String, Vec<LanFileRow>),
     /// One compact row per destination during a concurrent multi-device send.
     pub target_rows: Vec<LanTargetProgress>,
     /// Completion summary (files, bytes, duration, average speed).
@@ -687,6 +800,11 @@ pub struct LanTransferViewModel {
     pub p2p_payload_is_dir: bool,
     pub p2p_current_item: String,
     pub p2p_incoming: bool,
+    /// Live preview of files the connected peer has staged in its queue: `(name, size_text, is_dir)`.
+    pub peer_staged_files: Vec<(String, String, bool)>,
+    /// Files received during the active P2P session: `(name, size_text, is_dir)`.
+    pub recent_received_files: Vec<(String, String, bool)>,
+
 }
 
 /// View-model snapshot for one pane of the File Browser (Single-Pane uses pane `0`).
@@ -893,6 +1011,7 @@ impl Default for UiModel {
             jobs: Vec::new(),
             jobs_selected: 0,
             search_query: String::new(),
+            search_edit_visible: false,
             search_open: false,
             search_selected: 0,
             search_hits: Vec::new(),
@@ -972,18 +1091,31 @@ impl Default for UiModel {
             onboarding_step: 0,
             onboarding_spotlight: theme::EMPTY_RECT,
             onboarding_pulse_phase: 0.0,
+            onboarding_hover: 0,
+            onboarding_pressed: 0,
+            live_girl_active: false,
+            live_puppet_source: None,
+            live_girl_phase: 0.0,
+            live_girl_cursor: (0.0, 0.0),
+            live_girl_transfer_t: 0.0,
+            live_girl_complete_t: 0.0,
+            live_girl_reduced_motion: false,
+            live_girl_freeze: false,
             sidebar_devices_scroll: 0,
             modal_kind: FluentModalKind::None,
             modal_anim_t: 1.0,
             modal_share_code: String::new(),
+            modal_direct_status: String::new(),
             modal_share_meta: String::new(),
             modal_share_status: String::new(),
             modal_share_copied: false,
             modal_share_qr: None,
             modal_share_url: String::new(),
             modal_share_url_private: false,
+            modal_share_url_copied: false,
             modal_share_skip_cache: false,
             modal_share_clipboard_sync: false,
+            modal_share_visitors: Vec::new(),
             modal_input_text: String::new(),
             modal_input_error: String::new(),
             modal_speed_mb: 0,
@@ -991,6 +1123,12 @@ impl Default for UiModel {
             modal_about_specs: Vec::new(),
             modal_about_copied: false,
             modal_confirm_prompt: String::new(),
+            modal_list_editor: ModalListEditorView::default(),
+            modal_smb_picker: ModalSmbPickerView::default(),
+            modal_job_manager: ModalJobManagerView::default(),
+            modal_quick_mount: ModalQuickMountView::default(),
+            modal_phone_remote: ModalPhoneRemoteView::default(),
+            modal_quick_folders: ModalQuickFoldersView::default(),
             active_graph_expanded: false,
             use_windows_file_icons: true,
             show_transfer_arrival_effect: true,
@@ -1498,8 +1636,23 @@ pub struct Renderer {
     shell_icons: std::cell::RefCell<crate::ui::shell_icons::ShellIconCache>,
     /// Optional custom background image path (Appearance setting; empty = none).
     background_image_path: String,
+    backdrop_material: String,
+    sys_surface_opacity: std::cell::Cell<f32>,
+    card_radius_override: f32,
+    button_radius_override: f32,
+    card_border_width_px: f32,
+    card_border_glow: f32,
+    list_zebra_striping: bool,
+    progress_shimmer: bool,
+    progress_bar_height: f32,
+    sidebar_indicator_style: String,
+    sparkline_color_scheme: String,
+    progress_bar_style: String,
     /// Lazily decoded background bitmap (dropped/re-created with the render target).
     background_bitmap: std::cell::RefCell<Option<ID2D1Bitmap>>,
+    /// Cached 4-frame Live2D-style SuperCopy Girl bitmaps: `[idle, blink, transfer, complete]`.
+    live_puppet: std::cell::RefCell<crate::ui::puppet::PuppetBitmapSet>,
+    live_cubism: std::cell::RefCell<crate::ui::live2d_cubism::CubismRuntime>,
     /// Set after a decode failure so a bad path is not retried every frame.
     background_failed: std::cell::Cell<bool>,
     /// Cached Liquid Glass card material (settings page).
@@ -1559,7 +1712,21 @@ impl Renderer {
             composer_layout: None,
             shell_icons: std::cell::RefCell::new(crate::ui::shell_icons::ShellIconCache::new()),
             background_image_path: String::new(),
+            backdrop_material: "liquid_glass".to_owned(),
+            sys_surface_opacity: std::cell::Cell::new(0.50),
+            card_radius_override: 8.0,
+            button_radius_override: 6.0,
+            card_border_width_px: 1.0,
+            card_border_glow: 0.0,
+            list_zebra_striping: false,
+            progress_shimmer: true,
+            progress_bar_height: 8.0,
+            sidebar_indicator_style: "pill".to_owned(),
+            sparkline_color_scheme: "accent".to_owned(),
+            progress_bar_style: "gradient".to_owned(),
             background_bitmap: std::cell::RefCell::new(None),
+            live_puppet: std::cell::RefCell::new(crate::ui::puppet::PuppetBitmapSet::default()),
+            live_cubism: std::cell::RefCell::new(crate::ui::live2d_cubism::CubismRuntime::default()),
             background_failed: std::cell::Cell::new(false),
             liquid_glass: crate::ui::liquid_glass::LiquidGlass::default(),
         }
@@ -1743,8 +1910,13 @@ impl Renderer {
             .as_ref()
             .map(|b| b.uses_composition_alpha)
             .unwrap_or(false);
-        let canvas = if uses_composition_alpha {
-            // Premultiplied transparent clear so Windows 11 Mica/Acrylic blends through.
+        let is_system_backdrop = matches!(
+            model.backdrop_material.as_str(),
+            "mica" | "mica_alt" | "acrylic"
+        );
+        let canvas = if uses_composition_alpha && is_system_backdrop && self.system_backdrop_active() {
+            // Premultiplied transparent clear ONLY in Mica / Mica Alt / Acrylic so desktop
+            // translucency blends through; Solid and Liquid Glass stay 100% opaque.
             windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -1818,10 +1990,46 @@ impl Renderer {
             }
         }
 
-        let dirty_clip = self
-            .d2d_backend
-            .as_ref()
-            .and_then(|b| b.active_dirty_clip_dip(self.dpi));
+        let dirty_clip = if model.live_girl_active {
+            None
+        } else {
+            self.d2d_backend
+                .as_ref()
+                .and_then(|b| b.active_dirty_clip_dip(self.dpi))
+        };
+
+        // Pre-pass BEFORE `target.BeginDraw()`: decode the active Live2D puppet/Cubism model on the
+        // parent render target (shared Direct2D resource domain) and render the offscreen puppet +
+        // frosted blur pass cleanly outside the main swapchain `BeginDraw()` scope.
+        if !model.is_loading && model.live_girl_active {
+            if let Some(target) = self.target.as_ref() {
+                let source = model
+                    .live_puppet_source
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or(crate::ui::puppet::PuppetSource::BuiltIn(
+                        crate::ui::puppet::PuppetId::Original,
+                    ));
+                let (loaded_ok, char_changed) = self.ensure_live_puppet_loaded(target, &source);
+                if loaded_ok
+                    && model.backdrop_material == "liquid_glass"
+                    && model.window_glass
+                {
+                    let cpu_only = crate::platform::gpu_compute::compute_mode()
+                        == crate::platform::gpu_compute::ComputeMode::Cpu;
+                    self.liquid_glass.prepare_live_puppet_frame(
+                        target,
+                        layout.client,
+                        self.dpi,
+                        model.glass_params,
+                        char_changed,
+                        model.live_girl_freeze,
+                        cpu_only,
+                        |off_rt, rc| self.draw_loaded_puppet(off_rt, rc, model, false),
+                    );
+                }
+            }
+        }
 
         // The whole batch is scoped so the mutable borrow after EndDraw is free, and every path
         // still ends with EndDraw (the C++ try/catch guarantee, UI-15).
@@ -2092,6 +2300,8 @@ impl Renderer {
         self.text_layouts.borrow_mut().clear();
         // The background bitmap belongs to the old device: drop it so it is re-decoded lazily.
         *self.background_bitmap.borrow_mut() = None;
+        self.live_puppet.borrow_mut().clear();
+        self.live_cubism.borrow_mut().clear_device_resources();
         self.background_failed.set(false);
         self.liquid_glass.invalidate();
         self.d2d_backend = None;
@@ -2237,8 +2447,188 @@ impl Renderer {
         }
         self.background_image_path = path.to_string();
         *self.background_bitmap.borrow_mut() = None;
+        self.live_puppet.borrow_mut().clear();
+        self.live_cubism.borrow_mut().clear_device_resources();
         self.background_failed.set(false);
         self.liquid_glass.invalidate();
+    }
+
+    /// Switches live between Windows 11 DirectComposition Mica / Mica Alt / Acrylic,
+    /// Liquid Glass, and Solid backdrop materials.
+    pub fn uses_composition_alpha(&self) -> bool {
+        self.d2d_backend
+            .as_ref()
+            .map(|b| b.uses_composition_alpha)
+            .unwrap_or(false)
+    }
+
+    pub fn system_backdrop_active(&self) -> bool {
+        self.d2d_backend.as_ref().is_some_and(|backend| backend.system_backdrop_active)
+    }
+
+    pub fn set_backdrop_material(&mut self, hwnd: HWND, material: &str) {
+        let mat = material.trim();
+        self.backdrop_material = mat.to_owned();
+        if let Some(backend) = self.d2d_backend.as_mut() {
+            if !hwnd.is_invalid() {
+                let _ = backend.set_backdrop_material(hwnd, mat, self.dpi);
+                if let Ok(target) = backend.dc.cast::<ID2D1RenderTarget>() {
+                    self.target = Some(target);
+                }
+            }
+        }
+        self.liquid_glass.invalidate();
+    }
+
+    /// Applies all 20 custom style/theme/color settings (color theme preset, custom Canvas /
+    /// Surface / Sidebar / Accent hex overrides, radii, borders, glow, zebra, shimmer, etc.).
+    /// Always marks `brushes_ready = false` so saved themes apply on frame 1 of app reopen.
+    pub fn apply_style_config(&mut self, s: &crate::platform::Settings) {
+        self.card_radius_override = (s.card_corner_radius as f32).clamp(0.0, 20.0);
+        self.button_radius_override = (s.button_corner_radius as f32).clamp(0.0, 20.0);
+        self.card_border_width_px = match s.card_border_width {
+            0 => 0.0,
+            2 => 1.5,
+            _ => 1.0,
+        };
+        self.card_border_glow = s.card_border_glow.clamp(0.0, 1.0);
+        self.list_zebra_striping = s.list_zebra_striping;
+        self.progress_shimmer = s.progress_shimmer;
+        self.progress_bar_height = (s.progress_bar_height as f32).clamp(4.0, 16.0);
+        self.sidebar_indicator_style = s.sidebar_indicator_style.clone();
+        self.sparkline_color_scheme = s.sparkline_color_scheme.clone();
+        self.progress_bar_style = s.progress_bar_style.clone();
+
+        // Start from Fluent defaults, then layer Theme Preset, then custom Hex overrides.
+        let effective_accent = if !s.custom_accent_hex.trim().is_empty() {
+            s.custom_accent_hex.as_str()
+        } else {
+            s.accent_color.as_str()
+        };
+        self.set_accent_color(effective_accent);
+
+        // Built-in theme preset colors (shared with settings_view.rs) + WCAG 2.1 AA contrast derivation.
+        for (pal_idx, is_dark) in [(0usize, false), (1usize, true)] {
+            let pal = &mut self.palette_colors[pal_idx];
+            let preset = theme::preset_theme_colors(&s.color_theme_preset, is_dark);
+            let is_builtin_non_default = matches!(
+                s.color_theme_preset.as_str(),
+                "nord"
+                    | "dracula"
+                    | "catppuccin"
+                    | "tokyo_night"
+                    | "rose_pine"
+                    | "forest"
+                    | "ocean"
+                    | "midnight_oled"
+                    | "solarized"
+            );
+            let custom_canvas = theme::parse_hex_rgb(&s.custom_canvas_color);
+            let custom_surface = theme::parse_hex_rgb(&s.custom_surface_color);
+            let custom_sidebar = theme::parse_hex_rgb(&s.custom_sidebar_color);
+            let custom_accent = theme::parse_hex_rgb(&s.custom_accent_hex);
+
+            // Apply dark presets to the dark palette; custom overrides apply to both palettes.
+            if is_dark && is_builtin_non_default {
+                pal.colors[theme::token_index(ColorToken::Canvas)] = theme::Color::new(preset.canvas, 1.0);
+                pal.colors[theme::token_index(ColorToken::Surface)] = theme::Color::new(preset.surface, 1.0);
+                pal.colors[theme::token_index(ColorToken::SurfaceRaised)] = theme::Color::new(preset.surface_raised, 1.0);
+                pal.colors[theme::token_index(ColorToken::SurfaceHover)] =
+                    theme::Color::new(theme::derive_hover_surface(preset.surface), 1.0);
+                pal.colors[theme::token_index(ColorToken::SidebarBackground)] = theme::Color::new(preset.sidebar, 1.0);
+                pal.colors[theme::token_index(ColorToken::SurfaceSunken)] =
+                    theme::Color::new(theme::derive_input_surface(preset.surface, preset.canvas), 1.0);
+                pal.colors[theme::token_index(ColorToken::BorderControl)] = theme::Color::new(preset.border, 1.0);
+                pal.colors[theme::token_index(ColorToken::BorderSubtle)] = theme::Color::new(preset.border, 1.0);
+                if effective_accent.eq_ignore_ascii_case("system") || effective_accent.is_empty() {
+                    let (ah, ap, asub, on_acc) =
+                        theme::derive_accent_variants(preset.accent, preset.surface);
+                    pal.colors[theme::token_index(ColorToken::Accent)] = theme::Color::new(preset.accent, 1.0);
+                    pal.colors[theme::token_index(ColorToken::AccentHover)] = theme::Color::new(ah, 1.0);
+                    pal.colors[theme::token_index(ColorToken::AccentPressed)] = theme::Color::new(ap, 1.0);
+                    pal.colors[theme::token_index(ColorToken::AccentSubtle)] = theme::Color::new(asub, 1.0);
+                    pal.colors[theme::token_index(ColorToken::TextOnAccent)] = theme::Color::new(on_acc, 1.0);
+                }
+            }
+            if let Some(rgb) = custom_canvas {
+                pal.colors[theme::token_index(ColorToken::Canvas)] = theme::Color::new(rgb, 1.0);
+            }
+            if let Some(rgb) = custom_surface {
+                pal.colors[theme::token_index(ColorToken::Surface)] = theme::Color::new(rgb, 1.0);
+                pal.colors[theme::token_index(ColorToken::SurfaceRaised)] =
+                    theme::Color::new(theme::derive_raised_surface(rgb), 1.0);
+                pal.colors[theme::token_index(ColorToken::SurfaceHover)] =
+                    theme::Color::new(theme::derive_hover_surface(rgb), 1.0);
+            }
+            // Isolate custom_sidebar_color STRICTLY to SidebarBackground — never pollute inputs/dropdowns/footer!
+            if let Some(rgb) = custom_sidebar {
+                pal.colors[theme::token_index(ColorToken::SidebarBackground)] = theme::Color::new(rgb, 1.0);
+            }
+            // Whenever any custom color is set, derive crisp input fills and WCAG 2.1 AA (>= 4.5:1)
+            // text + border tokens per surface so extreme user palettes remain clear and accessible.
+            let any_custom = custom_canvas.is_some()
+                || custom_surface.is_some()
+                || custom_sidebar.is_some()
+                || custom_accent.is_some();
+            if any_custom {
+                let cv_rgb = pal.colors[theme::token_index(ColorToken::Canvas)].rgb;
+                let sf_rgb = pal.colors[theme::token_index(ColorToken::Surface)].rgb;
+                let sb_rgb = pal.colors[theme::token_index(ColorToken::SidebarBackground)].rgb;
+                let acc_rgb = pal.colors[theme::token_index(ColorToken::Accent)].rgb;
+
+                let input_rgb = theme::derive_input_surface(sf_rgb, cv_rgb);
+                pal.colors[theme::token_index(ColorToken::SurfaceSunken)] = theme::Color::new(input_rgb, 1.0);
+                let (bd_ctrl, bd_sub) = theme::best_border_on(sf_rgb);
+                pal.colors[theme::token_index(ColorToken::BorderControl)] = theme::Color::new(bd_ctrl, 1.0);
+                pal.colors[theme::token_index(ColorToken::BorderSubtle)] = theme::Color::new(bd_sub, 1.0);
+
+                let (cv_pri, cv_sec) = theme::best_text_pair_on(cv_rgb);
+                let (sf_pri, sf_sec) = theme::best_text_pair_on(sf_rgb);
+                let (sb_pri, sb_sec) = theme::best_text_pair_on(sb_rgb);
+                pal.colors[theme::token_index(ColorToken::CanvasTextPrimary)] = theme::Color::new(cv_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::CanvasTextSecondary)] = theme::Color::new(cv_sec, 1.0);
+                pal.colors[theme::token_index(ColorToken::CardTextPrimary)] = theme::Color::new(sf_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::CardTextSecondary)] = theme::Color::new(sf_sec, 1.0);
+                pal.colors[theme::token_index(ColorToken::SidebarTextPrimary)] = theme::Color::new(sb_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::SidebarTextSecondary)] = theme::Color::new(sb_sec, 1.0);
+                // Keep general TextPrimary/TextSecondary WCAG AA readable against the primary card surface
+                pal.colors[theme::token_index(ColorToken::TextPrimary)] = theme::Color::new(sf_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::TextSecondary)] = theme::Color::new(sf_sec, 1.0);
+
+                let (ah, ap, asub, on_acc) = theme::derive_accent_variants(acc_rgb, sf_rgb);
+                pal.colors[theme::token_index(ColorToken::AccentHover)] = theme::Color::new(ah, 1.0);
+                pal.colors[theme::token_index(ColorToken::AccentPressed)] = theme::Color::new(ap, 1.0);
+                pal.colors[theme::token_index(ColorToken::AccentSubtle)] = theme::Color::new(asub, 1.0);
+                pal.colors[theme::token_index(ColorToken::TextOnAccent)] = theme::Color::new(on_acc, 1.0);
+            } else {
+                let cv_rgb = pal.colors[theme::token_index(ColorToken::Canvas)].rgb;
+                let sf_rgb = pal.colors[theme::token_index(ColorToken::Surface)].rgb;
+                let sb_rgb = pal.colors[theme::token_index(ColorToken::SidebarBackground)].rgb;
+                let (cv_pri, cv_sec) = theme::best_text_pair_on(cv_rgb);
+                let (sf_pri, sf_sec) = theme::best_text_pair_on(sf_rgb);
+                let (sb_pri, sb_sec) = theme::best_text_pair_on(sb_rgb);
+                pal.colors[theme::token_index(ColorToken::CanvasTextPrimary)] = theme::Color::new(cv_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::CanvasTextSecondary)] = theme::Color::new(cv_sec, 1.0);
+                pal.colors[theme::token_index(ColorToken::CardTextPrimary)] = theme::Color::new(sf_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::CardTextSecondary)] = theme::Color::new(sf_sec, 1.0);
+                pal.colors[theme::token_index(ColorToken::SidebarTextPrimary)] = theme::Color::new(sb_pri, 1.0);
+                pal.colors[theme::token_index(ColorToken::SidebarTextSecondary)] = theme::Color::new(sb_sec, 1.0);
+            }
+        }
+        self.brushes_ready = false;
+        self.gpu_cache.borrow_mut().invalidate_offscreen_layers();
+    }
+
+    /// Returns the currently resolved theme color for `token` (used by `WM_CTLCOLOREDIT` so native
+    /// `EDIT` HWNDs match custom themes & Acrylic surfaces to the exact RGB pixel).
+    pub fn resolved_color(&self, token: ColorToken) -> theme::Color {
+        self.palette_colors[self.active_palette].colors[theme::token_index(token)]
+    }
+
+    /// Returns the resolved theme color for an explicit `dark` polarity (safe even before the first
+    /// `WM_PAINT` sets `self.active_palette`, preventing white EDIT flashes at startup).
+    pub fn resolved_color_for(&self, dark: bool, token: ColorToken) -> theme::Color {
+        self.palette_colors[usize::from(dark)].colors[theme::token_index(token)]
     }
 
     /// Overrides the UI accent color palette entries (`"system"` restores the default Fluent palette).
@@ -2292,6 +2682,10 @@ impl Renderer {
         }
         self.palette_colors[0] = light;
         self.palette_colors[1] = dark;
+        // Force brush rebuild on the next paint even if `set_accent_color` ran before the
+        // Direct2D render target was created at startup.
+        self.brushes_ready = false;
+        self.gpu_cache.borrow_mut().invalidate_offscreen_layers();
         if let Some(target) = self.target.as_ref() {
             let tokens = [
                 ColorToken::Accent,
@@ -2404,6 +2798,99 @@ impl Renderer {
         false
     }
 
+    /// Ensures the active Live2D puppet (built-in `.scpak`, editable `rig.json` dir, or Cubism
+    /// `.model3.json`) is loaded on the parent `target`. Returns `(loaded_ok, character_changed)`.
+    fn ensure_live_puppet_loaded(
+        &self,
+        target: &ID2D1RenderTarget,
+        source: &crate::ui::puppet::PuppetSource,
+    ) -> (bool, bool) {
+        match source {
+            crate::ui::puppet::PuppetSource::BuiltIn(id) => {
+                let mut set = self.live_puppet.borrow_mut();
+                let changed = set.loaded_id != Some(*id) || set.loaded_dir.is_some();
+                let ok = set.ensure_loaded(target, *id);
+                (ok, changed)
+            }
+            crate::ui::puppet::PuppetSource::CustomRigDir(dir) => {
+                let mut set = self.live_puppet.borrow_mut();
+                let changed = set.loaded_dir.as_deref() != Some(dir.as_path());
+                let ok = set.ensure_loaded_from_dir(target, dir);
+                (ok, changed)
+            }
+            crate::ui::puppet::PuppetSource::CubismModel3(path) => {
+                let mut rt = self.live_cubism.borrow_mut();
+                let changed = rt.loaded_path.as_deref() != Some(path.as_path());
+                let ok = rt.ensure_loaded(path);
+                (ok, changed)
+            }
+        }
+    }
+
+    /// Renders the already-loaded Live2D character onto `target` covering `client`.
+    /// Never touches `self.liquid_glass`.
+    fn draw_loaded_puppet(
+        &self,
+        target: &ID2D1RenderTarget,
+        client: D2D_RECT_F,
+        model: &UiModel,
+        apply_scrim: bool,
+    ) -> bool {
+        let inp = crate::ui::puppet::PuppetFrameInput {
+            phase_sec: model.live_girl_phase,
+            cursor_x: model.live_girl_cursor.0,
+            cursor_y: model.live_girl_cursor.1,
+            transfer_t: model.live_girl_transfer_t,
+            complete_t: model.live_girl_complete_t,
+            reduced_motion: model.live_girl_reduced_motion,
+        };
+        let is_cubism = matches!(
+            model.live_puppet_source,
+            Some(crate::ui::puppet::PuppetSource::CubismModel3(_))
+        );
+        let drawn = if is_cubism {
+            self.live_cubism.borrow_mut().draw_on_target(target, client, inp)
+        } else {
+            let set = self.live_puppet.borrow();
+            crate::ui::puppet::draw_puppet_on_target(target, client, &set, inp)
+        };
+        if !drawn {
+            return false;
+        }
+        if apply_scrim {
+            let canvas_rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::Canvas)]
+            .rgb;
+            let tint_alpha = if model.backdrop_material == "liquid_glass" {
+                (0.20 + model.glass_params.tint_alpha * 0.36).clamp(0.16, 0.64)
+            } else {
+                0.48
+            };
+            if let Some(brush) = self.overlay_brush(canvas_rgb, tint_alpha) {
+                unsafe { target.FillRectangle(&client, &brush) };
+            }
+        }
+        true
+    }
+
+    fn draw_live_girl_backdrop(&self, client: D2D_RECT_F, model: &UiModel) -> bool {
+        let Some(target) = self.target.as_ref() else {
+            return false;
+        };
+        let source = model
+            .live_puppet_source
+            .as_ref()
+            .cloned()
+            .unwrap_or(crate::ui::puppet::PuppetSource::BuiltIn(
+                crate::ui::puppet::PuppetId::Original,
+            ));
+        let (ok, _) = self.ensure_live_puppet_loaded(target, &source);
+        if !ok {
+            return false;
+        }
+        self.draw_loaded_puppet(target, client, model, true)
+    }
+
     pub fn set_custom_font(&mut self, font_family: &str, size_dip: u32) {
         self.font_family = if font_family.is_empty() {
             String::new()
@@ -2438,8 +2925,10 @@ impl Renderer {
         let Some(factory) = self.write_factory.as_ref() else {
             return Err(windows::core::Error::from(E_POINTER));
         };
-        let family = to_pcwstr(&self.font_family);
-        let locale = to_pcwstr("en-us");
+        let lang = crate::ui::i18n::current_language();
+        let resolved_fam = theme::resolve_dwrite_font_family(&self.font_family, lang);
+        let family = to_pcwstr(&resolved_fam);
+        let locale = to_pcwstr(theme::bcp47_locale_for_language(lang));
         let mut size = style.size;
         if self.custom_font_size > 0 {
             let ratio = self.custom_font_size as f32 / theme::TEXT_BODY.size;
@@ -2702,7 +3191,11 @@ impl Renderer {
             crate::ui::d2d_backend::D2dBackend::try_create(&factory, hwnd, width, height, self.dpi)
         };
         match tier23_attempt {
-            Ok(backend) => match backend.dc.cast::<ID2D1RenderTarget>() {
+            Ok(mut backend) => {
+                if !self.backdrop_material.is_empty() && !hwnd.is_invalid() {
+                    let _ = backend.set_backdrop_material(hwnd, &self.backdrop_material, self.dpi);
+                }
+                match backend.dc.cast::<ID2D1RenderTarget>() {
                 Ok(target) => {
                     self.active_tier = backend.tier;
                     self.adapter_name = backend.adapter.description.clone();
@@ -2745,7 +3238,8 @@ impl Renderer {
                 Err(e) => {
                     fallback_reason = Some(format!("ID2D1DeviceContext->ID2D1RenderTarget cast failed: {e}"));
                 }
-            },
+            }
+            }
             Err(reason) => {
                 fallback_reason = Some(reason);
             }
@@ -2867,13 +3361,12 @@ impl Renderer {
             return false;
         };
 
-        let palettes = [
-            theme::make_light_palette(),
-            theme::make_dark_palette(),
-            theme::high_contrast_palette(),
-        ];
-        for (index, palette) in palettes.iter().enumerate() {
-            self.palette_colors[index] = *palette;
+        // Keep customized `self.palette_colors[0]` (Light) and `[1]` (Dark) intact so
+        // `set_accent_color()` and `apply_style_config()` survive brush rebuilds; only refresh
+        // slot 2 from the live Windows High Contrast system palette.
+        self.palette_colors[2] = theme::high_contrast_palette();
+        for index in 0..PALETTE_COUNT {
+            let palette = self.palette_colors[index];
             let mut set = BrushSet::empty();
             for token in 0..theme::COLOR_TOKEN_COUNT {
                 let color = theme::to_d2d1(palette.colors[token]);
@@ -3198,7 +3691,7 @@ impl Renderer {
             let enabled = model.destination_enabled;
             let invalid = enabled && !model.destination_valid;
             let focused = enabled && self.is_focused(UiHit::DestinationField, model);
-            self.fill_round_rect(
+            self.fill_solid_round_rect(
                 field,
                 theme::RADIUS_MD,
                 if enabled {
@@ -4263,7 +4756,6 @@ impl Renderer {
         if theme::is_empty(strip) {
             return;
         }
-        self.fill_rect(strip, ColorToken::Surface);
         self.fill_rect(
             theme::rect(
                 strip.left,
@@ -4636,14 +5128,51 @@ impl Renderer {
             return;
         }
         let clamped = radius.min(theme::width(rect).min(theme::height(rect)) * 0.5);
-        // Liquid Glass cards across ALL tabs: uses the cached blurred backdrop + tint/rim instead of opaque fill.
+        // Liquid Glass cards across ALL tabs & modals: uses the cached/live blurred backdrop + tint/rim.
         if matches!(
             token,
-            ColorToken::Surface | ColorToken::SurfaceHover | ColorToken::SurfaceSunken
+            ColorToken::Surface
+                | ColorToken::SurfaceRaised
+                | ColorToken::SurfaceHover
+                | ColorToken::SurfaceSunken
         ) {
             if let Some(target) = self.target.as_ref() {
-                if self.liquid_glass.draw_surface(target, rect, clamped, self.dpi) {
+                let is_hover = matches!(token, ColorToken::SurfaceHover);
+                if self
+                    .liquid_glass
+                    .draw_surface_ex(target, rect, clamped, self.dpi, is_hover)
+                {
                     return;
+                }
+                // In Windows 11 Mica / Mica Alt / Acrylic mode, paint translucent elevated
+                // cards so the live desktop blur shines softly through cards as well as canvas.
+                let sys_backdrop = self
+                    .d2d_backend
+                    .as_ref()
+                    .map(|b| b.uses_composition_alpha)
+                    .unwrap_or(false)
+                    && matches!(self.backdrop_material.as_str(), "mica" | "mica_alt" | "acrylic");
+                if sys_backdrop {
+                    let rgb = self.palette_colors[self.active_palette].colors
+                        [theme::token_index(token)]
+                    .rgb;
+                    let op = self.sys_surface_opacity.get().clamp(0.0, 1.0);
+                    let alpha = match token {
+                        ColorToken::SurfaceHover => (0.28 + 0.54 * op).clamp(0.24, 0.82),
+                        ColorToken::SurfaceSunken => (0.18 + 0.48 * op).clamp(0.16, 0.68),
+                        _ => (0.22 + 0.52 * op).clamp(0.20, 0.76),
+                    };
+                    if let Some(br) = self.overlay_brush(rgb, alpha) {
+                        let rounded = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: clamped,
+                            radiusY: clamped,
+                        };
+                        unsafe {
+                            target.FillRoundedRectangle(&rounded, &br);
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -4658,6 +5187,37 @@ impl Renderer {
         // SAFETY: the render target and brush are alive; the rounded rect is initialized.
         unsafe {
             let _ = target.FillRoundedRectangle(&rounded, brush);
+        }
+    }
+
+    /// Always fills a rounded rectangle with an opaque solid resolved color, bypassing Liquid
+    /// Glass and Acrylic translucency. Used for input frames hosting native Win32 `EDIT` child
+    /// HWNDs so their outer rounded background matches `WM_CTLCOLOREDIT` pixel-for-pixel with
+    /// zero inner grey box seam.
+    fn fill_solid_round_rect(&self, rect: D2D_RECT_F, radius: f32, token: ColorToken) {
+        if theme::is_empty(rect) {
+            return;
+        }
+        let clamped = radius.min(theme::width(rect).min(theme::height(rect)) * 0.5);
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.brush(token)) else {
+            return;
+        };
+        let rounded = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: clamped,
+            radiusY: clamped,
+        };
+        unsafe {
+            // Native EDIT backgrounds are opaque, including on a translucent backdrop.
+            let color = brush.GetColor();
+            let opacity = brush.GetOpacity();
+            let mut opaque = color;
+            opaque.a = 1.0;
+            brush.SetColor(&opaque);
+            brush.SetOpacity(1.0);
+            target.FillRoundedRectangle(&rounded, brush);
+            brush.SetOpacity(opacity);
+            brush.SetColor(&color);
         }
     }
 
@@ -5466,15 +6026,41 @@ impl Renderer {
     // =========================================================================================
 
     fn draw_fluent_main_window(&self, layout: &Layout, model: &UiModel, rows: &dyn RowSource) {
+        self.sys_surface_opacity
+            .set(model.glass_params.surface_alpha.clamp(0.0, 1.0));
         let uses_mica = self
             .d2d_backend
             .as_ref()
             .map(|b| b.uses_composition_alpha)
             .unwrap_or(false);
+        let is_system_backdrop = matches!(
+            model.backdrop_material.as_str(),
+            "mica" | "mica_alt" | "acrylic"
+        );
         let global_glass_active = model.window_glass
-            && model.backdrop_material != "solid"
-            && !self.background_image_path.is_empty();
-        if global_glass_active {
+            && model.backdrop_material == "liquid_glass"
+            && !self.background_image_path.is_empty()
+            && !model.live_girl_active;
+        if model.live_girl_active
+            && (model.backdrop_material == "liquid_glass" || model.backdrop_material == "solid")
+        {
+            let use_live_glass =
+                model.backdrop_material == "liquid_glass" && model.window_glass;
+            let rendered = if use_live_glass {
+                self.target
+                    .as_ref()
+                    .is_some_and(|t| self.liquid_glass.draw_live_backdrop(t, layout.client))
+            } else {
+                self.liquid_glass.end();
+                self.draw_live_girl_backdrop(layout.client, model)
+            };
+            if !rendered {
+                self.liquid_glass.end();
+                if !self.draw_live_girl_backdrop(layout.client, model) {
+                    self.fill_rect(layout.client, ColorToken::Canvas);
+                }
+            }
+        } else if global_glass_active {
             self.liquid_glass.begin_global(
                 true,
                 model.glass_params,
@@ -5485,17 +6071,42 @@ impl Renderer {
                     self.fill_rect(layout.client, ColorToken::Canvas);
                 }
             }
-        } else if !self.draw_window_backdrop(layout.client, model.window_glass) {
-            if uses_mica {
-                // Let Windows 11 Mica / Mica Alt / Acrylic desktop transparency bleed softly through!
+        } else {
+            self.liquid_glass.end();
+            if is_system_backdrop && uses_mica && self.system_backdrop_active() {
+                // True Windows 11 Mica / Mica Alt / Acrylic desktop transparency via DirectComposition:
+                // Leave the transparent Clear(0,0,0,0) intact so DWM's own Mica/Acrylic backdrop
+                // renders clearly; in Acrylic mode, `glass_blur` (0..1) modulates weak-to-strong
+                // frosted luminosity/diffusion over DWM Acrylic, while `glass_tint` adds theme tint.
+                let blur_norm = ((model.glass_params.sigma - 2.0) / 34.0).clamp(0.0, 1.0);
+                let tint = model.glass_params.tint_alpha.clamp(0.0, 1.0);
                 let canvas_rgb = self.palette_colors[self.active_palette].colors
                     [theme::token_index(ColorToken::Canvas)]
                 .rgb;
-                let alpha = (0.48 + 0.42 * model.glass_params.surface_alpha).clamp(0.35, 0.90);
-                if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(canvas_rgb, alpha)) {
-                    unsafe { target.FillRectangle(&layout.client, &br) };
+                let base_alpha = if model.backdrop_material == "acrylic" {
+                    // 0% -> 0.03 (weak/clear desktop blur), 50% -> 0.25 (balanced), 100% -> 0.62 (strong frost)
+                    let frost = 0.03 + blur_norm.powf(1.25) * 0.55;
+                    (frost + tint * 0.10).clamp(0.02, 0.27)
+                } else if tint > 0.05 {
+                    ((tint - 0.05) * 0.22).clamp(0.0, 0.22)
+                } else {
+                    0.0
+                };
+                if base_alpha > 0.01 {
+                    if let (Some(target), Some(br)) = (
+                        self.target.as_ref(),
+                        self.overlay_brush(canvas_rgb, base_alpha),
+                    ) {
+                        unsafe { target.FillRectangle(&layout.client, &br) };
+                    }
                 }
+            } else if (model.backdrop_material == "liquid_glass"
+                || model.backdrop_material == "solid")
+                && self.draw_window_backdrop(layout.client, model.window_glass)
+            {
+                // Wallpaper drawn cleanly behind cards in Solid mode (or Liquid Glass with glass off).
             } else {
+                // Solid mode without wallpaper (or Win7-10 fallback when DWM system backdrop is unavailable).
                 self.fill_rect(layout.client, ColorToken::Canvas);
             }
         }
@@ -5504,6 +6115,8 @@ impl Renderer {
         }
         {
             // GPU Direct2D slide-up entrance animation for tab switches & composer sheet
+            let content_bounds = theme::rect(layout.client.left, layout.title_bar.bottom, layout.client.right, layout.client.bottom);
+            let _page_clip = self.target.as_ref().map(|target| AxisClip::new(target, content_bounds));
             let page_t = model.page_anim_t.clamp(0.0, 1.0);
             let _page_xform = if !model.reduced_motion && page_t < 0.999 {
                 let eased = 1.0 - (1.0 - page_t).powi(3);
@@ -5564,8 +6177,16 @@ impl Renderer {
             return;
         };
 
-        // Left Navigation Panel
-        self.fill_rect(sv.nav_panel_rect, ColorToken::SurfaceSunken);
+        // Left Navigation Panel (uses isolated SidebarBackground + WCAG AA SidebarText* tokens)
+        if self.system_backdrop_active() {
+            let rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::SidebarBackground)].rgb;
+            if let Some(brush) = self.overlay_brush(rgb, 0.62) {
+                unsafe { target.FillRectangle(&sv.nav_panel_rect, &brush) };
+            }
+        } else {
+            self.fill_rect(sv.nav_panel_rect, ColorToken::SidebarBackground);
+        }
         self.fill_rect(
             theme::rect(
                 sv.nav_panel_rect.right - 1.0,
@@ -5581,7 +6202,7 @@ impl Renderer {
         let back_pressed = sv.pressed_id == Some(SettingId::BackButton);
         let back_focused = sv.focus_visible && sv.focused_id == Some(SettingId::BackButton);
         if back_pressed {
-            self.fill_round_rect(sv.back_rect, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+            self.fill_round_rect(sv.back_rect, theme::RADIUS_SM, ColorToken::SurfaceHover);
         } else if back_hovered {
             self.fill_round_rect(sv.back_rect, theme::RADIUS_SM, ColorToken::SurfaceHover);
             self.draw_fluent_reveal_glow(sv.back_rect, theme::RADIUS_SM, model, 0.14);
@@ -5596,7 +6217,7 @@ impl Renderer {
                 sv.back_rect.right - 6.0,
                 sv.back_rect.bottom,
             ),
-            ColorToken::TextPrimary,
+            ColorToken::SidebarTextPrimary,
             true,
             false,
         );
@@ -5615,12 +6236,12 @@ impl Renderer {
                 sv.nav_panel_rect.right - 12.0,
                 sv.back_rect.bottom + 40.0,
             ),
-            ColorToken::TextPrimary,
+            ColorToken::SidebarTextPrimary,
             true,
             false,
         );
         let sub_color = self.palette_colors[self.active_palette].colors
-            [theme::token_index(ColorToken::TextSecondary)];
+            [theme::token_index(ColorToken::SidebarTextSecondary)];
         self.draw_string_wrapped_color(
             crate::ui::i18n::tf("settings.nav.subtitle"),
             FontRole::Caption,
@@ -5636,7 +6257,7 @@ impl Renderer {
             false,
         );
 
-        // 9 Navigation items with uniform monochrome Direct2D vector icons + smooth sliding pill
+        // 10 Navigation items with uniform monochrome Direct2D vector icons + smooth sliding pill
         for (idx, (rect, title)) in sv
             .nav_item_rects
             .iter()
@@ -5663,7 +6284,7 @@ impl Renderer {
                 if active {
                     ColorToken::Accent
                 } else {
-                    ColorToken::TextSecondary
+                    ColorToken::SidebarTextSecondary
                 },
             )];
             self.draw_settings_nav_icon(
@@ -5684,7 +6305,7 @@ impl Renderer {
                 if active {
                     ColorToken::TextPrimary
                 } else {
-                    ColorToken::TextSecondary
+                    ColorToken::SidebarTextPrimary
                 },
                 true,
                 false,
@@ -5724,28 +6345,9 @@ impl Renderer {
         );
 
         // Scrollable Content Viewport (Pure GPU Direct2D)
+        // Liquid Glass is already active globally via `draw_fluent_main_window` (no duplicate
+        // `liquid_glass.frame` / `draw_backdrop` pass that would thrash the blurred bitmap cache).
         {
-            // Liquid Glass: the cached blurred backdrop is painted once inside the content
-            // column, then every visible card receives a tint + specular rim in `fill_round_rect`.
-            let glass_cards: Vec<D2D_RECT_F> = sv
-                .rows
-                .iter()
-                .filter(|row| !matches!(row.kind, SettingRowKind::Section(_)))
-                .map(|row| row.card_rect)
-                .collect();
-            let _glass_frame = self.liquid_glass.frame(
-                model.window_glass,
-                model.glass_strength,
-                &self.background_image_path,
-                glass_cards,
-            );
-            if model.window_glass
-                && model.glass_strength > 0.01
-                && !self.background_image_path.trim().is_empty()
-            {
-                let _backdrop_clip = AxisClip::new(target, sv.content_viewport);
-                self.liquid_glass.draw_backdrop(target, self.dpi);
-            }
             let _vp_clip = AxisClip::new(target, sv.content_viewport);
             let enter_dy = if model.reduced_motion || sv.page_enter_t >= 0.999 {
                 0.0
@@ -5859,12 +6461,12 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
@@ -5988,12 +6590,12 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
@@ -6109,12 +6711,12 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
@@ -6232,42 +6834,119 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
-                        self.fill_round_rect(
-                            row.control_rect,
-                            theme::RADIUS_SM,
-                            ColorToken::SurfaceSunken,
-                        );
+                        let is_capturing = sv.capturing_shortcut == Some(*id);
+                        if sv.editing_id == Some(*id) {
+                            self.fill_solid_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                ColorToken::SurfaceSunken,
+                            );
+                        } else {
+                            self.fill_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                if hovered {
+                                    ColorToken::SurfaceHover
+                                } else {
+                                    ColorToken::SurfaceSunken
+                                },
+                            );
+                        }
                         self.stroke_round_rect(
                             row.control_rect,
                             theme::RADIUS_SM,
-                            if focused || hovered {
+                            if is_capturing || focused || hovered {
                                 ColorToken::Accent
                             } else {
                                 ColorToken::BorderControl
                             },
-                            if sv.editing_id == Some(*id) { 1.5 } else { 1.0 },
+                            if is_capturing || sv.editing_id == Some(*id) { 1.8 } else { 1.0 },
                         );
+                        let mut text_left = row.control_rect.left + 10.0;
+                        let mut text_right = row.control_rect.right - 8.0;
+                        if id.is_color_hex() {
+                            let sw_rect = theme::rect(
+                                row.control_rect.left + 4.0,
+                                row.control_rect.top + 4.0,
+                                row.control_rect.left + 28.0,
+                                row.control_rect.bottom - 4.0,
+                            );
+                            let parsed_rgb = theme::parse_hex_rgb(value);
+                            if let Some(rgb) = parsed_rgb {
+                                self.fill_round_rect_color(sw_rect, 4.0, theme::Color::new(rgb, 1.0));
+                            } else {
+                                self.fill_round_rect(sw_rect, 4.0, ColorToken::SurfaceRaised);
+                                let dot = theme::inset(sw_rect, 7.0);
+                                self.fill_round_rect(dot, 3.0, ColorToken::Accent);
+                            }
+                            self.stroke_round_rect(sw_rect, 4.0, ColorToken::BorderControl, 1.0);
+                            // Dedicated right-aligned Direct2D vector paintbrush icon button
+                            // (zero emoji `口` tofu box risk across Windows 7–11).
+                            let brush_btn = theme::rect(
+                                row.control_rect.right - 30.0,
+                                row.control_rect.top + 3.0,
+                                row.control_rect.right - 3.0,
+                                row.control_rect.bottom - 3.0,
+                            );
+                            self.fill_round_rect(
+                                brush_btn,
+                                4.0,
+                                if hovered {
+                                    ColorToken::AccentSubtle
+                                } else {
+                                    ColorToken::SurfaceRaised
+                                },
+                            );
+                            self.stroke_round_rect(
+                                brush_btn,
+                                4.0,
+                                if hovered {
+                                    ColorToken::Accent
+                                } else {
+                                    ColorToken::BorderSubtle
+                                },
+                                1.0,
+                            );
+                            let bcx = (brush_btn.left + brush_btn.right) * 0.5;
+                            let bcy = (brush_btn.top + brush_btn.bottom) * 0.5;
+                            let brush_col = self.palette_colors[self.active_palette].colors
+                                [theme::token_index(if hovered {
+                                    ColorToken::Accent
+                                } else {
+                                    ColorToken::TextPrimary
+                                })];
+                            self.draw_paintbrush_icon(bcx, bcy, brush_col);
+                            text_left = row.control_rect.left + 34.0;
+                            text_right = brush_btn.left - 6.0;
+                        }
                         if sv.editing_id != Some(*id) {
+                            let display_text = if is_capturing {
+                                crate::ui::i18n::tf("shortcuts.press_keys")
+                            } else {
+                                value.as_str()
+                            };
                             self.draw_string(
-                                value,
+                                display_text,
                                 FontRole::Body,
                                 TextAlign::Leading,
                                 theme::rect(
-                                    row.control_rect.left + 10.0,
+                                    text_left,
                                     row.control_rect.top,
-                                    row.control_rect.right - 8.0,
+                                    text_right,
                                     row.control_rect.bottom,
                                 ),
-                                if enabled {
+                                if is_capturing {
+                                    ColorToken::Accent
+                                } else if enabled {
                                     ColorToken::TextPrimary
                                 } else {
                                     ColorToken::TextSecondary
@@ -6339,20 +7018,32 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
-                        self.fill_round_rect(
-                            row.control_rect,
-                            theme::RADIUS_SM,
-                            ColorToken::SurfaceSunken,
-                        );
+                        if sv.editing_id == Some(*id) {
+                            self.fill_solid_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                ColorToken::SurfaceSunken,
+                            );
+                        } else {
+                            self.fill_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                if hovered {
+                                    ColorToken::SurfaceHover
+                                } else {
+                                    ColorToken::SurfaceSunken
+                                },
+                            );
+                        }
                         if sv.scrubbing_id == Some(*id) {
                             if let Some((min_v, max_v, _)) =
                                 crate::ui::settings_view::SettingsViewState::numeric_bounds(*id)
@@ -6503,11 +7194,23 @@ impl Renderer {
                             true,
                             false,
                         );
-                        self.fill_round_rect(
-                            row.control_rect,
-                            theme::RADIUS_SM,
-                            ColorToken::SurfaceSunken,
-                        );
+                        if sv.editing_id == Some(*id) {
+                            self.fill_solid_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                ColorToken::SurfaceSunken,
+                            );
+                        } else {
+                            self.fill_round_rect(
+                                row.control_rect,
+                                theme::RADIUS_SM,
+                                if hovered {
+                                    ColorToken::SurfaceHover
+                                } else {
+                                    ColorToken::SurfaceSunken
+                                },
+                            );
+                        }
                         self.stroke_round_rect(
                             row.control_rect,
                             theme::RADIUS_SM,
@@ -6634,12 +7337,12 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
@@ -6864,12 +7567,12 @@ impl Renderer {
                                 TextAlign::Leading,
                                 theme::rect(
                                     row.card_rect.left + 16.0,
-                                    row.card_rect.top + 34.0,
+                                    row.card_rect.top + 32.0,
                                     text_r,
-                                    row.card_rect.bottom - 8.0,
+                                    row.card_rect.bottom - 6.0,
                                 ),
                                 ColorToken::TextSecondary,
-                                true,
+                                false,
                                 false,
                             );
                         }
@@ -7143,20 +7846,125 @@ impl Renderer {
             false,
         );
 
-        // Topmost Pure Direct2D Dropdown Flyout Menu (auto-flips upward + scrollable for long lists)
+        // Topmost Pure Direct2D Color Swatch Popover (for custom hex color rows)
+        if let Some(cp) = &sv.open_color_picker {
+            let pop_rc = crate::ui::settings_view::SettingsViewState::color_picker_popup_rect(
+                cp,
+                sv.footer_rect.top,
+            );
+            self.fill_round_rect(
+                theme::rect(pop_rc.left + 2.0, pop_rc.top + 4.0, pop_rc.right + 2.0, pop_rc.bottom + 6.0),
+                theme::RADIUS_MD,
+                ColorToken::Shadow,
+            );
+            self.fill_round_rect(pop_rc, theme::RADIUS_MD, ColorToken::SurfaceRaised);
+            self.stroke_round_rect(pop_rc, theme::RADIUS_MD, ColorToken::BorderControl, 1.0);
+            let sw = 28.0f32;
+            let gap = 6.0f32;
+            let gx = pop_rc.left + 10.0;
+            let gy = pop_rc.top + 10.0;
+            for (i, hex) in crate::ui::settings_view::COLOR_PICKER_SWATCHES.iter().enumerate() {
+                let col = (i % 6) as f32;
+                let row = (i / 6) as f32;
+                let sr = theme::rect(
+                    gx + col * (sw + gap),
+                    gy + row * (sw + gap),
+                    gx + col * (sw + gap) + sw,
+                    gy + row * (sw + gap) + sw,
+                );
+                if let Some(rgb) = hex.strip_prefix('#').and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                    self.fill_round_rect_color(sr, 5.0, theme::Color::new(rgb, 1.0));
+                }
+                let is_active = cp.current_hex.eq_ignore_ascii_case(hex);
+                let is_hov = cp.hovered_swatch == Some(i);
+                let draw_sr = if is_hov {
+                    theme::rect(sr.left - 1.5, sr.top - 1.5, sr.right + 1.5, sr.bottom + 1.5)
+                } else {
+                    sr
+                };
+                if let Some(rgb) = hex.strip_prefix('#').and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                    self.fill_round_rect_color(draw_sr, 5.0, theme::Color::new(rgb, 1.0));
+                }
+                self.stroke_round_rect(
+                    draw_sr,
+                    5.0,
+                    if is_active || is_hov { ColorToken::Accent } else { ColorToken::BorderControl },
+                    if is_active || is_hov { 2.2 } else { 1.0 },
+                );
+            }
+            let btn_y = gy + 2.0 * (sw + gap) + 4.0;
+            let btn_h = 28.0f32;
+            let clear_w = 64.0f32;
+            let more_rc = theme::rect(
+                pop_rc.left + 10.0,
+                btn_y,
+                pop_rc.right - 10.0 - clear_w - 6.0,
+                btn_y + btn_h,
+            );
+            let clear_rc = theme::rect(
+                pop_rc.right - 10.0 - clear_w,
+                btn_y,
+                pop_rc.right - 10.0,
+                btn_y + btn_h,
+            );
+            self.fill_round_rect(
+                more_rc,
+                theme::RADIUS_SM,
+                if cp.hovered_more { ColorToken::Accent } else { ColorToken::AccentSubtle },
+            );
+            self.stroke_round_rect(more_rc, theme::RADIUS_SM, ColorToken::Accent, 1.0);
+            self.draw_string(
+                crate::ui::i18n::tf("color.more_colors"),
+                FontRole::Caption,
+                TextAlign::Center,
+                more_rc,
+                if cp.hovered_more { ColorToken::TextOnAccent } else { ColorToken::Accent },
+                false,
+                true,
+            );
+            self.fill_round_rect(
+                clear_rc,
+                theme::RADIUS_SM,
+                if cp.hovered_clear { ColorToken::SurfaceHover } else { ColorToken::Surface },
+            );
+            self.stroke_round_rect(
+                clear_rc,
+                theme::RADIUS_SM,
+                if cp.hovered_clear { ColorToken::Accent } else { ColorToken::BorderControl },
+                1.0,
+            );
+            self.draw_string(
+                crate::ui::i18n::tf("color.clear"),
+                FontRole::Caption,
+                TextAlign::Center,
+                clear_rc,
+                if cp.hovered_clear { ColorToken::TextPrimary } else { ColorToken::TextSecondary },
+                false,
+                true,
+            );
+        }
+
+        // Topmost Pure Direct2D Dropdown Flyout Menu (auto-flips upward + interactive scrollbar)
         if let Some(dd) = &sv.open_dropdown {
             let item_h = 32.0f32;
-            let vis = dd.visible_count();
-            let pop_h = (vis as f32) * item_h + 8.0;
             let max_bot = sv.footer_rect.top - 6.0;
             let min_top = theme::K_FLUENT_TITLE_BAR_HEIGHT + 6.0;
+            let below_space = (max_bot - (dd.anchor.bottom + 4.0)).max(0.0);
+            let above_space = ((dd.anchor.top - 4.0) - min_top).max(0.0);
+            let best_space = below_space.max(above_space).max(item_h * 2.0 + 8.0);
+            let vis = dd.visible_count_for_height(best_space);
+            let pop_h = (vis as f32) * item_h + 8.0;
             let below_top = dd.anchor.bottom + 4.0;
             let pop_top = if below_top + pop_h <= max_bot {
                 below_top
             } else {
                 (dd.anchor.top - 4.0 - pop_h).max(min_top)
             };
-            let pop_rc = theme::rect(dd.anchor.left, pop_top, dd.anchor.right, pop_top + pop_h);
+            let pop_w = dd.desired_width();
+            let pop_r = dd.anchor.right;
+            let min_l = sv.content_viewport.left + 8.0;
+            let pop_l = (pop_r - pop_w).max(min_l);
+            let pop_rc = theme::rect(pop_l, pop_top, pop_r, pop_top + pop_h);
             self.fill_round_rect(
                 theme::rect(pop_rc.left + 2.0, pop_rc.top + 4.0, pop_rc.right + 2.0, pop_rc.bottom + 6.0),
                 theme::RADIUS_MD,
@@ -7165,6 +7973,8 @@ impl Renderer {
             self.fill_round_rect(pop_rc, theme::RADIUS_MD, ColorToken::SurfaceRaised);
             self.stroke_round_rect(pop_rc, theme::RADIUS_MD, ColorToken::BorderControl, 1.0);
             let start = dd.scroll_offset.min(dd.options.len().saturating_sub(vis));
+            let has_scroll = dd.options.len() > vis;
+            let right_pad = if has_scroll { 16.0 } else { 4.0 };
             for (slot, (idx, opt)) in dd
                 .options
                 .iter()
@@ -7174,7 +7984,12 @@ impl Renderer {
                 .enumerate()
             {
                 let iy = pop_rc.top + 4.0 + (slot as f32) * item_h;
-                let item_rc = theme::rect(pop_rc.left + 4.0, iy, pop_rc.right - 4.0, iy + item_h);
+                let item_rc = theme::rect(
+                    pop_rc.left + 4.0,
+                    iy,
+                    pop_rc.right - right_pad,
+                    iy + item_h,
+                );
                 let is_hov = dd.hovered_opt == Some(idx);
                 let is_sel = dd.selected == idx;
                 if is_hov {
@@ -7190,7 +8005,7 @@ impl Renderer {
                         FontRole::Body
                     },
                     TextAlign::Leading,
-                    theme::rect(item_rc.left + 10.0, item_rc.top, item_rc.right - 10.0, item_rc.bottom),
+                    theme::rect(item_rc.left + 10.0, item_rc.top, item_rc.right - 8.0, item_rc.bottom),
                     if is_hov {
                         ColorToken::TextOnAccent
                     } else if is_sel {
@@ -7200,6 +8015,35 @@ impl Renderer {
                     },
                     true,
                     false,
+                );
+            }
+            if has_scroll {
+                let track_top = pop_rc.top + 6.0;
+                let track_bot = (pop_rc.bottom - 6.0).max(track_top + 16.0);
+                let track_h = (track_bot - track_top).max(16.0);
+                let total = dd.options.len().max(1) as f32;
+                let thumb_h = ((vis as f32 / total) * track_h).clamp(24.0, track_h);
+                let max_off = dd.options.len().saturating_sub(vis).max(1) as f32;
+                let ratio = (start as f32 / max_off).clamp(0.0, 1.0);
+                let thumb_y = track_top + ratio * (track_h - thumb_h);
+                let track_rc = theme::rect(pop_rc.right - 10.0, track_top, pop_rc.right - 4.0, track_bot);
+                self.fill_round_rect(track_rc, 3.0, ColorToken::SurfaceSunken);
+                let thumb_rc = theme::rect(
+                    pop_rc.right - 10.0,
+                    thumb_y,
+                    pop_rc.right - 4.0,
+                    thumb_y + thumb_h,
+                );
+                self.fill_round_rect(
+                    thumb_rc,
+                    3.0,
+                    if sv.dd_scroll_dragging {
+                        ColorToken::Accent
+                    } else if sv.dd_scroll_hovered {
+                        ColorToken::TextSecondary
+                    } else {
+                        ColorToken::BorderControl
+                    },
                 );
             }
         }
@@ -7491,16 +8335,41 @@ impl Renderer {
                     );
                 }
                 CaptionGlyph::Restore => {
-                    let _ = target.DrawRectangle(
-                        &theme::rect(cx - 6.0, cy - 4.0, cx + 4.0, cy + 6.0),
+                    // Windows 11 native Restore glyph: rounded front square (bottom-left) +
+                    // clipped top-right L-frame peeking 2 DIP behind so zero lines intersect.
+                    let front = D2D1_ROUNDED_RECT {
+                        rect: theme::rect(cx - 5.0, cy - 3.0, cx + 3.0, cy + 5.0),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    };
+                    let _ = target.DrawRoundedRectangle(&front, brush, 1.15, None::<&ID2D1StrokeStyle>);
+                    // Back window top-left vertical stub -> top edge -> right edge -> bottom-right stub
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.0, y: cy - 3.0 },
+                        D2D_POINT_2F { x: cx - 3.0, y: cy - 5.0 },
                         brush,
-                        1.2,
+                        1.15,
                         None::<&ID2D1StrokeStyle>,
                     );
-                    let _ = target.DrawRectangle(
-                        &theme::rect(cx - 3.0, cy - 1.0, cx + 7.0, cy + 9.0),
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.0, y: cy - 5.0 },
+                        D2D_POINT_2F { x: cx + 5.0, y: cy - 5.0 },
                         brush,
-                        1.2,
+                        1.15,
+                        None::<&ID2D1StrokeStyle>,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx + 5.0, y: cy - 5.0 },
+                        D2D_POINT_2F { x: cx + 5.0, y: cy + 3.0 },
+                        brush,
+                        1.15,
+                        None::<&ID2D1StrokeStyle>,
+                    );
+                    let _ = target.DrawLine(
+                        D2D_POINT_2F { x: cx + 5.0, y: cy + 3.0 },
+                        D2D_POINT_2F { x: cx + 3.0, y: cy + 3.0 },
+                        brush,
+                        1.15,
                         None::<&ID2D1StrokeStyle>,
                     );
                 }
@@ -7537,7 +8406,7 @@ impl Renderer {
             layout.search_panel.right,
             panel_bottom,
         );
-        self.fill_round_rect(panel, theme::RADIUS_MD, ColorToken::Surface);
+        self.fill_solid_round_rect(panel, theme::RADIUS_MD, ColorToken::Surface);
         self.stroke_round_rect(panel, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
 
         if model.search_hits.is_empty() {
@@ -7749,21 +8618,27 @@ impl Renderer {
         );
 
         // Search frame; the native EDIT that owns the text is inset inside it.
+        // Paint opaque SurfaceSunken so it matches WM_CTLCOLOREDIT pixel-for-pixel (no gray box seam).
         if model.sidebar_tab != 2 && !theme::is_empty(layout.search_box) {
             let focused = model.focused == UiHit::SearchBox;
             let hovered = model.hovered == UiHit::SearchBox;
-            let fill = if focused {
-                ColorToken::Surface
-            } else if hovered {
-                ColorToken::SurfaceHover
-            } else {
-                ColorToken::SurfaceSunken
-            };
-            self.fill_round_rect(layout.search_box, theme::RADIUS_MD, fill);
+            self.fill_solid_round_rect(layout.search_box, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+            if !model.search_edit_visible {
+                let empty = model.search_query.is_empty();
+                self.draw_string(if empty { crate::ui::i18n::tf("fluent.search") } else { &model.search_query },
+                    FontRole::Body, TextAlign::Leading,
+                    theme::rect(layout.search_box.left + 32.0, layout.search_box.top,
+                        layout.search_box.right - 10.0, layout.search_box.bottom),
+                    if empty { ColorToken::TextSecondary } else { ColorToken::TextPrimary }, true, true);
+            }
             self.stroke_round_rect(
                 layout.search_box,
                 theme::RADIUS_MD,
-                ColorToken::BorderControl,
+                if focused || hovered {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::BorderControl
+                },
                 1.0,
             );
             if focused {
@@ -7884,12 +8759,23 @@ impl Renderer {
             };
             if needs_rebuild {
                 let bg_rgb = self.palette_colors[self.active_palette].colors
-                    [theme::token_index(ColorToken::SurfaceSunken)]
+                    [theme::token_index(ColorToken::SidebarBackground)]
                 .rgb;
                 let border_rgb = self.palette_colors[self.active_palette].colors
                     [theme::token_index(ColorToken::BorderSubtle)]
                 .rgb;
-                let alpha = if uses_mica { 0.68 } else { 1.0 };
+                let is_sys_backdrop = matches!(
+                    model.backdrop_material.as_str(),
+                    "mica" | "mica_alt" | "acrylic"
+                );
+                let alpha = if is_sys_backdrop {
+                    (0.20 + 0.52 * model.glass_params.surface_alpha.clamp(0.0, 1.0))
+                        .clamp(0.18, 0.72)
+                } else if uses_mica {
+                    0.68
+                } else {
+                    1.0
+                };
                 let built = crate::ui::d2d_backend::GpuResourceCache::build_physical_offscreen_layer(
                     target,
                     sb_w,
@@ -9383,13 +10269,13 @@ impl Renderer {
         for (rect, label, value, is_current_col) in [
             (
                 layout.active_card_stats_col1,
-                crate::ui::i18n::tf("fluent.stat.speed"),
+                if model.active_status.is_terminal() { crate::ui::i18n::t("lan.work.time") } else { crate::ui::i18n::tf("fluent.stat.speed") },
                 &model.active_speed_text,
                 false,
             ),
             (
                 layout.active_card_stats_col2,
-                crate::ui::i18n::tf("fluent.stat.remaining"),
+                if matches!(model.active_status, crate::core::types::JobStatus::Completed) { crate::ui::i18n::t("ui.item_state.skipped") } else { crate::ui::i18n::tf("fluent.stat.remaining") },
                 &model.active_remaining_text,
                 false,
             ),
@@ -10660,19 +11546,80 @@ impl Renderer {
                 label,
                 FontRole::Caption,
                 TextAlign::Leading,
-                theme::rect(rect.left, rect.top - 20.0, rect.right, rect.top - 2.0),
+                theme::rect(
+                    rect.left,
+                    rect.top - 20.0,
+                    rect.right.max(rect.left + 210.0),
+                    rect.top - 2.0,
+                ),
                 ColorToken::TextSecondary,
                 true,
                 false,
             );
         }
-        self.fill_round_rect(rect, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+        self.fill_solid_round_rect(rect, theme::RADIUS_SM, ColorToken::SurfaceSunken);
         self.stroke_round_rect(
             rect,
             theme::RADIUS_SM,
             ColorToken::BorderControl,
             theme::STROKE_CONTROL,
         );
+    }
+
+    /// Renders a Site Manager text field as translucent Liquid Glass at rest (pure D2D text) and
+    /// switches to a solid backing + accent border only while its native `EDIT` HWND is focused.
+    fn draw_fluent_edit_box_with_value(
+        &self,
+        rect: D2D_RECT_F,
+        label: &str,
+        value: &str,
+        editing: bool,
+    ) {
+        if theme::is_empty(rect) {
+            return;
+        }
+        if !label.is_empty() {
+            self.draw_string(
+                label,
+                FontRole::Caption,
+                TextAlign::Leading,
+                theme::rect(
+                    rect.left,
+                    rect.top - 20.0,
+                    rect.right.max(rect.left + 210.0),
+                    rect.top - 2.0,
+                ),
+                ColorToken::TextSecondary,
+                true,
+                false,
+            );
+        }
+        if editing {
+            self.fill_solid_round_rect(rect, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+        } else {
+            self.fill_round_rect(rect, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+        }
+        self.stroke_round_rect(
+            rect,
+            theme::RADIUS_SM,
+            if editing {
+                ColorToken::Accent
+            } else {
+                ColorToken::BorderControl
+            },
+            if editing { 1.5 } else { theme::STROKE_CONTROL },
+        );
+        if !editing && !value.is_empty() {
+            self.draw_string(
+                value,
+                FontRole::Body,
+                TextAlign::Leading,
+                theme::rect(rect.left + 10.0, rect.top, rect.right - 8.0, rect.bottom),
+                ColorToken::TextPrimary,
+                true,
+                false,
+            );
+        }
     }
 
     fn draw_fluent_selector_box(
@@ -10692,7 +11639,12 @@ impl Renderer {
                 label,
                 FontRole::Caption,
                 TextAlign::Leading,
-                theme::rect(rect.left, rect.top - 20.0, rect.right, rect.top - 2.0),
+                theme::rect(
+                    rect.left,
+                    rect.top - 20.0,
+                    rect.right.max(rect.left + 210.0),
+                    rect.top - 2.0,
+                ),
                 ColorToken::TextSecondary,
                 true,
                 false,
@@ -10954,7 +11906,12 @@ impl Renderer {
         }
 
         if rs.active_tab == 0 {
-            self.draw_fluent_edit_box(layout.site_field_name, t("ftp.site_name"));
+            self.draw_fluent_edit_box_with_value(
+                layout.site_field_name,
+                t("ftp.site_name"),
+                &rs.field_texts[0],
+                rs.focused_field == Some(0),
+            );
             self.draw_fluent_selector_box(
                 layout.site_proto_btn,
                 t("ftp.label.protocol"),
@@ -10964,12 +11921,32 @@ impl Renderer {
                 model,
             );
             if vis.show_host_port {
-                self.draw_fluent_edit_box(layout.site_field_host, t("ftp.host"));
-                self.draw_fluent_edit_box(layout.site_field_port, t("ftp.port"));
+                self.draw_fluent_edit_box_with_value(
+                    layout.site_field_host,
+                    t("ftp.host"),
+                    &rs.field_texts[1],
+                    rs.focused_field == Some(1),
+                );
+                self.draw_fluent_edit_box_with_value(
+                    layout.site_field_port,
+                    t("ftp.port"),
+                    &rs.field_texts[2],
+                    rs.focused_field == Some(2),
+                );
             }
             if vis.show_credentials {
-                self.draw_fluent_edit_box(layout.site_field_user, t("ftp.user"));
-                self.draw_fluent_edit_box(layout.site_field_pass, t("ftp.password"));
+                self.draw_fluent_edit_box_with_value(
+                    layout.site_field_user,
+                    t("ftp.user"),
+                    &rs.field_texts[3],
+                    rs.focused_field == Some(3),
+                );
+                self.draw_fluent_edit_box_with_value(
+                    layout.site_field_pass,
+                    t("ftp.password"),
+                    &rs.field_texts[4],
+                    rs.focused_field == Some(4),
+                );
                 self.draw_button(
                     layout.site_pass_eye,
                     if rs.show_password { "🔒" } else { "👁" },
@@ -11081,7 +12058,12 @@ impl Renderer {
             } else {
                 t("ftp.remote_path")
             };
-            self.draw_fluent_edit_box(layout.site_field_path, path_lbl);
+            self.draw_fluent_edit_box_with_value(
+                layout.site_field_path,
+                path_lbl,
+                &rs.field_texts[5],
+                rs.focused_field == Some(5),
+            );
 
             if vis.show_passive {
                 self.draw_checkbox(
@@ -11121,8 +12103,18 @@ impl Renderer {
                     self.state_for(UiHit::SiteUncAuthToggle, true, model),
                 );
                 if rs.unc_custom_auth {
-                    self.draw_fluent_edit_box(layout.site_unc_field_user, t("ftp.user"));
-                    self.draw_fluent_edit_box(layout.site_unc_field_pass, t("ftp.password"));
+                    self.draw_fluent_edit_box_with_value(
+                        layout.site_unc_field_user,
+                        t("ftp.user"),
+                        &rs.field_texts[3],
+                        rs.focused_field == Some(3),
+                    );
+                    self.draw_fluent_edit_box_with_value(
+                        layout.site_unc_field_pass,
+                        t("ftp.password"),
+                        &rs.field_texts[4],
+                        rs.focused_field == Some(4),
+                    );
                     self.draw_button(
                         layout.site_unc_pass_eye,
                         if rs.show_password { "●" } else { "◎" },
@@ -11135,7 +12127,12 @@ impl Renderer {
                 }
             }
         } else if rs.active_tab == 1 {
-            self.draw_fluent_edit_box(layout.site_field_timeout, tf("ftp.adv.timeout_label"));
+            self.draw_fluent_edit_box_with_value(
+                layout.site_field_timeout,
+                tf("ftp.adv.timeout_label"),
+                &rs.field_texts[6],
+                rs.focused_field == Some(6),
+            );
             self.draw_fluent_selector_box(
                 layout.site_btn_ip_ver,
                 tf("ftp.adv.ip_ver_label"),
@@ -11152,7 +12149,12 @@ impl Renderer {
                 self.is_focused(UiHit::SiteKeepaliveToggle, model),
                 self.state_for(UiHit::SiteKeepaliveToggle, true, model),
             );
-            self.draw_fluent_edit_box(layout.site_field_keepalive_secs, tf("ftp.adv.keepalive_secs"));
+            self.draw_fluent_edit_box_with_value(
+                layout.site_field_keepalive_secs,
+                tf("ftp.adv.keepalive_secs"),
+                &rs.field_texts[7],
+                rs.focused_field == Some(7),
+            );
 
             if vis.show_tls {
                 self.draw_fluent_selector_box(
@@ -11305,7 +12307,7 @@ impl Renderer {
                 false,
             );
             self.draw_string(
-                t("lan.drop.subtitle"),
+                if lan.transfer_active && !lan.activity.0.is_empty() { &lan.activity.0 } else { t("lan.drop.subtitle") },
                 FontRole::Body,
                 TextAlign::Leading,
                 layout.content_subtitle,
@@ -11323,7 +12325,12 @@ impl Renderer {
                 1.2,
             );
             let banner_left = layout.lan_status_banner.left + 14.0;
-            let banner_right = (layout.lan_drop_disconnect.left - 12.0).max(banner_left + 80.0);
+            let banner_right_edge = if lan.share_send_active {
+                layout.lan_drop_show_code.left
+            } else {
+                layout.lan_drop_disconnect.left
+            };
+            let banner_right = (banner_right_edge - 12.0).max(banner_left + 80.0);
             self.draw_string(
                 &title_text,
                 FontRole::BodyStrong,
@@ -11338,6 +12345,17 @@ impl Renderer {
                 true,
                 false,
             );
+            if lan.share_send_active && !theme::is_empty(layout.lan_drop_show_code) {
+                self.draw_button(
+                    layout.lan_drop_show_code,
+                    t("lan.show_share_code"),
+                    ButtonKind::Secondary,
+                    self.state_for(UiHit::LanShowShareCode, true, model),
+                    self.is_focused(UiHit::LanShowShareCode, model),
+                    true,
+                    false,
+                );
+            }
             self.draw_button(
                 layout.lan_drop_disconnect,
                 t("lan.drop.disconnect"),
@@ -11348,7 +12366,7 @@ impl Renderer {
                 false,
             );
 
-            // Large Drop File Area card
+            // Large Drop File Area card (with inline staged file list + Send button)
             let zone = layout.lan_drop_zone;
             self.fill_round_rect(
                 zone,
@@ -11369,29 +12387,104 @@ impl Renderer {
                 },
                 if model.empty_drop_hover { 2.0 } else { 1.5 },
             );
-            let center_y = (zone.top + layout.lan_drop_add_files.top) * 0.5;
-            self.draw_string(
-                t("lan.drop.hint"),
-                FontRole::Title,
-                TextAlign::Center,
-                theme::rect(zone.left + 24.0, center_y - 26.0, zone.right - 24.0, center_y + 6.0),
-                ColorToken::TextPrimary,
-                true,
-                true,
-            );
-            self.draw_string(
-                t("lan.drop.subtitle"),
-                FontRole::Body,
-                TextAlign::Center,
-                theme::rect(zone.left + 24.0, center_y + 10.0, zone.right - 24.0, center_y + 38.0),
-                ColorToken::TextSecondary,
-                true,
-                true,
-            );
+            let pal = self.lan_palette();
+            if !lan.activity.2.is_empty()
+                && (lan.transfer_active || matches!(lan.phase, P2pPhase::Completed))
+            {
+                self.draw_duplex_table(layout.lan_drop_list_area, lan);
+            } else if lan.queued_files.is_empty() {
+                let center_y = (zone.top + layout.lan_drop_add_files.top) * 0.5;
+                self.draw_string(
+                    t("lan.drop.hint"),
+                    FontRole::Title,
+                    TextAlign::Center,
+                    theme::rect(zone.left + 24.0, center_y - 26.0, zone.right - 24.0, center_y + 6.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string(
+                    t("lan.drop.subtitle"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    theme::rect(zone.left + 24.0, center_y + 10.0, zone.right - 24.0, center_y + 38.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+            } else {
+                let list_box = layout.lan_drop_list_area;
+                self.fill_round_rect(list_box, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(list_box, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                let row_h = 28.0f32;
+                let max_rows = ((theme::height(list_box) - 8.0) / row_h).floor().max(1.0) as usize;
+                for (idx, (name, size_text, checked)) in
+                    lan.queued_files.iter().take(max_rows).enumerate()
+                {
+                    let ry = list_box.top + 4.0 + idx as f32 * row_h;
+                    let row_rc = theme::rect(list_box.left + 6.0, ry, list_box.right - 6.0, ry + row_h - 2.0);
+                    let row_hov = model.hovered == UiHit::LanQueuedToggle(idx)
+                        || model.hovered == UiHit::LanQueuedRemove(idx);
+                    if row_hov {
+                        self.fill_round_rect(row_rc, theme::RADIUS_SM, ColorToken::SurfaceHover);
+                    }
+                    let cb_rc = theme::rect(row_rc.left + 6.0, ry + 5.0, row_rc.left + 22.0, ry + 21.0);
+                    if *checked {
+                        self.fill_round_rect_color(cb_rc, 4.0, pal.accent);
+                        self.draw_string_color(
+                            "✓",
+                            FontRole::Micro,
+                            TextAlign::Center,
+                            cb_rc,
+                            theme::Color::new(0xFFFFFF, 1.0),
+                            false,
+                            false,
+                        );
+                    } else {
+                        self.stroke_round_rect(cb_rc, 4.0, ColorToken::BorderControl, 1.2);
+                    }
+                    let rm_rc = theme::rect(row_rc.right - 24.0, ry, row_rc.right - 2.0, ry + row_h - 2.0);
+                    let sz_rc = theme::rect(rm_rc.left - 82.0, ry, rm_rc.left - 4.0, ry + row_h - 2.0);
+                    let name_rc = theme::rect(cb_rc.right + 10.0, ry, sz_rc.left - 6.0, ry + row_h - 2.0);
+                    self.draw_string(
+                        name,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        name_rc,
+                        if *checked { ColorToken::TextPrimary } else { ColorToken::TextSecondary },
+                        true,
+                        false,
+                    );
+                    self.draw_string(
+                        size_text,
+                        FontRole::Caption,
+                        TextAlign::Trailing,
+                        sz_rc,
+                        ColorToken::TextSecondary,
+                        true,
+                        false,
+                    );
+                    self.draw_string(
+                        "×",
+                        FontRole::Body,
+                        TextAlign::Center,
+                        rm_rc,
+                        if model.hovered == UiHit::LanQueuedRemove(idx) {
+                            ColorToken::Danger
+                        } else {
+                            ColorToken::TextSecondary
+                        },
+                        false,
+                        false,
+                    );
+                }
+            }
+            let can_drop_send = !lan.queued_files.is_empty()
+                && (!lan.transfer_active || lan.duplex_negotiated);
             self.draw_button(
                 layout.lan_drop_add_files,
                 tf("fluent.empty.add_files"),
-                ButtonKind::Primary,
+                ButtonKind::Secondary,
                 self.state_for(UiHit::LanDropAddFiles, true, model),
                 self.is_focused(UiHit::LanDropAddFiles, model),
                 true,
@@ -11404,6 +12497,15 @@ impl Renderer {
                 self.state_for(UiHit::LanDropAddFolder, true, model),
                 self.is_focused(UiHit::LanDropAddFolder, model),
                 true,
+                false,
+            );
+            self.draw_button(
+                layout.lan_drop_send,
+                t(if lan.wan_session { "lan.send_wan" } else { "lan.send_btn" }),
+                ButtonKind::Primary,
+                self.state_for(UiHit::LanDropSend, can_drop_send, model),
+                self.is_focused(UiHit::LanDropSend, model),
+                can_drop_send,
                 false,
             );
             return;
@@ -11441,7 +12543,7 @@ impl Renderer {
         } else {
             ": "
         };
-        self.fill_round_rect_color(layout.lan_status_banner, theme::RADIUS_MD, pal.card_bg);
+        self.fill_round_rect(layout.lan_status_banner, theme::RADIUS_MD, ColorToken::Surface);
         self.stroke_round_rect_color(
             layout.lan_status_banner,
             theme::RADIUS_MD,
@@ -11530,7 +12632,7 @@ impl Renderer {
                 theme::STROKE_CONTROL,
             );
         } else {
-            self.fill_round_rect_color(layout.lan_offer_banner, theme::RADIUS_MD, pal.card_bg);
+            self.fill_round_rect(layout.lan_offer_banner, theme::RADIUS_MD, ColorToken::Surface);
             self.stroke_round_rect_color(
                 layout.lan_offer_banner,
                 theme::RADIUS_MD,
@@ -11612,17 +12714,34 @@ impl Renderer {
                 false,
                 &pal,
             );
+        } else if lan.transfer_active && !lan.activity.0.is_empty() {
+            let area = layout.lan_offer_banner;
+            let mid = (area.top + area.bottom) * 0.5;
+            self.draw_string(&lan.activity.0, FontRole::BodyStrong, TextAlign::Leading,
+                theme::rect(area.left + 14., area.top, area.right - 12., mid),
+                ColorToken::TextPrimary, true, true);
+            self.draw_string(&lan.activity.1, FontRole::Caption, TextAlign::Leading,
+                theme::rect(area.left + 14., mid, area.right - 12., area.bottom - 3.),
+                ColorToken::TextSecondary, true, true);
+            self.fill_round_rect(theme::rect(area.left, area.bottom - 3.,
+                area.left + theme::width(area) * lan.transfer_progress01.clamp(0., 1.), area.bottom),
+                1.5, ColorToken::Accent);
+        } else if lan.direct_available && !lan.direct_badge.is_empty() {
+            let area = layout.lan_offer_banner;
+            self.draw_string(&lan.direct_badge, FontRole::BodyStrong, TextAlign::Leading,
+                theme::rect(area.left + 12., area.top, area.right - 12., area.bottom),
+                ColorToken::Accent, true, true);
         } else {
-            let mode_key = match lan.transport_mode.as_str() {
-                "tcp" => "lan.mode.tcp",
+            let effective_mode = lan
+                .active_transport_mode
+                .as_deref()
+                .unwrap_or(lan.transport_mode.as_str());
+            let mode_key = match effective_mode {
+                "tcp" | "relay" | "wan_tcp" => "lan.mode.tcp",
                 "udp" => "lan.mode.udp",
-                _ => "lan.mode.auto",
+                _ => "lan.mode.duplex",
             };
-            let mode_text = if lan.transport_mode_label.is_empty() {
-                format!("{} {}", t("lan.protocol_prefix"), t(mode_key))
-            } else {
-                format!("{} {}", t("lan.protocol_prefix"), lan.transport_mode_label)
-            };
+            let mode_text = format!("{} {}", t("lan.protocol_prefix"), t(mode_key));
             let banner_text_r = (layout.lan_btn_mode_toggle.left - 12.0)
                 .max(layout.lan_offer_banner.left + 80.0);
             self.draw_string_color(
@@ -11639,7 +12758,12 @@ impl Renderer {
                 true,
                 true,
             );
-            let toggle_label = t("lan.mode_btn").replace("{}", t(mode_key));
+            let cfg_key = match lan.transport_mode.as_str() {
+                "tcp" => "lan.mode.tcp",
+                "udp" => "lan.mode.udp",
+                _ => "lan.mode.duplex",
+            };
+            let toggle_label = t("lan.mode_btn").replace("{}", t(cfg_key));
             self.draw_lan_button(
                 layout.lan_btn_mode_toggle,
                 &toggle_label,
@@ -11653,7 +12777,7 @@ impl Renderer {
         }
 
         // Left Card: Discovered Peers + Live Discovery Pulse + Wrapped Multi-Line Hints + Manual IP
-        self.fill_round_rect_color(layout.lan_peers_card, theme::RADIUS_LG, pal.card_bg);
+        self.fill_round_rect(layout.lan_peers_card, theme::RADIUS_LG, ColorToken::Surface);
         self.stroke_round_rect_color(
             layout.lan_peers_card,
             theme::RADIUS_LG,
@@ -11668,13 +12792,53 @@ impl Renderer {
             theme::rect(
                 layout.lan_peers_card.left + 14.0,
                 layout.lan_peers_card.top + 12.0,
-                layout.lan_peers_card.right - 34.0,
+                (layout.lan_btn_refresh_peers.left - 6.0).max(layout.lan_peers_card.left + 80.0),
                 layout.lan_peers_card.top + 34.0,
             ),
             pal.text_primary,
             true,
             false,
         );
+        // Compact Refresh button next to the live scanning pulse dot
+        if !theme::is_empty(layout.lan_btn_refresh_peers) {
+            self.draw_lan_button(
+                layout.lan_btn_refresh_peers,
+                if lan.refresh_phase > 0.0 { "" } else { "↻" },
+                LanBtnVariant::Secondary,
+                self.state_for(UiHit::LanRefreshPeers, !lan.transfer_active, model),
+                self.is_focused(UiHit::LanRefreshPeers, model),
+                !lan.transfer_active,
+                false,
+                &pal,
+            );
+            if lan.refresh_phase > 0.0 {
+                if let Some(target) = self.target.as_ref() {
+                    let rc = layout.lan_btn_refresh_peers;
+                    let (x, y) = ((rc.left + rc.right) * 0.5, (rc.top + rc.bottom) * 0.5);
+                    let (sin, cos) = (lan.refresh_phase * std::f32::consts::TAU).sin_cos();
+                    let _rotation = TransformScope::new(target, Matrix3x2 {
+                        M11: cos, M12: sin, M21: -sin, M22: cos,
+                        M31: x - x * cos + y * sin, M32: y - x * sin - y * cos,
+                    });
+                    self.draw_string("↻", FontRole::Body, TextAlign::Center, rc,
+                        ColorToken::TextPrimary, false, true);
+                }
+            }
+        }
+        if !lan.direct_session {
+            self.draw_lan_button(layout.lan_btn_hotspot, t("direct.hotspot"), LanBtnVariant::Secondary,
+                self.state_for(UiHit::LanHotspot, lan.direct_available, model),
+                self.is_focused(UiHit::LanHotspot, model), lan.direct_available, false, &pal);
+        }
+        self.draw_lan_button(layout.lan_btn_direct, &lan.direct_label, LanBtnVariant::Secondary,
+            self.state_for(UiHit::LanDirect, lan.direct_available, model),
+            self.is_focused(UiHit::LanDirect, model), lan.direct_available, false, &pal);
+        if !lan.direct_available {
+            let button = layout.lan_btn_hotspot;
+            self.draw_string_fit(&lan.direct_badge, FontRole::Caption, TextAlign::Leading,
+                theme::rect(button.left, button.top - 40.0, button.right, button.top - 2.0),
+                ColorToken::TextSecondary, FitMode::Wrap);
+        }
         // Subtle live scanning pulse indicator in the header corner.
         self.draw_lan_discovery_pulse(
             layout.lan_peers_card.right - 20.0,
@@ -11686,7 +12850,7 @@ impl Renderer {
         if lan.peers.is_empty() {
             let hint_l = layout.lan_peers_card.left + 14.0;
             let hint_r = layout.lan_peers_card.right - 14.0;
-            let hint_limit_y = (layout.lan_manual_ip_field.top - 26.0)
+            let hint_limit_y = (layout.lan_btn_hotspot.top - 4.0)
                 .max(layout.lan_peers_card.top + 110.0);
             // Live breathing pulse beside the listening status text.
             let listen_top = layout.lan_peers_card.top + 44.0;
@@ -11794,10 +12958,8 @@ impl Renderer {
                 }
             }
         }
-        self.draw_fluent_edit_box(layout.lan_manual_ip_field, t("lan.manual_label"));
-
         // Right Card: Segmented Tabs ("Send Files" | "Receive by Share Code")
-        self.fill_round_rect_color(layout.lan_send_card, theme::RADIUS_LG, pal.card_bg);
+        self.fill_round_rect(layout.lan_send_card, theme::RADIUS_LG, ColorToken::Surface);
         self.stroke_round_rect_color(
             layout.lan_send_card,
             theme::RADIUS_LG,
@@ -11905,8 +13067,8 @@ impl Renderer {
                     lan.phase,
                     P2pPhase::Transferring | P2pPhase::Completed | P2pPhase::Error
                 );
-            let show_p2p_live = lan.p2p_live
-                && matches!(lan.phase, P2pPhase::Transferring)
+            let show_p2p_live = (lan.p2p_live && matches!(lan.phase, P2pPhase::Transferring)
+                || !lan.activity.2.is_empty() && matches!(lan.phase, P2pPhase::Transferring | P2pPhase::Completed))
                 && theme::width(list_box) >= 120.0
                 && theme::height(list_box) >= 72.0;
             let is_empty_dropzone =
@@ -11915,13 +13077,16 @@ impl Renderer {
             if is_empty_dropzone {
                 let drop_hot =
                     lan.drag_over || (model.hovered == UiHit::LanDropZone && !lan.transfer_active);
-                let drop_fill = if drop_hot {
-                    pal.drop_hover_bg
-                } else {
-                    pal.card_sunken
-                };
                 let drop_border = if drop_hot { pal.accent } else { pal.border };
-                self.fill_round_rect_color(list_box, theme::RADIUS_MD, drop_fill);
+                self.fill_round_rect(
+                    list_box,
+                    theme::RADIUS_MD,
+                    if drop_hot {
+                        ColorToken::AccentSubtle
+                    } else {
+                        ColorToken::SurfaceSunken
+                    },
+                );
                 self.stroke_round_rect_color(list_box, theme::RADIUS_MD, drop_border, 1.5, true);
 
                 let box_h = theme::height(list_box);
@@ -11977,7 +13142,7 @@ impl Renderer {
                     );
                 }
             } else {
-                self.fill_round_rect_color(list_box, theme::RADIUS_MD, pal.card_sunken);
+                self.fill_round_rect(list_box, theme::RADIUS_MD, ColorToken::SurfaceSunken);
                 self.stroke_round_rect_color(
                     list_box,
                     theme::RADIUS_MD,
@@ -12203,10 +13368,12 @@ impl Renderer {
             }
 
             // 3. Bottom Primary Action Row (`Send via LAN` Primary + `Generate Share Code (WAN)` Secondary)
-            let can_send = !lan.transfer_active && !lan.queued_files.is_empty();
+            // Keep Send enabled during active transfers when a full-duplex bidirectional stream is live.
+            let can_send =
+                (!lan.transfer_active || lan.duplex_negotiated) && !lan.queued_files.is_empty();
             self.draw_lan_button(
                 layout.lan_btn_send,
-                t("lan.send_btn"),
+                t(if lan.wan_session { "lan.send_wan" } else { "lan.send_btn" }),
                 LanBtnVariant::Primary,
                 self.state_for(UiHit::LanSend, can_send, model),
                 self.is_focused(UiHit::LanSend, model),
@@ -12214,8 +13381,22 @@ impl Renderer {
                 false,
                 &pal,
             );
+            let share_btn_rc = if (lan.share_send_active || lan.direct_session)
+                && !theme::is_empty(layout.lan_btn_show_code)
+                && layout.lan_btn_show_code.left > layout.lan_btn_share_code.left
+                && layout.lan_btn_share_code.right > layout.lan_btn_show_code.left - 8.0
+            {
+                theme::rect(
+                    layout.lan_btn_share_code.left,
+                    layout.lan_btn_share_code.top,
+                    (layout.lan_btn_show_code.left - 8.0).max(layout.lan_btn_share_code.left + 76.0),
+                    layout.lan_btn_share_code.bottom,
+                )
+            } else {
+                layout.lan_btn_share_code
+            };
             self.draw_lan_button(
-                layout.lan_btn_share_code,
+                share_btn_rc,
                 if lan.share_send_active {
                     t("lan.stop_share")
                 } else {
@@ -12232,15 +13413,30 @@ impl Renderer {
                 false,
                 &pal,
             );
+            if (lan.share_send_active || lan.direct_session) && !theme::is_empty(layout.lan_btn_show_code) {
+                self.draw_lan_button(
+                    layout.lan_btn_show_code,
+                    t("lan.show_share_code"),
+                    LanBtnVariant::Secondary,
+                    self.state_for(UiHit::LanShowShareCode, true, model),
+                    self.is_focused(UiHit::LanShowShareCode, model),
+                    true,
+                    false,
+                    &pal,
+                );
+            }
         } else {
             // Receive Tab ("Enter Share Code to Receive") — focused WAN/P2P receive panel
-            let recv_panel = theme::rect(
-                layout.lan_send_card.left + 16.0,
-                layout.lan_tab_strip.bottom + 14.0,
-                layout.lan_send_card.right - 16.0,
-                (layout.lan_progress_bar.top - 30.0).max(layout.lan_tab_strip.bottom + 110.0),
-            );
-            self.fill_round_rect_color(recv_panel, theme::RADIUS_MD, pal.card_sunken);
+            let has_reply = lan.share_recv_active && lan.p2p_live && lan.duplex_negotiated;
+            let mut recv_panel = layout.lan_receive_list;
+            let stop_button = if has_reply {
+                layout.lan_btn_enter_code
+            } else {
+                let button = layout.lan_btn_enter_code;
+                recv_panel.bottom = button.top - 8.0;
+                button
+            };
+            self.fill_round_rect(recv_panel, theme::RADIUS_MD, ColorToken::SurfaceSunken);
             self.stroke_round_rect_color(
                 recv_panel,
                 theme::RADIUS_MD,
@@ -12252,14 +13448,83 @@ impl Renderer {
                 1.2,
                 !lan.share_recv_active,
             );
-            if lan.p2p_live && matches!(lan.phase, P2pPhase::Transferring) {
+            let live_rows = (lan.p2p_live && matches!(lan.phase, P2pPhase::Transferring))
+                || !lan.activity.2.is_empty() && matches!(lan.phase, P2pPhase::Completed);
+            if live_rows {
                 self.draw_fluent_p2p_live_panel(recv_panel, lan, model.transfer_anim_phase);
+            } else if (lan.share_recv_active || lan.p2p_live)
+                && (!lan.peer_staged_files.is_empty() || !lan.recent_received_files.is_empty())
+            {
+                let list_l = recv_panel.left + 14.0;
+                let list_r = recv_panel.right - 14.0;
+                let mut cur_y = recv_panel.top + 10.0;
+                let max_y = recv_panel.bottom - 6.0;
+                let row_h = 20.0f32;
+                let draw_section = |heading: String,
+                                    items: &[(String, String, bool)],
+                                    y: &mut f32| {
+                    if items.is_empty() || *y + 18.0 > max_y {
+                        return;
+                    }
+                    self.draw_string_color(
+                        &heading,
+                        FontRole::CaptionStrong,
+                        TextAlign::Leading,
+                        theme::rect(list_l, *y, list_r, *y + 18.0),
+                        pal.accent,
+                        true,
+                        false,
+                    );
+                    *y += 20.0;
+                    for (name, size_text, is_dir) in items {
+                        if *y + row_h > max_y {
+                            break;
+                        }
+                        let prefix = if *is_dir { "📁 " } else { "📄 " };
+                        let label = format!("{prefix}{name}");
+                        self.draw_string_color(
+                            &label,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(list_l + 4.0, *y, (list_r - 74.0).max(list_l + 60.0), *y + row_h),
+                            pal.text_primary,
+                            true,
+                            false,
+                        );
+                        self.draw_string_color(
+                            size_text,
+                            FontRole::Micro,
+                            TextAlign::Trailing,
+                            theme::rect((list_r - 72.0).max(list_l + 60.0), *y, list_r - 4.0, *y + row_h),
+                            pal.text_secondary,
+                            true,
+                            false,
+                        );
+                        *y += row_h;
+                    }
+                    *y += 4.0;
+                };
+                if !lan.peer_staged_files.is_empty() {
+                    let h = t("lan.recv.peer_staged")
+                        .replace("{}", &lan.peer_staged_files.len().to_string());
+                    draw_section(h, &lan.peer_staged_files, &mut cur_y);
+                }
+                if !lan.recent_received_files.is_empty() {
+                    let h = t("lan.recv.received_list")
+                        .replace("{}", &lan.recent_received_files.len().to_string());
+                    draw_section(h, &lan.recent_received_files, &mut cur_y);
+                }
             } else {
                 let pad_x = 24.0f32.min(theme::width(recv_panel) * 0.14);
                 let hint_top = recv_panel.top + 18.0;
-                let hint_bottom = (layout.lan_btn_enter_code.top - 12.0).max(hint_top + 36.0);
+                let hint_bottom = recv_panel.bottom - 6.0;
+                let hint_text = if lan.share_recv_active && lan.p2p_live && !lan.duplex_negotiated {
+                    t("lan.status.one_way_peer")
+                } else {
+                    t("lan.receive.hint")
+                };
                 self.draw_string_wrapped_color(
-                    t("lan.receive.hint"),
+                    hint_text,
                     FontRole::Body,
                     TextAlign::Center,
                     theme::rect(
@@ -12273,8 +13538,20 @@ impl Renderer {
                     true,
                 );
             }
+            if lan.share_recv_active && lan.p2p_live && lan.duplex_negotiated {
+                self.draw_lan_button(
+                    layout.lan_btn_recv_send_back,
+                    t("lan.recv.send_back"),
+                    LanBtnVariant::Primary,
+                    self.state_for(UiHit::LanRecvSendBack, true, model),
+                    self.is_focused(UiHit::LanRecvSendBack, model),
+                    true,
+                    false,
+                    &pal,
+                );
+            }
             self.draw_lan_button(
-                layout.lan_btn_enter_code,
+                stop_button,
                 if lan.share_recv_active {
                     t("share.stop_receive")
                 } else {
@@ -12302,7 +13579,9 @@ impl Renderer {
         };
         let status_head = if completion_summary.is_some() {
             t("lan.completed.title")
-        } else if !lan.transfer_title.is_empty() {
+        } else if lan.transfer_active && !lan.activity.0.is_empty() {
+            &lan.activity.0
+        } else if lan.transfer_active && !lan.transfer_title.is_empty() {
             &lan.transfer_title
         } else {
             &lan.transfer_status_text
@@ -12872,15 +14151,12 @@ impl Renderer {
                 FontRole::BodyStrong
             };
             let pad_x = if compact { 6.0 } else { 8.0 };
-            self.draw_string_color(
-                label,
-                role,
-                TextAlign::Center,
-                theme::rect(rect.left + pad_x, rect.top, rect.right - pad_x, rect.bottom),
-                text,
-                false,
-                false,
-            );
+            let label_rect = theme::rect(rect.left + pad_x, rect.top, rect.right - pad_x, rect.bottom);
+            if theme::height(rect) >= 32.0 && self.measure_label_width(label, role).is_some_and(|width| width > theme::width(label_rect)) {
+                self.draw_string_wrapped_color(label, role, TextAlign::Center, label_rect, text, 1.15, true);
+            } else {
+                self.draw_string_color(label, role, TextAlign::Center, label_rect, text, false, false);
+            }
         }
         if focused && enabled {
             self.draw_focus_ring(rect, theme::RADIUS_MD);
@@ -13020,7 +14296,7 @@ impl Renderer {
                         target.FillEllipse(&dot, brush);
                     }
                 }
-                _ => {
+                8 => {
                     // LAN P2P: linked peer nodes
                     let n1 = D2D1_ELLIPSE { point: pt(-3.8, 0.0), radiusX: 2.2, radiusY: 2.2 };
                     let n2 = D2D1_ELLIPSE { point: pt(3.8, 0.0), radiusX: 2.2, radiusY: 2.2 };
@@ -13028,7 +14304,57 @@ impl Renderer {
                     target.DrawEllipse(&n2, brush, sw, style);
                     target.DrawLine(pt(-1.6, 0.0), pt(1.6, 0.0), brush, sw, style);
                 }
+                _ => {
+                    // Remote Sites: globe / cloud server vector icon
+                    let globe = D2D1_ELLIPSE { point: pt(0.0, 0.0), radiusX: 5.8, radiusY: 5.8 };
+                    let merid = D2D1_ELLIPSE { point: pt(0.0, 0.0), radiusX: 2.6, radiusY: 5.8 };
+                    target.DrawEllipse(&globe, brush, sw, style);
+                    target.DrawEllipse(&merid, brush, sw * 0.85, style);
+                    target.DrawLine(pt(-5.6, 0.0), pt(5.6, 0.0), brush, sw * 0.85, style);
+                }
             }
+        }
+    }
+
+    /// Crisp Direct2D vector paintbrush icon for color-picker buttons (zero emoji/font `口` risk).
+    fn draw_paintbrush_icon(&self, cx: f32, cy: f32, color: theme::Color) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.dynamic_brush.as_ref())
+        else {
+            return;
+        };
+        let style = self.round_stroke.as_ref();
+        unsafe {
+            brush.SetColor(&theme::to_d2d1(color));
+            // Angled handle (top-right down to center ferrule)
+            target.DrawLine(
+                D2D_POINT_2F { x: cx + 5.5, y: cy - 5.5 },
+                D2D_POINT_2F { x: cx - 0.5, y: cy + 0.5 },
+                brush,
+                2.0,
+                style,
+            );
+            // Metallic ferrule band
+            target.DrawLine(
+                D2D_POINT_2F { x: cx - 1.8, y: cy - 0.8 },
+                D2D_POINT_2F { x: cx + 0.8, y: cy + 1.8 },
+                brush,
+                1.6,
+                style,
+            );
+            // Soft rounded brush tip (teardrop bristles at bottom-left)
+            let tip = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx - 3.0, y: cy + 3.0 },
+                radiusX: 2.4,
+                radiusY: 2.0,
+            };
+            target.FillEllipse(&tip, brush);
+            target.DrawLine(
+                D2D_POINT_2F { x: cx - 4.0, y: cy + 4.0 },
+                D2D_POINT_2F { x: cx - 5.8, y: cy + 5.4 },
+                brush,
+                1.5,
+                style,
+            );
         }
     }
 
@@ -13296,6 +14622,53 @@ impl Renderer {
         self.fill_round_rect(shimmer_rc, 2.0, ColorToken::AccentHover);
     }
 
+    fn draw_duplex_table(&self, area: D2D_RECT_F, lan: &LanTransferViewModel) {
+        use crate::ui::i18n::t;
+        if theme::is_empty(area) {
+            return;
+        }
+        let _clip = self.target.as_ref().map(|target| AxisClip::new(target, area));
+        let right = area.right - 9.0;
+        let state = right - (theme::width(area) * 0.24).min(104.0);
+        let size = state - (theme::width(area) * 0.21).min(90.0);
+        let compact = theme::width(area) < 350.0;
+        let row_height = if compact { 34.0 } else { 22.0 };
+        let draw_row = |y: f32, name: &str, bytes: &str, status: &str, color: ColorToken| {
+            for (left, end, text, align, token) in [
+                (area.left + 9.0, size - 4.0, name, TextAlign::Leading, ColorToken::TextPrimary),
+                (size, state - 4.0, bytes, TextAlign::Trailing, ColorToken::TextSecondary),
+                (state, right, status, TextAlign::Trailing, color),
+            ] {
+                let bounds = theme::rect(left, y, end, y + row_height);
+                if compact {
+                    self.draw_string_fit(text, FontRole::Caption, align, bounds, token, FitMode::Wrap);
+                } else {
+                    self.draw_string(text, FontRole::Caption, align, bounds, token, true, true);
+                }
+            }
+        };
+        let mut y = area.top + 2.0;
+        for row in lan.activity.2.iter().filter(|row| row.state != LanFileState::Done) {
+            if y + row_height > area.bottom { break; }
+            let waiting = row.state == LanFileState::Waiting;
+            let status = if waiting { t("lan.file.waiting").to_owned() }
+                else { format!("{:.0}%", row.progress01 * 100.0) };
+            draw_row(y, &row.name, &row.size_text, &status,
+                if waiting { ColorToken::TextSecondary } else { ColorToken::Accent });
+            y += row_height;
+        }
+        if lan.activity.2.iter().any(|row| row.state == LanFileState::Done) {
+            draw_row(y, t("lan.work.finished_items"), t("lan.work.size"), t("lan.work.state"),
+                ColorToken::TextSecondary);
+            y += row_height;
+        }
+        for row in lan.activity.2.iter().filter(|row| row.state == LanFileState::Done) {
+            if y + row_height > area.bottom { break; }
+            draw_row(y, &row.name, &row.size_text, t("lan.file.done"), ColorToken::Success);
+            y += row_height;
+        }
+    }
+
     /// Draws the live PC→PC transfer panel used while a peer is connected/accepted.
     fn draw_fluent_p2p_live_panel(
         &self,
@@ -13308,6 +14681,10 @@ impl Renderer {
         }
         let h = theme::height(bounds);
         let w = theme::width(bounds);
+        if !lan.activity.2.is_empty() && matches!(lan.phase, P2pPhase::Transferring | P2pPhase::Completed) {
+            self.draw_duplex_table(bounds, lan);
+            return;
+        }
         if w < 120.0 || h < 72.0 {
             return;
         }
@@ -13524,14 +14901,18 @@ impl Renderer {
     /// Returns `(card, primary_btn, secondary_btn, extra_btn, preset_rects)`.
     /// Rect of the share-code box inside the Share Code dialog (click-to-copy hit region).
     pub fn share_code_box_rect(client: D2D_RECT_F) -> D2D_RECT_F {
-        let (card, _, _, _, _) = Self::fluent_modal_rects(client, FluentModalKind::ShareCodeShow);
+        Self::pairing_code_box_rect(client, FluentModalKind::ShareCodeShow)
+    }
+
+    pub fn pairing_code_box_rect(client: D2D_RECT_F, kind: FluentModalKind) -> D2D_RECT_F {
+        let (card, _, _, _, _) = Self::fluent_modal_rects(client, kind);
         if theme::is_empty(card) {
             return theme::EMPTY_RECT;
         }
         theme::rect(
             card.left + 24.0,
             card.top + 60.0,
-            card.right - 24.0 - 142.0,
+            card.right - 24.0 - if kind == FluentModalKind::DirectCodeShow { 0.0 } else { 142.0 },
             card.top + 110.0,
         )
     }
@@ -13544,14 +14925,21 @@ impl Renderer {
         let _ch = (client.bottom - client.top).max(280.0);
         let (card_w, card_h) = match kind {
             // Wider than the older 540 so the full share code and the browser QR/meta columns can
-            // coexist without truncating the code.
-            FluentModalKind::ShareCodeShow => (700.0f32.min(cw - 40.0), 328.0f32),
+            // coexist without truncating the code, plus room for live Connected Visitors.
+            FluentModalKind::ShareCodeShow => (700.0f32.min(cw - 40.0), 436.0f32.min(_ch - 32.0)),
+            FluentModalKind::DirectCodeShow => (560.0f32.min(cw - 40.0), 235.0),
             FluentModalKind::ShareCodeEnter => (460.0f32.min(cw - 40.0), 232.0f32),
             FluentModalKind::ShareCodeDetected => (470.0f32.min(cw - 40.0), 216.0f32),
             FluentModalKind::SpeedLimit => (456.0f32.min(cw - 40.0), 268.0f32),
             FluentModalKind::About => (500.0f32.min(cw - 40.0), 348.0f32),
             FluentModalKind::LanIncomingOffer => (560.0f32.min(cw - 40.0), 430.0f32),
             FluentModalKind::ConfirmTransfer => (460.0f32.min(cw - 40.0), 210.0f32),
+            FluentModalKind::ListEditor => (540.0f32.min(cw - 40.0), 420.0f32.min(_ch - 40.0)),
+            FluentModalKind::SmbSharePicker => (500.0f32.min(cw - 40.0), 390.0f32.min(_ch - 40.0)),
+            FluentModalKind::JobManager => (760.0f32.min(cw - 32.0), 550.0f32.min(_ch - 32.0)),
+            FluentModalKind::QuickMount => (580.0f32.min(cw - 40.0), 450.0f32.min(_ch - 40.0)),
+            FluentModalKind::PhoneWebRemote => (520.0f32.min(cw - 40.0), 560.0f32.min(_ch - 32.0)),
+            FluentModalKind::QuickFolders => (560.0f32.min(cw - 40.0), 440.0f32.min(_ch - 40.0)),
             FluentModalKind::None => return (theme::EMPTY_RECT, theme::EMPTY_RECT, theme::EMPTY_RECT, theme::EMPTY_RECT, [theme::EMPTY_RECT; 6]),
         };
         let cx = (client.left + client.right) * 0.5;
@@ -13578,6 +14966,22 @@ impl Renderer {
             FluentModalKind::LanIncomingOffer => {
                 theme::rect(card.left + pad, card.bottom - 144.0, card.left + pad + 180.0, card.bottom - 116.0)
             }
+            FluentModalKind::QuickMount => {
+                // "Manage Sites ->" link button on top-right of header
+                theme::rect(card.right - pad - 120.0, card.top + 18.0, card.right - pad, card.top + 44.0)
+            }
+            FluentModalKind::JobManager => {
+                // "Save Job" button in top-right of header
+                theme::rect(card.right - pad - 112.0, card.top + 18.0, card.right - pad, card.top + 44.0)
+            }
+            FluentModalKind::PhoneWebRemote => {
+                // "Copy URL" button right below PIN + URL, above the Connected Devices panel
+                theme::rect(card.left + pad, card.top + 286.0, card.right - pad, card.top + 316.0)
+            }
+            FluentModalKind::QuickFolders => {
+                // "Clear Unpinned" button in top-right of header
+                theme::rect(card.right - pad - 128.0, card.top + 18.0, card.right - pad, card.top + 44.0)
+            }
             _ => theme::EMPTY_RECT,
         };
 
@@ -13589,6 +14993,58 @@ impl Renderer {
                 let px = card.left + pad + i as f32 * (pw + 6.0);
                 presets[i] = theme::rect(px, py, px + pw, py + 30.0);
             }
+        } else if kind == FluentModalKind::ListEditor {
+            // [0]=input, [1]=Add, [2]=Browse, [3]=Delete, [4]=Up, [5]=Down
+            let iy = card.top + 60.0;
+            let browse_w = 80.0f32;
+            let add_w = 68.0f32;
+            presets[2] = theme::rect(card.right - pad - browse_w, iy, card.right - pad, iy + 32.0);
+            presets[1] = theme::rect(presets[2].left - 6.0 - add_w, iy, presets[2].left - 6.0, iy + 32.0);
+            presets[0] = theme::rect(card.left + pad, iy, presets[1].left - 8.0, iy + 32.0);
+            let act_x = card.right - pad - 80.0;
+            let list_top = iy + 42.0;
+            presets[3] = theme::rect(act_x, list_top, card.right - pad, list_top + 30.0);
+            presets[4] = theme::rect(act_x, list_top + 38.0, card.right - pad, list_top + 68.0);
+            presets[5] = theme::rect(act_x, list_top + 76.0, card.right - pad, list_top + 106.0);
+        } else if kind == FluentModalKind::QuickMount {
+            // [0]=URL bar, [1]=Protocol selector, [2]=Host, [3]=User, [4]=Pass, [5]=Saved chips strip
+            let y0 = card.top + 68.0;
+            let full_w = card_w - pad * 2.0;
+            let half = (full_w - 10.0) * 0.5;
+            presets[0] = theme::rect(card.left + pad, y0, card.right - pad, y0 + 32.0);
+            let y1 = y0 + 54.0;
+            presets[1] = theme::rect(card.left + pad, y1, card.left + pad + half, y1 + 32.0);
+            presets[2] = theme::rect(card.left + pad + half + 10.0, y1, card.right - pad, y1 + 32.0);
+            let y2 = y1 + 54.0;
+            presets[3] = theme::rect(card.left + pad, y2, card.left + pad + half, y2 + 32.0);
+            presets[4] = theme::rect(card.left + pad + half + 10.0, y2, card.right - pad, y2 + 32.0);
+            let y3 = y2 + 54.0;
+            presets[5] = theme::rect(card.left + pad, y3, card.right - pad, card.bottom - footer_h - 14.0);
+        } else if kind == FluentModalKind::JobManager {
+            // [0]=Name, [1]=Source, [2]=Dest, [3]=Mode cycle, [4]=Schedule HH:MM, [5]=Delete job
+            let left_w = 210.0f32.min(card_w * 0.31);
+            let rx = card.left + pad + left_w + 16.0;
+            let rr = card.right - pad;
+            let y0 = card.top + 72.0;
+            presets[0] = theme::rect(rx, y0, rr, y0 + 28.0);
+            presets[1] = theme::rect(rx, y0 + 48.0, (rr - 208.0).max(rx + 120.0), y0 + 76.0);
+            presets[2] = theme::rect(rx, y0 + 96.0, (rr - 142.0).max(rx + 120.0), y0 + 124.0);
+            presets[3] = theme::rect(rx, y0 + 144.0, rr, y0 + 172.0);
+            presets[4] = theme::rect(rx, y0 + 192.0, rx + 96.0, y0 + 220.0);
+            let sched_section_top = y0 + 236.0;
+            presets[5] = theme::rect(
+                card.left + pad,
+                sched_section_top - 36.0,
+                card.left + pad + left_w,
+                sched_section_top - 8.0,
+            );
+        } else if kind == FluentModalKind::QuickFolders {
+            // [0]=Daily/Frequent tab, [1]=Recent tab, [2]=Folder list area
+            let tab_y = card.top + 56.0;
+            let half_tab = ((card_w - pad * 2.0 - 8.0) * 0.5).max(110.0);
+            presets[0] = theme::rect(card.left + pad, tab_y, card.left + pad + half_tab, tab_y + 30.0);
+            presets[1] = theme::rect(presets[0].right + 8.0, tab_y, card.right - pad, tab_y + 30.0);
+            presets[2] = theme::rect(card.left + pad, tab_y + 40.0, card.right - pad, card.bottom - footer_h - 12.0);
         } else if kind == FluentModalKind::ShareCodeShow {
             let py = card.bottom - 104.0;
             let bw = ((card_w - pad * 2.0 - 8.0) * 0.5).max(120.0);
@@ -13615,6 +15071,28 @@ impl Renderer {
                 toggle_y,
                 row_right,
                 toggle_y + 26.0,
+            );
+            // Connected Visitors & Peers panel between status line and toggle chips
+            presets[4] = theme::rect(
+                card.left + pad,
+                card.top + 178.0,
+                row_right,
+                (toggle_y - 8.0).max(card.top + 178.0),
+            );
+            // Dedicated "Copy Web Link" button under the QR code & URL caption
+            presets[5] = theme::rect(
+                card.right - pad - 134.0,
+                (card.top + 228.0).min(py - 32.0),
+                card.right - pad,
+                (card.top + 256.0).min(py - 4.0),
+            );
+        } else if kind == FluentModalKind::PhoneWebRemote {
+            // Connected Devices list box between Copy URL button and footer
+            presets[0] = theme::rect(
+                card.left + pad,
+                card.top + 344.0,
+                card.right - pad,
+                (card.bottom - footer_h - 12.0).max(card.top + 344.0),
             );
         }
         (card, primary, secondary, extra, presets)
@@ -13687,6 +15165,28 @@ impl Renderer {
         let pad = 24.0f32;
         let tf = crate::ui::i18n::tf;
         match model.modal_kind {
+            FluentModalKind::DirectCodeShow => {
+                let code_box = Self::pairing_code_box_rect(layout.client, model.modal_kind);
+                self.draw_string(if model.lan.hotspot_session { crate::ui::i18n::t("direct.hotspot") } else { "Wi-Fi Direct" }, FontRole::PageTitle, TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 14.0, card.right - pad, card.top + 52.0),
+                    ColorToken::TextPrimary, true, true);
+                self.fill_round_rect(code_box, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(code_box, theme::RADIUS_MD, ColorToken::Accent, 1.0);
+                self.draw_string_fit(&model.modal_share_code, FontRole::CaptionStrong, TextAlign::Center,
+                    theme::rect(code_box.left + 8.0, code_box.top, code_box.right - 8.0, code_box.bottom),
+                    ColorToken::TextPrimary, FitMode::Shrink);
+                self.draw_string_fit(&model.modal_direct_status, FontRole::Caption, TextAlign::Leading,
+                    theme::rect(card.left + pad, code_box.bottom + 8.0, card.right - pad, primary_rc.top - 4.0),
+                    ColorToken::TextSecondary, FitMode::Wrap);
+                for (index, (rect, label, kind)) in [
+                    (primary_rc, tf(if model.modal_share_copied { "modal.copied" } else { "modal.copy_code" }), ButtonKind::Primary),
+                    (secondary_rc, tf("modal.stop_share"), ButtonKind::Danger),
+                ].into_iter().enumerate() {
+                    let enabled = index != 0 || !model.modal_share_code.is_empty();
+                    self.draw_button(rect, label, kind, if enabled { UiState::Rest } else { UiState::Disabled },
+                        model.modal_focused_btn == index, enabled, false);
+                }
+            }
             FluentModalKind::ShareCodeShow => {
                 self.draw_string(
                     tf("fluent.share_code_wan"),
@@ -13780,11 +15280,112 @@ impl Renderer {
                     &model.modal_share_status,
                     FontRole::Caption,
                     TextAlign::Leading,
-                    theme::rect(card.left + pad, card.top + 144.0, content_right, presets[2].top - 6.0),
+                    theme::rect(card.left + pad, card.top + 144.0, content_right, card.top + 166.0),
                     ColorToken::Success,
                     true,
                     false,
                 );
+
+                // Connected Visitors & Peers live panel (presets[4])
+                let vis_rc = presets[4];
+                if !theme::is_empty(vis_rc) {
+                    let hdr_txt = format!(
+                        "{} ({})",
+                        crate::ui::i18n::t("share.connected_visitors"),
+                        model.modal_share_visitors.len()
+                    );
+                    self.draw_string(
+                        &hdr_txt,
+                        FontRole::Micro,
+                        TextAlign::Leading,
+                        theme::rect(vis_rc.left, vis_rc.top - 16.0, vis_rc.right, vis_rc.top - 1.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        false,
+                    );
+                    self.fill_round_rect(vis_rc, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                    self.stroke_round_rect(vis_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+                    if model.modal_share_visitors.is_empty() {
+                        self.draw_string(
+                            crate::ui::i18n::t("share.no_visitors"),
+                            FontRole::Caption,
+                            TextAlign::Center,
+                            vis_rc,
+                            ColorToken::TextSecondary,
+                            true,
+                            false,
+                        );
+                    } else {
+                        let row_h = 28.0f32;
+                        let max_rows = ((theme::height(vis_rc) - 6.0) / row_h).floor().max(1.0) as usize;
+                        for (i, v) in model.modal_share_visitors.iter().take(max_rows).enumerate() {
+                            let ry = vis_rc.top + 3.0 + i as f32 * row_h;
+                            let block_rc = theme::rect(vis_rc.right - 74.0, ry + 2.0, vis_rc.right - 6.0, ry + row_h - 4.0);
+                            let kick_rc = theme::rect(block_rc.left - 78.0, ry + 2.0, block_rc.left - 6.0, ry + row_h - 4.0);
+                            let status_s = if v.blocked {
+                                crate::ui::i18n::t("phone_remote.blocked_badge").to_owned()
+                            } else {
+                                match &v.state {
+                                    crate::net_transfer::http_fallback::ShareVisitorState::Viewing => {
+                                        crate::ui::i18n::t("share.visitor_viewing").to_owned()
+                                    }
+                                    crate::net_transfer::http_fallback::ShareVisitorState::Downloading(f) => {
+                                        format!("{}: {}", crate::ui::i18n::t("share.visitor_downloading"), f)
+                                    }
+                                    crate::net_transfer::http_fallback::ShareVisitorState::Completed(f) => {
+                                        format!("{}: {}", crate::ui::i18n::t("share.visitor_completed"), f)
+                                    }
+                                    crate::net_transfer::http_fallback::ShareVisitorState::P2pPeer => {
+                                        crate::ui::i18n::t("share.visitor_p2p").to_owned()
+                                    }
+                                }
+                            };
+                            let label = format!("{} · {} ({}) — {}", v.device, v.browser, v.ip, status_s);
+                            self.draw_string(
+                                &label,
+                                FontRole::Caption,
+                                TextAlign::Leading,
+                                theme::rect(vis_rc.left + 8.0, ry, kick_rc.left - 6.0, ry + row_h - 2.0),
+                                if v.blocked { ColorToken::Danger } else { ColorToken::TextPrimary },
+                                true,
+                                false,
+                            );
+                            let kick_hov = model.cursor_inside && theme::contains(kick_rc, model.cursor_x, model.cursor_y);
+                            self.fill_round_rect(kick_rc, 4.0, if kick_hov { ColorToken::SurfaceHover } else { ColorToken::Surface });
+                            self.stroke_round_rect(kick_rc, 4.0, if kick_hov { ColorToken::Accent } else { ColorToken::BorderControl }, 1.0);
+                            self.draw_string(
+                                crate::ui::i18n::t("phone_remote.disconnect"),
+                                FontRole::Micro,
+                                TextAlign::Center,
+                                kick_rc,
+                                ColorToken::TextPrimary,
+                                false,
+                                true,
+                            );
+                            let blk_hov = model.cursor_inside && theme::contains(block_rc, model.cursor_x, model.cursor_y);
+                            self.fill_round_rect(
+                                block_rc,
+                                4.0,
+                                if blk_hov { ColorToken::SurfaceHover } else { ColorToken::Surface },
+                            );
+                            self.stroke_round_rect(
+                                block_rc,
+                                4.0,
+                                if blk_hov { ColorToken::Danger } else { ColorToken::BorderControl },
+                                1.0,
+                            );
+                            self.draw_string(
+                                crate::ui::i18n::t(if v.blocked { "phone_remote.unblock" } else { "phone_remote.block" }),
+                                FontRole::Micro,
+                                TextAlign::Center,
+                                block_rc,
+                                if v.blocked { ColorToken::Accent } else { ColorToken::Danger },
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
 
                 // Direct2D QR Code card for zero-install phone/Mac browser downloads.
                 // Only a browser-reachable URL is ever encoded; a private/LAN URL is captioned
@@ -13867,7 +15468,7 @@ impl Renderer {
                 } else {
                     let hint_pal = self.lan_palette();
                     self.draw_string_wrapped_color(
-                        tf("share.qr_unavailable"),
+                        tf("share.web_link_preparing"),
                         FontRole::Caption,
                         TextAlign::Center,
                         theme::rect(
@@ -13879,6 +15480,53 @@ impl Renderer {
                         hint_pal.text_secondary,
                         1.4,
                         true,
+                    );
+                }
+                // Dedicated "Copy Web Link" button right under the QR code
+                if !theme::is_empty(presets[5]) {
+                    let has_url = !model.modal_share_url.is_empty();
+                    let btn_lbl = if model.modal_share_url_copied {
+                        tf("modal.copied")
+                    } else if has_url {
+                        tf("share.copy_web_link")
+                    } else {
+                        tf("share.web_link_preparing")
+                    };
+                    self.fill_round_rect(
+                        presets[5],
+                        theme::RADIUS_SM,
+                        if has_url {
+                            ColorToken::Surface
+                        } else {
+                            ColorToken::SurfaceSunken
+                        },
+                    );
+                    self.stroke_round_rect(
+                        presets[5],
+                        theme::RADIUS_SM,
+                        if model.modal_share_url_copied {
+                            ColorToken::Success
+                        } else if has_url {
+                            ColorToken::Accent
+                        } else {
+                            ColorToken::BorderSubtle
+                        },
+                        1.0,
+                    );
+                    self.draw_string(
+                        btn_lbl,
+                        FontRole::Micro,
+                        TextAlign::Center,
+                        presets[5],
+                        if model.modal_share_url_copied {
+                            ColorToken::Success
+                        } else if has_url {
+                            ColorToken::TextPrimary
+                        } else {
+                            ColorToken::TextSecondary
+                        },
+                        true,
+                        false,
                     );
                 }
 
@@ -14438,6 +16086,1051 @@ impl Renderer {
                     false,
                 );
             }
+            FluentModalKind::ListEditor => {
+                let le = &model.modal_list_editor;
+                self.draw_string(
+                    &le.title,
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 18.0, card.right - pad, card.top + 48.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // Input box + Add + Browse
+                self.fill_round_rect(presets[0], theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(presets[0], theme::RADIUS_SM, ColorToken::Accent, 1.5);
+                let shown = if le.input.is_empty() {
+                    if le.is_folder { "node_modules;target;.git" } else { "*.tmp;*.bak" }.to_owned()
+                } else {
+                    format!("{}|", le.input)
+                };
+                self.draw_string(
+                    &shown,
+                    FontRole::Body,
+                    TextAlign::Leading,
+                    theme::rect(presets[0].left + 10.0, presets[0].top, presets[0].right - 8.0, presets[0].bottom),
+                    if le.input.is_empty() { ColorToken::TextSecondary } else { ColorToken::TextPrimary },
+                    true,
+                    true,
+                );
+                for (rc, lbl, accent) in [
+                    (presets[1], "+", true),
+                    (presets[2], tf("ui.browse"), false),
+                    (presets[3], tf("ui.remove"), false),
+                    (presets[4], "▲", false),
+                    (presets[5], "▼", false),
+                ] {
+                    self.fill_round_rect(rc, theme::RADIUS_SM, if accent { ColorToken::Accent } else { ColorToken::Surface });
+                    if !accent {
+                        self.stroke_round_rect(rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                    }
+                    self.draw_string(
+                        lbl,
+                        FontRole::CaptionStrong,
+                        TextAlign::Center,
+                        rc,
+                        if accent { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                        false,
+                        false,
+                    );
+                }
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    presets[0].bottom + 10.0,
+                    presets[3].left - 10.0,
+                    footer_top - 14.0,
+                );
+                self.fill_round_rect(list_rc, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(list_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                let row_h = 30.0f32;
+                let max_rows = ((theme::height(list_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                for (i, item) in le.items.iter().take(max_rows).enumerate() {
+                    let ry = list_rc.top + 4.0 + i as f32 * row_h;
+                    let r = theme::rect(list_rc.left + 6.0, ry, list_rc.right - 6.0, ry + row_h - 2.0);
+                    let is_sel = le.selected == Some(i);
+                    if is_sel {
+                        self.fill_round_rect(r, theme::RADIUS_SM, ColorToken::Accent);
+                    }
+                    self.draw_string(
+                        item,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(r.left + 10.0, r.top, r.right - 8.0, r.bottom),
+                        if is_sel { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                        true,
+                        true,
+                    );
+                }
+                self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
+                self.draw_string(
+                    tf("modal.ok"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    false,
+                    false,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    tf("picker.cancel"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::TextPrimary,
+                    false,
+                    false,
+                );
+            }
+            FluentModalKind::SmbSharePicker => {
+                let sp = &model.modal_smb_picker;
+                self.draw_string(
+                    crate::ui::i18n::t("smb.picker.title"),
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 18.0, card.right - pad, card.top + 48.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                let sub = format!("{} ({})", crate::ui::i18n::t("smb.picker.subtitle"), sp.host);
+                self.draw_string(
+                    &sub,
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 50.0, card.right - pad, card.top + 88.0),
+                    ColorToken::TextSecondary,
+                    false,
+                    false,
+                );
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    card.top + 94.0,
+                    card.right - pad,
+                    footer_top - 14.0,
+                );
+                self.fill_round_rect(list_rc, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(list_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                let row_h = 34.0f32;
+                let max_rows = ((theme::height(list_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                for (i, share) in sp.shares.iter().take(max_rows).enumerate() {
+                    let ry = list_rc.top + 4.0 + i as f32 * row_h;
+                    let r = theme::rect(list_rc.left + 6.0, ry, list_rc.right - 6.0, ry + row_h - 2.0);
+                    let is_sel = sp.selected == i;
+                    if is_sel {
+                        self.fill_round_rect(r, theme::RADIUS_SM, ColorToken::Accent);
+                    }
+                    let label = format!("📁  \\\\{}\\{}", sp.host, share);
+                    self.draw_string(
+                        &label,
+                        FontRole::BodyStrong,
+                        TextAlign::Leading,
+                        theme::rect(r.left + 12.0, r.top, r.right - 10.0, r.bottom),
+                        if is_sel { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                        true,
+                        true,
+                    );
+                }
+                self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
+                self.draw_string(
+                    tf("modal.ok"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    false,
+                    false,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    tf("picker.cancel"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::TextPrimary,
+                    false,
+                    false,
+                );
+            }
+            FluentModalKind::JobManager => {
+                let jm = &model.modal_job_manager;
+                self.draw_string(
+                    crate::ui::i18n::t("job.title"),
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 18.0, extra_rc.left - 12.0, card.top + 48.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::t("job.save"),
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    extra_rc,
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // Left column: Registered jobs list
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    card.top + 60.0,
+                    presets[5].right,
+                    presets[5].top - 8.0,
+                );
+                self.fill_round_rect(list_rc, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(list_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                let row_h = 32.0f32;
+                let max_rows = ((theme::height(list_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                for (i, job) in jm.jobs.iter().take(max_rows).enumerate() {
+                    let ry = list_rc.top + 4.0 + i as f32 * row_h;
+                    let r = theme::rect(list_rc.left + 6.0, ry, list_rc.right - 6.0, ry + row_h - 2.0);
+                    let is_sel = jm.selected == Some(i);
+                    if is_sel {
+                        self.fill_round_rect(r, theme::RADIUS_SM, ColorToken::Accent);
+                    }
+                    self.draw_string(
+                        &job.name,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(r.left + 10.0, r.top, r.right - 8.0, r.bottom),
+                        if is_sel { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                        true,
+                        true,
+                    );
+                }
+                // Delete Job button
+                self.fill_round_rect(presets[5], theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(presets[5], theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::t("job.delete"),
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    presets[5],
+                    ColorToken::Danger,
+                    true,
+                    true,
+                );
+                // Right column fields
+                let fields = [
+                    (0usize, presets[0], crate::ui::i18n::t("job.name"), jm.name.as_str()),
+                    (1usize, presets[1], crate::ui::i18n::t("job.source"), jm.source.as_str()),
+                    (2usize, presets[2], crate::ui::i18n::t("job.dest"), jm.dest.as_str()),
+                ];
+                for (fidx, rc, lbl, val) in fields {
+                    self.draw_string(
+                        lbl,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(rc.left, rc.top - 18.0, card.right - pad, rc.top - 1.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        true,
+                    );
+                    self.fill_round_rect(rc, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                    self.stroke_round_rect(
+                        rc,
+                        theme::RADIUS_SM,
+                        if jm.active_field == fidx { ColorToken::Accent } else { ColorToken::BorderControl },
+                        if jm.active_field == fidx { 1.5 } else { 1.0 },
+                    );
+                    let display = if jm.active_field == fidx {
+                        format!("{val}|")
+                    } else {
+                        val.to_owned()
+                    };
+                    self.draw_string(
+                        &display,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(rc.left + 8.0, rc.top, rc.right - 8.0, rc.bottom),
+                        ColorToken::TextPrimary,
+                        true,
+                        true,
+                    );
+                }
+                // Source buttons: File... | Folder... | Remote...
+                let src_file = theme::rect(presets[1].right + 4.0, presets[1].top, presets[1].right + 66.0, presets[1].bottom);
+                let src_dir = theme::rect(src_file.right + 4.0, presets[1].top, src_file.right + 66.0, presets[1].bottom);
+                let src_rem = theme::rect(src_dir.right + 4.0, presets[1].top, card.right - pad, presets[1].bottom);
+                // Dest buttons: Folder... | Remote...
+                let dst_dir = theme::rect(presets[2].right + 4.0, presets[2].top, presets[2].right + 68.0, presets[2].bottom);
+                let dst_rem = theme::rect(dst_dir.right + 4.0, presets[2].top, card.right - pad, presets[2].bottom);
+                for (brc, blbl) in [
+                    (src_file, crate::ui::i18n::t("job.browse_file")),
+                    (src_dir, crate::ui::i18n::t("job.browse_folder")),
+                    (src_rem, tf("job.btn.remote")),
+                    (dst_dir, crate::ui::i18n::t("job.browse_folder")),
+                    (dst_rem, tf("job.btn.remote")),
+                ] {
+                    self.fill_round_rect(brc, theme::RADIUS_SM, ColorToken::Surface);
+                    self.stroke_round_rect(brc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                    self.draw_string(
+                        blbl,
+                        FontRole::Micro,
+                        TextAlign::Center,
+                        brc,
+                        ColorToken::TextPrimary,
+                        true,
+                        true,
+                    );
+                }
+                // Mode selector pill
+                self.draw_string(
+                    crate::ui::i18n::t("job.mode"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(presets[3].left, presets[3].top - 18.0, presets[3].right, presets[3].top - 1.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(presets[3], theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(presets[3], theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    &format!("{}  ▾", jm.mode_label),
+                    FontRole::Body,
+                    TextAlign::Leading,
+                    theme::rect(presets[3].left + 10.0, presets[3].top, presets[3].right - 10.0, presets[3].bottom),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // Interactive Daily Time Picker: [🕐 02:00] [-] [+] [Add to Task Scheduler]
+                self.draw_string(
+                    crate::ui::i18n::t("job.time"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(presets[4].left, presets[4].top - 18.0, card.right - pad, presets[4].top - 1.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(presets[4], theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(
+                    presets[4],
+                    theme::RADIUS_SM,
+                    if jm.active_field == 3 || jm.time_picker_open { ColorToken::Accent } else { ColorToken::BorderControl },
+                    if jm.active_field == 3 || jm.time_picker_open { 1.5 } else { 1.0 },
+                );
+                let sched_disp = if jm.active_field == 3 {
+                    format!("🕒 {}|", jm.schedule)
+                } else {
+                    format!("🕒 {}", jm.schedule)
+                };
+                self.draw_string(
+                    &sched_disp,
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    presets[4],
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                let btn_minus = theme::rect(presets[4].right + 4.0, presets[4].top, presets[4].right + 32.0, presets[4].bottom);
+                let btn_plus = theme::rect(btn_minus.right + 4.0, presets[4].top, btn_minus.right + 32.0, presets[4].bottom);
+                let sched_btn = theme::rect(btn_plus.right + 6.0, presets[4].top, card.right - pad, presets[4].bottom);
+                for (brc, blbl) in [(btn_minus, "−"), (btn_plus, "+")] {
+                    self.fill_round_rect(brc, theme::RADIUS_SM, ColorToken::Surface);
+                    self.stroke_round_rect(brc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                    self.draw_string(blbl, FontRole::BodyStrong, TextAlign::Center, brc, ColorToken::TextPrimary, false, false);
+                }
+                self.fill_round_rect(sched_btn, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(sched_btn, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::t("job.schedule"),
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    sched_btn,
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // Bottom Windows Task Scheduler Section (full width)
+                let sched_sec_top = presets[4].bottom + 14.0;
+                self.fill_rect(
+                    theme::rect(card.left + pad, sched_sec_top, card.right - pad, sched_sec_top + 1.0),
+                    ColorToken::BorderSubtle,
+                );
+                self.draw_string(
+                    crate::ui::i18n::t("job.sched.section"),
+                    FontRole::CaptionStrong,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, sched_sec_top + 6.0, card.right - pad - 200.0, sched_sec_top + 24.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                let sched_list_rc = theme::rect(
+                    card.left + pad,
+                    sched_sec_top + 26.0,
+                    card.right - pad - 150.0,
+                    footer_top - 10.0,
+                );
+                self.fill_round_rect(sched_list_rc, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(sched_list_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                if jm.scheduled_tasks.is_empty() {
+                    self.draw_string(
+                        crate::ui::i18n::t("job.sched.empty"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        sched_list_rc,
+                        ColorToken::TextSecondary,
+                        true,
+                        true,
+                    );
+                } else {
+                    let srow_h = 24.0f32;
+                    let max_s = ((theme::height(sched_list_rc) - 6.0) / srow_h).floor().max(1.0) as usize;
+                    for (si, tname) in jm.scheduled_tasks.iter().take(max_s).enumerate() {
+                        let sy = sched_list_rc.top + 3.0 + si as f32 * srow_h;
+                        let sr = theme::rect(sched_list_rc.left + 4.0, sy, sched_list_rc.right - 4.0, sy + srow_h - 2.0);
+                        let sel = jm.selected_task == Some(si);
+                        if sel {
+                            self.fill_round_rect(sr, theme::RADIUS_SM, ColorToken::Accent);
+                        }
+                        self.draw_string(
+                            tname,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(sr.left + 8.0, sr.top, sr.right - 6.0, sr.bottom),
+                            if sel { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                            true,
+                            true,
+                        );
+                    }
+                }
+                let btn_rm_task = theme::rect(
+                    sched_list_rc.right + 8.0,
+                    sched_list_rc.top,
+                    card.right - pad,
+                    sched_list_rc.top + 30.0,
+                );
+                self.fill_round_rect(btn_rm_task, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(btn_rm_task, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::t("job.sched.remove"),
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    btn_rm_task,
+                    ColorToken::Danger,
+                    true,
+                    true,
+                );
+                if !jm.status.is_empty() {
+                    self.draw_string(
+                        &jm.status,
+                        FontRole::Micro,
+                        TextAlign::Leading,
+                        theme::rect(sched_list_rc.right + 8.0, btn_rm_task.bottom + 6.0, card.right - pad, footer_top - 8.0),
+                        ColorToken::Accent,
+                        false,
+                        false,
+                    );
+                }
+                // Quick-pick time popup when user clicks [🕒 HH:MM]
+                if jm.time_picker_open {
+                    let tp = theme::rect(presets[4].left, presets[4].bottom + 4.0, presets[4].left + 216.0, presets[4].bottom + 76.0);
+                    self.fill_round_rect(tp, theme::RADIUS_MD, ColorToken::SurfaceRaised);
+                    self.stroke_round_rect(tp, theme::RADIUS_MD, ColorToken::Accent, 1.2);
+                    let times = ["00:00", "02:00", "06:00", "12:00", "18:00", "22:00"];
+                    for (ti, ts) in times.iter().enumerate() {
+                        let col = (ti % 3) as f32;
+                        let row = (ti / 3) as f32;
+                        let tr = theme::rect(tp.left + 6.0 + col * 68.0, tp.top + 6.0 + row * 32.0, tp.left + 70.0 + col * 68.0, tp.top + 34.0 + row * 32.0);
+                        let is_cur = jm.schedule == *ts;
+                        self.fill_round_rect(tr, theme::RADIUS_SM, if is_cur { ColorToken::Accent } else { ColorToken::Surface });
+                        self.draw_string(ts, FontRole::CaptionStrong, TextAlign::Center, tr, if is_cur { ColorToken::TextOnAccent } else { ColorToken::TextPrimary }, false, false);
+                    }
+                }
+                self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
+                self.draw_string(
+                    crate::ui::i18n::t("job.load"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    tf("picker.cancel"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::TextPrimary,
+                    false,
+                    false,
+                );
+            }
+            FluentModalKind::PhoneWebRemote => {
+                let pr = &model.modal_phone_remote;
+                self.draw_string(
+                    crate::ui::i18n::t("phone_remote.title"),
+                    FontRole::Title,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, card.top + 16.0, card.right - pad, card.top + 44.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string(
+                    crate::ui::i18n::t("phone_remote.subtitle"),
+                    FontRole::Caption,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, card.top + 46.0, card.right - pad, card.top + 80.0),
+                    ColorToken::TextSecondary,
+                    false,
+                    false,
+                );
+                // Crisp Direct2D QR code on rounded white quiet-zone card
+                let qr_box_sz = 148.0f32;
+                let qr_l = (card.left + card.right - qr_box_sz) * 0.5;
+                let qr_t = card.top + 78.0;
+                let qr_card = theme::rect(qr_l, qr_t, qr_l + qr_box_sz, qr_t + qr_box_sz);
+                self.fill_round_rect_color(qr_card, theme::RADIUS_MD, theme::Color::new(0xFFFFFF, 1.0));
+                if let Some(qr) = &pr.qr {
+                    let quiet = 10.0f32;
+                    let cell = ((qr_box_sz - quiet * 2.0) / qr.size.max(1) as f32).floor().max(1.0);
+                    let total_w = cell * qr.size as f32;
+                    let ox = qr_l + (qr_box_sz - total_w) * 0.5;
+                    let oy = qr_t + (qr_box_sz - total_w) * 0.5;
+                    if let Some(black) = self.overlay_brush(0x000000, 1.0) {
+                        for r in 0..qr.size {
+                            for c in 0..qr.size {
+                                if qr.get(r, c) {
+                                    let mr = theme::rect(
+                                        ox + c as f32 * cell,
+                                        oy + r as f32 * cell,
+                                        ox + (c + 1) as f32 * cell,
+                                        oy + (r + 1) as f32 * cell,
+                                    );
+                                    unsafe { target.FillRectangle(&mr, &black) };
+                                }
+                            }
+                        }
+                    }
+                }
+                let pin_txt = format!("PIN: {}", pr.pin);
+                self.draw_string(
+                    &pin_txt,
+                    FontRole::Subtitle,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, qr_card.bottom + 8.0, card.right - pad, qr_card.bottom + 32.0),
+                    ColorToken::Accent,
+                    true,
+                    false,
+                );
+                self.draw_string(
+                    &pr.url,
+                    FontRole::Caption,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, qr_card.bottom + 32.0, card.right - pad, qr_card.bottom + 52.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                // Copy URL button (with hover highlight)
+                let copy_hov = model.cursor_inside && theme::contains(extra_rc, model.cursor_x, model.cursor_y);
+                self.fill_round_rect(
+                    extra_rc,
+                    theme::RADIUS_SM,
+                    if copy_hov { ColorToken::SurfaceHover } else { ColorToken::Surface },
+                );
+                self.stroke_round_rect(
+                    extra_rc,
+                    theme::RADIUS_SM,
+                    if copy_hov { ColorToken::Accent } else { ColorToken::BorderControl },
+                    1.0,
+                );
+                self.draw_string(
+                    crate::ui::i18n::t(if pr.copied { "phone_remote.copied" } else { "phone_remote.copy_url" }),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    extra_rc,
+                    if pr.copied { ColorToken::Success } else { ColorToken::TextPrimary },
+                    false,
+                    false,
+                );
+                // Connected Devices panel (presets[0]) with Disconnect & Block/Unblock action buttons
+                let dev_rc = presets[0];
+                let dev_hdr = format!(
+                    "{} ({})",
+                    crate::ui::i18n::t("phone_remote.connected_devices"),
+                    pr.clients.len()
+                );
+                self.draw_string(
+                    &dev_hdr,
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(dev_rc.left, dev_rc.top - 20.0, dev_rc.right, dev_rc.top - 2.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    false,
+                );
+                self.fill_round_rect(dev_rc, theme::RADIUS_SM, ColorToken::Canvas);
+                self.stroke_round_rect(dev_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+                if pr.clients.is_empty() {
+                    self.draw_string(
+                        crate::ui::i18n::t("phone_remote.no_devices"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        dev_rc,
+                        ColorToken::TextSecondary,
+                        true,
+                        false,
+                    );
+                } else {
+                    let row_h = 30.0f32;
+                    let max_rows = ((theme::height(dev_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                    for (i, c) in pr.clients.iter().take(max_rows).enumerate() {
+                        let ry = dev_rc.top + 4.0 + i as f32 * row_h;
+                        let block_rc = theme::rect(dev_rc.right - 76.0, ry + 2.0, dev_rc.right - 6.0, ry + row_h - 4.0);
+                        let kick_rc = theme::rect(block_rc.left - 82.0, ry + 2.0, block_rc.left - 6.0, ry + row_h - 4.0);
+                        let state_tag = if c.blocked {
+                            crate::ui::i18n::t("phone_remote.blocked_badge")
+                        } else if c.active_sse {
+                            crate::ui::i18n::t("phone_remote.active_badge")
+                        } else {
+                            ""
+                        };
+                        let title = if state_tag.is_empty() {
+                            format!("{} · {} ({})", c.device, c.browser, c.ip)
+                        } else {
+                            format!("{} · {} ({}) [{}]", c.device, c.browser, c.ip, state_tag)
+                        };
+                        self.draw_string(
+                            &title,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(dev_rc.left + 8.0, ry, kick_rc.left - 6.0, ry + row_h - 2.0),
+                            if c.blocked {
+                                ColorToken::Danger
+                            } else if c.active_sse {
+                                ColorToken::Success
+                            } else {
+                                ColorToken::TextPrimary
+                            },
+                            true,
+                            false,
+                        );
+                        let kick_hov = model.cursor_inside && theme::contains(kick_rc, model.cursor_x, model.cursor_y);
+                        self.fill_round_rect(kick_rc, 4.0, if kick_hov { ColorToken::SurfaceHover } else { ColorToken::Surface });
+                        self.stroke_round_rect(kick_rc, 4.0, if kick_hov { ColorToken::Accent } else { ColorToken::BorderControl }, 1.0);
+                        self.draw_string(
+                            crate::ui::i18n::t("phone_remote.disconnect"),
+                            FontRole::Micro,
+                            TextAlign::Center,
+                            kick_rc,
+                            ColorToken::TextPrimary,
+                            false,
+                            true,
+                        );
+                        let blk_hov = model.cursor_inside && theme::contains(block_rc, model.cursor_x, model.cursor_y);
+                        self.fill_round_rect(block_rc, 4.0, if blk_hov { ColorToken::SurfaceHover } else { ColorToken::Surface });
+                        self.stroke_round_rect(block_rc, 4.0, if blk_hov { ColorToken::Danger } else { ColorToken::BorderControl }, 1.0);
+                        self.draw_string(
+                            crate::ui::i18n::t(if c.blocked { "phone_remote.unblock" } else { "phone_remote.block" }),
+                            FontRole::Micro,
+                            TextAlign::Center,
+                            block_rc,
+                            if c.blocked { ColorToken::Accent } else { ColorToken::Danger },
+                            false,
+                            true,
+                        );
+                    }
+                }
+                // Footer: Close (Primary) + Stop Server (Secondary Danger) with hover lighting
+                let pri_hov = model.cursor_inside && theme::contains(primary_rc, model.cursor_x, model.cursor_y);
+                let sec_hov = model.cursor_inside && theme::contains(secondary_rc, model.cursor_x, model.cursor_y);
+                self.fill_round_rect(
+                    primary_rc,
+                    theme::RADIUS_SM,
+                    if pri_hov { ColorToken::AccentHover } else { ColorToken::Accent },
+                );
+                self.draw_string(
+                    crate::ui::i18n::t("job.close"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    false,
+                    false,
+                );
+                self.fill_round_rect(
+                    secondary_rc,
+                    theme::RADIUS_SM,
+                    if sec_hov { ColorToken::SurfaceHover } else { ColorToken::Surface },
+                );
+                self.stroke_round_rect(
+                    secondary_rc,
+                    theme::RADIUS_SM,
+                    if sec_hov { ColorToken::Danger } else { ColorToken::BorderControl },
+                    1.0,
+                );
+                self.draw_string(
+                    crate::ui::i18n::t("phone_remote.stop"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::Danger,
+                    false,
+                    false,
+                );
+            }
+            FluentModalKind::QuickFolders => {
+                let qf = &model.modal_quick_folders;
+                self.draw_string(
+                    crate::ui::i18n::tf("folders.quick.title"),
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 16.0, extra_rc.left - 8.0, card.top + 46.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // Top-right Clear Unpinned button
+                self.fill_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::tf("folders.btn.clear"),
+                    FontRole::Caption,
+                    TextAlign::Center,
+                    extra_rc,
+                    ColorToken::TextSecondary,
+                    false,
+                    true,
+                );
+                // Segmented tabs: Daily / Frequent vs Recent
+                for (tab_idx, key) in [(0u8, "folders.tab.daily"), (1u8, "folders.tab.recent")] {
+                    let trc = presets[tab_idx as usize];
+                    let active = qf.tab == tab_idx;
+                    self.fill_round_rect(
+                        trc,
+                        theme::RADIUS_SM,
+                        if active { ColorToken::AccentSubtle } else { ColorToken::Surface },
+                    );
+                    self.stroke_round_rect(
+                        trc,
+                        theme::RADIUS_SM,
+                        if active { ColorToken::Accent } else { ColorToken::BorderControl },
+                        1.0,
+                    );
+                    self.draw_string(
+                        crate::ui::i18n::tf(key),
+                        if active { FontRole::BodyStrong } else { FontRole::Body },
+                        TextAlign::Center,
+                        trc,
+                        if active { ColorToken::Accent } else { ColorToken::TextPrimary },
+                        false,
+                        true,
+                    );
+                }
+                // List box
+                let list_rc = presets[2];
+                self.fill_round_rect(list_rc, theme::RADIUS_SM, ColorToken::Canvas);
+                self.stroke_round_rect(list_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+                if qf.entries.is_empty() {
+                    self.draw_string(
+                        crate::ui::i18n::tf("folders.empty"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        theme::inset(list_rc, 16.0),
+                        ColorToken::TextSecondary,
+                        false,
+                        false,
+                    );
+                } else {
+                    let row_h = 36.0f32;
+                    let max_rows = (((list_rc.bottom - list_rc.top - 8.0) / row_h).floor() as usize).max(1);
+                    for (i, entry) in qf.entries.iter().take(max_rows).enumerate() {
+                        let ry = list_rc.top + 4.0 + i as f32 * row_h;
+                        let rrc = theme::rect(list_rc.left + 4.0, ry, list_rc.right - 4.0, ry + row_h - 4.0);
+                        let is_sel = qf.selected == Some(i);
+                        if is_sel {
+                            self.fill_round_rect(rrc, theme::RADIUS_SM, ColorToken::AccentSubtle);
+                            self.stroke_round_rect(rrc, theme::RADIUS_SM, ColorToken::Accent, 1.0);
+                        }
+                        // Pin star button on right
+                        let pin_rc = theme::rect(rrc.right - 34.0, rrc.top + 2.0, rrc.right - 4.0, rrc.bottom - 2.0);
+                        self.draw_string(
+                            if entry.pinned { "\u{2605}" } else { "\u{2606}" },
+                            FontRole::BodyStrong,
+                            TextAlign::Center,
+                            pin_rc,
+                            if entry.pinned { ColorToken::Accent } else { ColorToken::TextSecondary },
+                            false,
+                            false,
+                        );
+                        // Usage count badge
+                        let badge_rc = theme::rect(pin_rc.left - 44.0, rrc.top + 5.0, pin_rc.left - 4.0, rrc.bottom - 5.0);
+                        self.fill_round_rect(badge_rc, theme::RADIUS_SM, ColorToken::Surface);
+                        let count_txt = format!("x{}", entry.use_count);
+                        self.draw_string(
+                            &count_txt,
+                            FontRole::Caption,
+                            TextAlign::Center,
+                            badge_rc,
+                            ColorToken::TextSecondary,
+                            true,
+                            false,
+                        );
+                        // Folder path
+                        self.draw_string(
+                            &entry.path,
+                            FontRole::Body,
+                            TextAlign::Leading,
+                            theme::rect(rrc.left + 10.0, rrc.top, badge_rc.left - 8.0, rrc.bottom),
+                            ColorToken::TextPrimary,
+                            true,
+                            true,
+                        );
+                    }
+                }
+                // Footer: Primary = Set as Destination, Secondary = Open in Browser
+                let has_sel = qf.selected.and_then(|i| qf.entries.get(i)).is_some();
+                self.fill_round_rect(
+                    primary_rc,
+                    theme::RADIUS_SM,
+                    if has_sel { ColorToken::Accent } else { ColorToken::Surface },
+                );
+                if !has_sel {
+                    self.stroke_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+                }
+                self.draw_string(
+                    crate::ui::i18n::tf("folders.btn.set_dest"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    if has_sel { ColorToken::TextOnAccent } else { ColorToken::TextDisabled },
+                    false,
+                    true,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    crate::ui::i18n::tf("folders.btn.open"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    if has_sel { ColorToken::TextPrimary } else { ColorToken::TextDisabled },
+                    false,
+                    true,
+                );
+            }
+            FluentModalKind::QuickMount => {
+                let qm = &model.modal_quick_mount;
+                self.draw_string(
+                    crate::ui::i18n::t("mount.dialog.title"),
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 16.0, extra_rc.left - 10.0, card.top + 44.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                // "Manage Sites ->" link button in header
+                self.fill_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(extra_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    &format!("{} →", crate::ui::i18n::t("mount.manage")),
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    extra_rc,
+                    ColorToken::Accent,
+                    true,
+                    true,
+                );
+                // 1. Quick-Connect URL bar
+                self.draw_string(
+                    "URL (smb://  ftps://  sftp://  webdav://  nfs://  \\\\server\\share)",
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(presets[0].left, presets[0].top - 18.0, presets[0].right, presets[0].top - 1.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(presets[0], theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(
+                    presets[0],
+                    theme::RADIUS_SM,
+                    if qm.active_field == 0 { ColorToken::Accent } else { ColorToken::BorderControl },
+                    if qm.active_field == 0 { 1.5 } else { 1.0 },
+                );
+                let url_disp = if qm.url.is_empty() && qm.active_field != 0 {
+                    "\\\\192.168.1.10\\share  /  ftps://host:21".to_owned()
+                } else if qm.active_field == 0 {
+                    format!("{}|", qm.url)
+                } else {
+                    qm.url.clone()
+                };
+                self.draw_string(
+                    &url_disp,
+                    FontRole::Body,
+                    TextAlign::Leading,
+                    theme::rect(presets[0].left + 10.0, presets[0].top, presets[0].right - 10.0, presets[0].bottom),
+                    if qm.url.is_empty() && qm.active_field != 0 { ColorToken::TextSecondary } else { ColorToken::TextPrimary },
+                    true,
+                    true,
+                );
+                // 2. Compact 4-field Quick Form: Protocol | Host | Username | Password
+                self.draw_string(
+                    crate::ui::i18n::t("ftp.label.protocol"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(presets[1].left, presets[1].top - 18.0, presets[1].right, presets[1].top - 1.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(presets[1], theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(presets[1], theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    &format!("{}  ▾", qm.protocol_label),
+                    FontRole::Body,
+                    TextAlign::Leading,
+                    theme::rect(presets[1].left + 10.0, presets[1].top, presets[1].right - 10.0, presets[1].bottom),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                for (fidx, rc, lbl, val) in [
+                    (1usize, presets[2], crate::ui::i18n::t("ftp.host"), qm.host.as_str()),
+                    (2usize, presets[3], crate::ui::i18n::t("ftp.user"), qm.username.as_str()),
+                    (3usize, presets[4], crate::ui::i18n::t("ftp.password"), qm.password_masked.as_str()),
+                ] {
+                    self.draw_string(
+                        lbl,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(rc.left, rc.top - 18.0, rc.right, rc.top - 1.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        true,
+                    );
+                    self.fill_round_rect(rc, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                    self.stroke_round_rect(
+                        rc,
+                        theme::RADIUS_SM,
+                        if qm.active_field == fidx { ColorToken::Accent } else { ColorToken::BorderControl },
+                        if qm.active_field == fidx { 1.5 } else { 1.0 },
+                    );
+                    let disp = if qm.active_field == fidx {
+                        format!("{val}|")
+                    } else {
+                        val.to_owned()
+                    };
+                    self.draw_string(
+                        &disp,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(rc.left + 10.0, rc.top, rc.right - 10.0, rc.bottom),
+                        ColorToken::TextPrimary,
+                        true,
+                        true,
+                    );
+                }
+                // 3. Saved / Mounted Sites one-click chips
+                self.draw_string(
+                    tf("mount.saved_list_label"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(presets[5].left, presets[5].top - 18.0, presets[5].right, presets[5].top - 1.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.fill_round_rect(presets[5], theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                self.stroke_round_rect(presets[5], theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                if qm.saved_mounts.is_empty() {
+                    self.draw_string(
+                        tf("mount.saved_list_empty"),
+                        FontRole::Caption,
+                        TextAlign::Center,
+                        presets[5],
+                        ColorToken::TextSecondary,
+                        true,
+                        true,
+                    );
+                } else {
+                    let row_h = 30.0f32;
+                    let max_rows = ((theme::height(presets[5]) - 8.0) / row_h).floor().max(1.0) as usize;
+                    for (i, (name, proto, ep)) in qm.saved_mounts.iter().take(max_rows).enumerate() {
+                        let ry = presets[5].top + 4.0 + i as f32 * row_h;
+                        let r = theme::rect(presets[5].left + 6.0, ry, presets[5].right - 6.0, ry + row_h - 2.0);
+                        self.fill_round_rect(r, theme::RADIUS_SM, ColorToken::Surface);
+                        self.stroke_round_rect(r, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+                        self.draw_string(
+                            proto,
+                            FontRole::Micro,
+                            TextAlign::Leading,
+                            theme::rect(r.left + 8.0, r.top, r.left + 58.0, r.bottom),
+                            ColorToken::Accent,
+                            true,
+                            true,
+                        );
+                        self.draw_string(
+                            name,
+                            FontRole::BodyStrong,
+                            TextAlign::Leading,
+                            theme::rect(r.left + 62.0, r.top, r.left + 190.0, r.bottom),
+                            ColorToken::TextPrimary,
+                            true,
+                            true,
+                        );
+                        self.draw_string(
+                            ep,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(r.left + 196.0, r.top, r.right - 8.0, r.bottom),
+                            ColorToken::TextSecondary,
+                            true,
+                            true,
+                        );
+                    }
+                }
+                if !qm.error.is_empty() {
+                    self.draw_string(
+                        &qm.error,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, presets[5].bottom + 2.0, card.right - pad, footer_top - 2.0),
+                        ColorToken::Danger,
+                        true,
+                        true,
+                    );
+                }
+                self.fill_round_rect(primary_rc, theme::RADIUS_SM, ColorToken::Accent);
+                self.draw_string(
+                    crate::ui::i18n::t("mount.dialog.connect"),
+                    FontRole::BodyStrong,
+                    TextAlign::Center,
+                    primary_rc,
+                    ColorToken::TextOnAccent,
+                    false,
+                    false,
+                );
+                self.fill_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::Surface);
+                self.stroke_round_rect(secondary_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                self.draw_string(
+                    tf("picker.cancel"),
+                    FontRole::Body,
+                    TextAlign::Center,
+                    secondary_rc,
+                    ColorToken::TextPrimary,
+                    false,
+                    false,
+                );
+            }
             FluentModalKind::None => {}
         }
 
@@ -14451,6 +17144,7 @@ impl Renderer {
                     _ => Some(primary_rc),
                 },
                 FluentModalKind::About => Some(secondary_rc),
+                FluentModalKind::DirectCodeShow => Some(if model.modal_focused_btn == 0 { primary_rc } else { secondary_rc }),
                 FluentModalKind::ShareCodeShow | FluentModalKind::LanIncomingOffer => {
                     match model.modal_focused_btn {
                         0 => Some(primary_rc),
@@ -14461,7 +17155,13 @@ impl Renderer {
                 }
                 FluentModalKind::ShareCodeEnter
                 | FluentModalKind::ShareCodeDetected
-                | FluentModalKind::ConfirmTransfer => {
+                | FluentModalKind::ConfirmTransfer
+                | FluentModalKind::ListEditor
+                | FluentModalKind::SmbSharePicker
+                | FluentModalKind::JobManager
+                | FluentModalKind::QuickMount
+                | FluentModalKind::PhoneWebRemote
+                | FluentModalKind::QuickFolders => {
                     match model.modal_focused_btn {
                         0 => Some(primary_rc),
                         _ => Some(secondary_rc),
@@ -14745,10 +17445,17 @@ impl Renderer {
             FitMode::Wrap,
         );
 
-        // 5. Pagination dots (6 steps)
+        // 5. Pagination dots (6 steps, hover-responsive)
         for (i, dot_rc) in dots.iter().enumerate() {
             let active = i == step;
-            let r = if active { 4.5 } else { 3.0 };
+            let dot_hov = model.onboarding_hover == 10 + i as u8;
+            let r = if active {
+                4.5
+            } else if dot_hov {
+                4.2
+            } else {
+                3.0
+            };
             let cx = (dot_rc.left + dot_rc.right) * 0.5;
             let cy = (dot_rc.top + dot_rc.bottom) * 0.5;
             self.fill_round_rect(
@@ -14756,26 +17463,72 @@ impl Renderer {
                 r,
                 if active {
                     ColorToken::Accent
+                } else if dot_hov {
+                    ColorToken::AccentHover
                 } else {
                     ColorToken::BorderControl
                 },
             );
         }
 
-        // 6. Action buttons: Skip, Back (if step > 0), Next / Get Started
-        self.fill_round_rect(skip_rc, theme::RADIUS_SM, ColorToken::Surface);
+        // 6. Action buttons: Skip, Back (if step > 0), Next / Get Started (with clear hover/press lighting)
+        let skip_hov = model.onboarding_hover == 1;
+        let skip_press = model.onboarding_pressed == 1;
+        self.fill_round_rect(
+            skip_rc,
+            theme::RADIUS_SM,
+            if skip_press {
+                ColorToken::SurfaceRaised
+            } else if skip_hov {
+                ColorToken::SurfaceHover
+            } else {
+                ColorToken::Surface
+            },
+        );
+        if skip_hov || skip_press {
+            self.stroke_round_rect(skip_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+            self.draw_fluent_reveal_glow(skip_rc, theme::RADIUS_SM, model, 0.16);
+        }
         self.draw_string(
             crate::ui::i18n::tf("guide.skip"),
             FontRole::Body,
             TextAlign::Center,
             skip_rc,
-            ColorToken::TextSecondary,
+            if skip_hov {
+                ColorToken::TextPrimary
+            } else {
+                ColorToken::TextSecondary
+            },
             false,
             false,
         );
         if step > 0 {
-            self.fill_round_rect(prev_rc, theme::RADIUS_SM, ColorToken::Surface);
-            self.stroke_round_rect(prev_rc, theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+            let prev_hov = model.onboarding_hover == 2;
+            let prev_press = model.onboarding_pressed == 2;
+            self.fill_round_rect(
+                prev_rc,
+                theme::RADIUS_SM,
+                if prev_press {
+                    ColorToken::SurfaceRaised
+                } else if prev_hov {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::Surface
+                },
+            );
+            self.stroke_round_rect(
+                prev_rc,
+                theme::RADIUS_SM,
+                if prev_hov {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::BorderControl
+                },
+                if prev_hov { 1.4 } else { 1.0 },
+            );
+            if prev_hov {
+                self.draw_fluent_reveal_glow(prev_rc, theme::RADIUS_SM, model, 0.16);
+            }
             self.draw_string(
                 crate::ui::i18n::tf("guide.prev"),
                 FontRole::Body,
@@ -14786,7 +17539,23 @@ impl Renderer {
                 false,
             );
         }
-        self.fill_round_rect(next_rc, theme::RADIUS_SM, ColorToken::Accent);
+        let next_hov = model.onboarding_hover == 3;
+        let next_press = model.onboarding_pressed == 3;
+        self.fill_round_rect(
+            next_rc,
+            theme::RADIUS_SM,
+            if next_press {
+                ColorToken::AccentPressed
+            } else if next_hov {
+                ColorToken::AccentHover
+            } else {
+                ColorToken::Accent
+            },
+        );
+        if next_hov {
+            self.stroke_round_rect(next_rc, theme::RADIUS_SM, ColorToken::TextOnAccent, 1.0);
+            self.draw_fluent_reveal_glow(next_rc, theme::RADIUS_SM, model, 0.22);
+        }
         self.draw_string(
             crate::ui::i18n::tf(if step >= 5 { "guide.done" } else { "guide.next" }),
             FontRole::BodyStrong,
@@ -15210,7 +17979,7 @@ impl Renderer {
         let lines = [
             format!(
                 "DEV HUD · SuperCopy v{} ({}) · {}  [drag]",
-                env!("CARGO_PKG_VERSION"),
+                env!("SUPERCOPY_VERSION"),
                 edition,
                 std::env::consts::ARCH
             ),
@@ -15260,6 +18029,10 @@ impl Renderer {
         let sheet = layout.composer_sheet;
         if theme::is_empty(sheet) {
             return;
+        }
+        // Dim the full underlying client (including footer) so background controls never distract.
+        if let (Some(target), Some(scrim)) = (self.target.as_ref(), self.overlay_brush(0x000000, 0.48)) {
+            unsafe { target.FillRectangle(&layout.client, &scrim) };
         }
         self.fill_round_rect(sheet, theme::RADIUS_LG, ColorToken::Surface);
         self.stroke_round_rect(
@@ -15330,7 +18103,6 @@ impl Renderer {
         if theme::is_empty(strip) {
             return;
         }
-        self.fill_rect(strip, ColorToken::Surface);
         self.fill_rect(
             theme::rect(
                 strip.left,
@@ -16992,11 +19764,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_accent_color_updates_both_palettes_and_marks_brushes_dirty() {
+        let mut renderer = Renderer::new();
+        renderer.set_accent_color("#EC4899");
+        assert!(!renderer.brushes_ready);
+        let light_acc = renderer.palette_colors[0].colors[theme::token_index(ColorToken::Accent)].rgb;
+        let dark_acc = renderer.palette_colors[1].colors[theme::token_index(ColorToken::Accent)].rgb;
+        assert_eq!(light_acc, 0xEC4899);
+        assert_ne!(dark_acc, theme::make_dark_palette().colors[theme::token_index(ColorToken::Accent)].rgb);
+    }
+
     struct EmptyRows;
 
     impl RowSource for EmptyRows {
         fn get_row(&self, _index: usize, out: &mut RowView) {
             *out = RowView::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_pairing_layout_tests {
+    use super::*;
+
+    #[test]
+    fn direct_pairing_uses_full_width_and_compact_height() {
+        let client = theme::rect(0.0, 0.0, 960.0, 680.0);
+        let direct = FluentModalKind::DirectCodeShow;
+        let (card, primary, _, _, presets) = Renderer::fluent_modal_rects(client, direct);
+        let code = Renderer::pairing_code_box_rect(client, direct);
+        assert_eq!(card.right - code.right, 24.0);
+        assert!(code.bottom < primary.top);
+        assert!(presets.iter().all(|rect| theme::is_empty(*rect)));
+        let (wan, _, _, _, _) = Renderer::fluent_modal_rects(client, FluentModalKind::ShareCodeShow);
+        assert!(theme::height(card) < theme::height(wan));
     }
 }

@@ -5,6 +5,7 @@
 //! directly (DESIGN.md sections 6/14, AGENTS.md invariant 4).
 
 mod state_machine;
+mod activity;
 mod render_bridge;
 
 use std::collections::{HashMap, HashSet};
@@ -70,6 +71,7 @@ use state_machine::{advance_transfer_anim, EntryCounters};
 // Constants (port of the C++ anonymous namespace and the menu ids)
 // ---------------------------------------------------------------------------------------------
 
+const MSG_HISTORY_CONSENT: u32 = WM_APP + 72;
 const MSG_PROGRESS: u32 = WM_APP + 1;
 const MSG_ITEM: u32 = WM_APP + 2;
 const MSG_STATE: u32 = WM_APP + 3;
@@ -103,6 +105,7 @@ const COPYDATA_ENQUEUE_BATCH: usize = 0x5343_4551;
 
 #[derive(Clone, Debug)]
 struct PendingTransferBatch {
+    browser_sources: Vec<ScanEntry>,
     id: u64,
     sources: Vec<String>,
     destination: String,
@@ -244,6 +247,7 @@ const MENU_HELP_LICENSE: u32 = 40203;
 const MENU_BROWSER_ADD_TRANSFER: u32 = 40720;
 const MENU_BROWSER_OPEN: u32 = 40735;
 const MENU_BROWSER_OPEN_EXPLORER: u32 = 40736;
+const MENU_BROWSER_SEND_PEER: u32 = 40737;
 const MENU_HISTORY_REVEAL: u32 = 40740;
 const MENU_HISTORY_COPY_SRC: u32 = 40741;
 const MENU_HISTORY_CLEAR: u32 = 40743;
@@ -284,6 +288,8 @@ const STEPPER_REPEAT_TIMER_ID: usize = 3;
 /// both done.
 const STARTUP_TIMER_ID: usize = 4;
 const CONSOLE_POLL_TIMER_ID: usize = 5;
+const LAN_REFRESH_TIMER_ID: usize = 6;
+const LAN_REFRESH_ANIMATION: Duration = Duration::from_secs(10);
 /// How long the startup layer stays at minimum, so a cold start does not flash.
 const STARTUP_MIN_MILLIS: u64 = 700;
 /// Capacity of the Tab order (the Fluent shell never has more than this many focus stops).
@@ -314,7 +320,6 @@ const SITE_PASS_EDIT_ID: i32 = 1014;
 const SITE_PATH_EDIT_ID: i32 = 1015;
 const SITE_TIMEOUT_EDIT_ID: i32 = 1016;
 const SITE_KEEPALIVE_EDIT_ID: i32 = 1017;
-const LAN_MANUAL_IP_EDIT_ID: i32 = 1018;
 const EM_SETPASSWORDCHAR_MSG: u32 = 0x00CC;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const VK_F2_VALUE: u32 = 0x71;
@@ -371,6 +376,7 @@ struct PendingItemState {
 
 #[derive(Default)]
 struct SnapshotState {
+    history_reply: Option<(u64, std::sync::mpsc::Sender<bool>)>,
     pending_progress: CopyProgress,
     has_pending_progress: bool,
     pending_progress_generation: u64,
@@ -859,6 +865,8 @@ struct RemoteSiteWorkspaceState {
     smb_scanning: bool,
     smb_hosts: Vec<crate::platform::smb_discovery::SmbHost>,
     smb_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Index (`0..8`) of the Site Manager input whose native `EDIT` HWND is actively shown/focused.
+    focused_field: Option<u8>,
 }
 
 impl RemoteSiteWorkspaceState {
@@ -886,6 +894,7 @@ impl RemoteSiteWorkspaceState {
             smb_scanning: false,
             smb_hosts: Vec::new(),
             smb_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            focused_field: None,
         }
     }
 
@@ -924,8 +933,13 @@ struct WanSessionStartResult {
 }
 
 struct LanWorkspaceState {
+    refresh_started: Option<Instant>,
+    direct: Option<crate::p2p::Controller>,
+    direct_badge: String,
+    direct_ble: String,
+    activity: [activity::Activity; 2],
+    activity_dir: usize,
     service: Option<crate::net_transfer::engine::LanTransferService>,
-    manual_ip_edit: HWND,
     local_ips: Vec<std::net::Ipv4Addr>,
     active_port: u16,
     firewall: crate::net_transfer::firewall::FirewallStatus,
@@ -977,6 +991,8 @@ struct LanWorkspaceState {
     received_items: Vec<std::path::PathBuf>,
     /// Sender-driven active session transport mode (temporary override; never overwrites saved default).
     session_transport_mode: Option<String>,
+    /// True once the live LAN or WAN session confirmed full-duplex bidirectional send-back.
+    duplex_negotiated: bool,
     /// Active WAN relay mode / Cloudflare fallback warning banner text.
     relay_warning_text: String,
     /// Deferred payload for the P2P received-files dialog
@@ -985,13 +1001,22 @@ struct LanWorkspaceState {
     pending_received_dialog: Option<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)>,
     /// Re-entrancy guard preventing stacked P2P received-files modals.
     received_dialog_open: bool,
+    /// Live preview of files the connected peer has staged in its queue: `(name, size_text, is_dir)`.
+    peer_staged_files: Vec<(String, String, bool)>,
+    /// Files received during the current P2P session: `(name, size_text, is_dir)`.
+    recent_received_files: Vec<(String, String, bool)>,
 }
 
 impl LanWorkspaceState {
     fn new() -> Self {
         Self {
+            refresh_started: None,
+            direct: None,
+            direct_badge: String::new(),
+            direct_ble: String::new(),
+            activity: Default::default(),
+            activity_dir: 0,
             service: None,
-            manual_ip_edit: HWND(std::ptr::null_mut()),
             local_ips: Vec::new(),
             active_port: crate::net_transfer::discovery::DEFAULT_LAN_PORT,
             firewall: crate::net_transfer::firewall::FirewallStatus {
@@ -1032,13 +1057,17 @@ impl LanWorkspaceState {
             p2p_incoming: false,
             received_items: Vec::new(),
             session_transport_mode: None,
+            duplex_negotiated: false,
             relay_warning_text: String::new(),
             pending_received_dialog: None,
             received_dialog_open: false,
+            peer_staged_files: Vec::new(),
+            recent_received_files: Vec::new(),
         }
     }
 
     fn reset_stopped(&mut self, status_text: String) {
+        self.activity = Default::default();
         self.transfer_active = false;
         self.p2p_live = false;
         self.transfer_progress01 = 0.0;
@@ -1049,10 +1078,13 @@ impl LanWorkspaceState {
         self.p2p_current_item.clear();
         self.p2p_peer_name.clear();
         self.session_transport_mode = None;
+        self.duplex_negotiated = false;
         self.relay_warning_text.clear();
         self.phase = crate::ui::renderer::P2pPhase::Idle;
         self.transfer_status_text = status_text;
         self.received_items.clear();
+        self.peer_staged_files.clear();
+        self.recent_received_files.clear();
         // A cancelled/stopped session must never pop a stale received-files summary later.
         self.pending_received_dialog = None;
     }
@@ -1110,6 +1142,7 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
     use crate::net_transfer::share_code::{ShareCodeEvent as Ev, ShareFailureKind};
     use crate::ui::i18n::t;
     match event {
+        Ev::DuplexProgress(p) => activity::label(p).to_string(),
         Ev::Connecting { attempt, .. } => {
             fill_template(t("share.status.connecting"), &[attempt.to_string()])
         }
@@ -1204,6 +1237,10 @@ fn share_event_text(event: &crate::net_transfer::share_code::ShareCodeEvent) -> 
             ),
         },
         Ev::SenderWaitingForFiles => t("share.status.sender_waiting_files").to_string(),
+        Ev::PeerStagedFiles { files } => fill_template(
+            t("lan.recv.peer_staged"),
+            &[files.len().to_string()],
+        ),
         Ev::SenderMapping {
             mapped,
             verified,
@@ -1457,6 +1494,12 @@ pub struct MainWindow {
     onboarding_step: usize,
     onboarding_spotlight: D2D_RECT_F,
     onboarding_pulse_phase: f32,
+    onboarding_hover: u8,
+    onboarding_pressed: u8,
+    live_girl_phase: f32,
+    live_girl_nx: f32,
+    live_girl_ny: f32,
+    live_girl_transfer_t: f32,
     sidebar_devices_scroll: usize,
     modal_kind: crate::ui::renderer::FluentModalKind,
     modal_hidden_children: Vec<HWND>,
@@ -1472,6 +1515,7 @@ pub struct MainWindow {
     modal_share_url: String,
     /// `true` when the URL only works from the same LAN/VPN (shown as an honest caption).
     modal_share_url_private: bool,
+    modal_share_url_copied: bool,
     modal_share_skip_cache: bool,
     modal_share_clipboard_sync: bool,
     clipboard_listener_active: bool,
@@ -1489,6 +1533,15 @@ pub struct MainWindow {
     modal_about_specs: Vec<(String, String)>,
     modal_about_copied: bool,
     modal_confirm_prompt: String,
+    modal_list_editor: crate::ui::renderer::ModalListEditorView,
+    modal_smb_picker: crate::ui::renderer::ModalSmbPickerView,
+    modal_job_manager: crate::ui::renderer::ModalJobManagerView,
+    modal_job_mode_idx: usize,
+    modal_quick_mount: crate::ui::renderer::ModalQuickMountView,
+    modal_qm_protocol_idx: usize,
+    modal_qm_password: String,
+    modal_phone_remote: crate::ui::renderer::ModalPhoneRemoteView,
+    modal_quick_folders: crate::ui::renderer::ModalQuickFoldersView,
     pending_confirm_kind: Option<JobKind>,
     confirmed_in_app: bool,
     active_graph_expanded: bool,
@@ -1746,6 +1799,12 @@ impl MainWindow {
             onboarding_step: 0,
             onboarding_spotlight: theme::EMPTY_RECT,
             onboarding_pulse_phase: 0.0,
+            onboarding_hover: 0,
+            onboarding_pressed: 0,
+            live_girl_phase: 0.0,
+            live_girl_nx: 0.0,
+            live_girl_ny: 0.0,
+            live_girl_transfer_t: 0.0,
             sidebar_devices_scroll: 0,
             modal_kind: crate::ui::renderer::FluentModalKind::None,
             modal_hidden_children: Vec::new(),
@@ -1758,6 +1817,7 @@ impl MainWindow {
             modal_share_qr: None,
             modal_share_url: String::new(),
             modal_share_url_private: false,
+            modal_share_url_copied: false,
             modal_share_skip_cache: false,
             modal_share_clipboard_sync: false,
             clipboard_listener_active: false,
@@ -1771,6 +1831,15 @@ impl MainWindow {
             modal_about_specs: Vec::new(),
             modal_about_copied: false,
             modal_confirm_prompt: String::new(),
+            modal_list_editor: crate::ui::renderer::ModalListEditorView::default(),
+            modal_smb_picker: crate::ui::renderer::ModalSmbPickerView::default(),
+            modal_job_manager: crate::ui::renderer::ModalJobManagerView::default(),
+            modal_job_mode_idx: 0,
+            modal_quick_mount: crate::ui::renderer::ModalQuickMountView::default(),
+            modal_qm_protocol_idx: 0,
+            modal_qm_password: String::new(),
+            modal_phone_remote: crate::ui::renderer::ModalPhoneRemoteView::default(),
+            modal_quick_folders: crate::ui::renderer::ModalQuickFoldersView::default(),
             pending_confirm_kind: None,
             confirmed_in_app: false,
             active_graph_expanded: false,
@@ -1942,10 +2011,32 @@ impl MainWindow {
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         size_window_to_client_dip(hwnd, self.dpi, 800.0, 540.0, true);
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         // SAFETY: the window is live; showing and updating it performs the first paint.
         unsafe {
             let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(show_command));
@@ -2061,12 +2152,15 @@ impl MainWindow {
             }
             if let Some(paths) = send_back {
                 if !paths.is_empty() {
-                    // Two-way transfer: host the received files again from this side and copy the
-                    // new code, so the peer can connect back and pull them.
-                    (*window).lan_ws.queued_paths = paths;
+                    (*window).lan_ws.queued_paths = paths.clone();
                     (*window).lan_ws.queued_excluded.clear();
                     (*window).navigate_to(TAB_LAN_TRANSFER);
-                    (*window).start_wan_share_code_modal();
+                    // Reuse the already-connected full-duplex stream (LAN or WAN) first so
+                    // "Send back" never opens a new share code / connection unnecessarily!
+                    // Only fall back to starting a new WAN Share Code when no live duplex stream exists.
+                    if !(*window).dispatch_live_p2p_paths(paths) {
+                        (*window).start_wan_share_code_modal();
+                    }
                 }
             }
             (*window).invalidate();
@@ -2113,6 +2207,7 @@ impl MainWindow {
         ws.transfer_speed_text.clear();
         ws.transfer_eta_text.clear();
         ws.session_transport_mode = None;
+        ws.duplex_negotiated = false;
         // Never downgrade a finished/failed transfer card: the user still needs the result.
         if !matches!(
             ws.phase,
@@ -3251,6 +3346,16 @@ impl MainWindow {
         match message {
             WM_NCCALCSIZE => self.on_nc_calc_size(wparam, lparam),
             WM_NCHITTEST => self.on_nc_hit_test(lparam),
+            // Prevent Win32/DWM from painting classic caption buttons (`_`, `□`, `×`) into the
+            // extended glass non-client layer where they would bleed through Acrylic/Mica.
+            0x0085 /* WM_NCPAINT */ => LRESULT(0),
+            0x0086 /* WM_NCACTIVATE */ => {
+                if !self.is_minimized() {
+                    self.invalidate();
+                    return LRESULT(1);
+                }
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
             WM_CREATE => LRESULT(if self.on_create() { 0 } else { -1 }),
             WM_GETOBJECT => {
                 // Custom-rendered content has no child HWNDs: expose an in-process IAccessible
@@ -3300,7 +3405,32 @@ impl MainWindow {
                 self.on_paint();
                 LRESULT(0)
             }
-            WM_ERASEBKGND => LRESULT(1),
+            WM_ERASEBKGND => {
+                // Under DirectComposition (`topmost = false`), hiding a native WS_CHILD EDIT
+                // leaves its last painted pixels frozen in the parent HWND's GDI redirection
+                // bitmap unless WM_ERASEBKGND clears the invalidated region to 0x00000000
+                // (BLACKNESS = fully transparent to DWM). WS_CLIPCHILDREN keeps live EDITs
+                // flicker-free.
+                if self.renderer.uses_composition_alpha() {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    if !hdc.is_invalid() {
+                        let mut rc = RECT::default();
+                        unsafe {
+                            if GetClientRect(hwnd, &mut rc).is_ok() {
+                                let _ = windows::Win32::Graphics::Gdi::PatBlt(
+                                    hdc,
+                                    rc.left,
+                                    rc.top,
+                                    rc.right - rc.left,
+                                    rc.bottom - rc.top,
+                                    windows::Win32::Graphics::Gdi::BLACKNESS,
+                                );
+                            }
+                        }
+                    }
+                }
+                LRESULT(1)
+            }
             WM_SIZE => {
                 self.on_size(
                     loword(lparam.0 as usize) as i32,
@@ -3429,13 +3559,16 @@ impl MainWindow {
                     && (self.d2d_settings.active_scrub.is_some()
                         || self.d2d_settings.active_slider.is_some()
                         || self.d2d_settings.scrollbar_dragging
+                        || self.d2d_settings.dd_scroll_dragging
                         || self.d2d_settings.pressed_id.is_some())
                 {
                     let was_slider = self.d2d_settings.active_slider.is_some();
+                    // Call on_mouse_up BEFORE ReleaseCapture so WM_CAPTURECHANGED does not
+                    // clear active_scrub / active_slider before commit!
+                    let action = self.d2d_settings.on_mouse_up(&mut self.settings);
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    let action = self.d2d_settings.on_mouse_up(&mut self.settings);
                     if was_slider {
                         let _ = self.settings.save();
                     }
@@ -3471,6 +3604,7 @@ impl MainWindow {
                 self.d2d_settings.active_scrub = None;
                 self.d2d_settings.active_slider = None;
                 self.d2d_settings.scrollbar_dragging = false;
+                self.d2d_settings.dd_scroll_dragging = false;
                 self.d2d_settings.pressed_id = None;
                 if self.pressed != UiHit::None {
                     self.pressed = UiHit::None;
@@ -3699,48 +3833,40 @@ impl MainWindow {
                     if self.high_contrast {
                         SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
                         SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                    } else if dark {
-                        SetTextColor(
-                            dc,
-                            to_color_ref(if disabled {
-                                theme::dark::K_TEXT_SECONDARY
-                            } else {
-                                theme::dark::K_TEXT_PRIMARY
-                            }),
-                        );
-                        SetBkColor(
-                            dc,
-                            to_color_ref(if is_sunken {
-                                theme::dark::K_SURFACE_SUNKEN
-                            } else {
-                                theme::dark::K_SURFACE
-                            }),
-                        );
                     } else {
-                        SetTextColor(
-                            dc,
-                            to_color_ref(if disabled {
-                                theme::K_TEXT_SECONDARY
-                            } else {
-                                theme::K_TEXT_PRIMARY
-                            }),
-                        );
-                        SetBkColor(
-                            dc,
-                            to_color_ref(if is_sunken {
-                                theme::K_SURFACE_SUNKEN
-                            } else {
-                                theme::K_SURFACE
-                            }),
-                        );
+                        let bg_tok = if is_sunken {
+                            theme::ColorToken::SurfaceSunken
+                        } else {
+                            theme::ColorToken::Surface
+                        };
+                        let bg_col = self.renderer.resolved_color_for(dark, bg_tok);
+                        let (pri_rgb, sec_rgb) = theme::best_text_pair_on(bg_col.rgb);
+                        let txt_col = if disabled {
+                            theme::Color::new(sec_rgb, 1.0)
+                        } else {
+                            theme::Color::new(pri_rgb, 1.0)
+                        };
+                        SetTextColor(dc, to_color_ref(txt_col));
+                        SetBkColor(dc, to_color_ref(bg_col));
                     }
                 }
-                let brush = if is_sunken && !self.sunken_edit_brush.is_invalid() {
-                    self.sunken_edit_brush
-                } else {
-                    self.edit_brush
-                };
+                let brush = if is_sunken { self.sunken_edit_brush } else { self.edit_brush };
                 LRESULT(brush.0 as isize)
+            }
+            MSG_HISTORY_CONSENT => {
+                let pending = self.snapshot.lock().history_reply.take();
+                if let Some((generation, reply)) = pending {
+                    if generation == self.snapshot.run_generation.load(Ordering::Acquire) && self.running && !self.cancel_pending {
+                        use crate::ui::{fluent_dialog, i18n::t};
+                        let spec = fluent_dialog::FluentDialogSpec::new(t("history.os.title"), t("history.os.unavailable"))
+                            .button(t("settings.btn.cancel"), false)
+                            .button(t("history.os.local"), true);
+                        if self.settings.play_sounds { fluent_dialog::play_warning_sound(); }
+                        let yes = fluent_dialog::show_fluent_message(self.hwnd, &spec, self.is_dark(), self.dpi) == Some(1);
+                        let _ = reply.send(yes);
+                    }
+                }
+                LRESULT(0)
             }
             MSG_PROGRESS => {
                 self.on_snapshot_progress();
@@ -4018,6 +4144,16 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_TIMER => {
+                if wparam.0 == LAN_REFRESH_TIMER_ID {
+                    if self.lan_ws.refresh_started.is_some_and(|start| start.elapsed() >= LAN_REFRESH_ANIMATION)
+                        || self.fluent_sidebar_tab != TAB_LAN_TRANSFER || self.reduced_motion
+                    {
+                        self.lan_ws.refresh_started = None;
+                        unsafe { let _ = KillTimer(hwnd, LAN_REFRESH_TIMER_ID); }
+                    }
+                    self.invalidate();
+                    return LRESULT(0);
+                }
                 if wparam.0 == SNAPSHOT_RETRY_TIMER_ID {
                     self.on_snapshot_retry_timer();
                     return LRESULT(0);
@@ -4363,6 +4499,7 @@ impl MainWindow {
     }
 
     fn on_destroy(&mut self) {
+        self.lan_ws.direct = None;
         // Abort any pending worker-thread host-key prompt before the engine shutdown waits.
         crate::ui::host_key::clear_main_window();
         self.hide_tooltip();
@@ -4572,17 +4709,17 @@ impl MainWindow {
             };
             // Use GetSystemMetricsForDpi directly (it already returns DPI-scaled pixels;
             // multiplying by `dpi / 96.0` double-scaled the inset and left a border halo).
-            let (pad_x, pad_y) = unsafe {
-                use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-                let padded = GetSystemMetricsForDpi(
+            let (pad_x, pad_y) = {
+                use crate::ui::win_compat::system_metrics_for_dpi;
+                let padded = system_metrics_for_dpi(
                     windows::Win32::UI::WindowsAndMessaging::SM_CXPADDEDBORDER,
                     dpi,
                 );
-                let cx = GetSystemMetricsForDpi(
+                let cx = system_metrics_for_dpi(
                     windows::Win32::UI::WindowsAndMessaging::SM_CXSIZEFRAME,
                     dpi,
                 ) + padded;
-                let cy = GetSystemMetricsForDpi(
+                let cy = system_metrics_for_dpi(
                     windows::Win32::UI::WindowsAndMessaging::SM_CYSIZEFRAME,
                     dpi,
                 ) + padded;
@@ -4685,6 +4822,13 @@ impl MainWindow {
         // SAFETY: the timer id belongs to this window.
         unsafe {
             let _ = KillTimer(self.hwnd, STARTUP_TIMER_ID);
+        }
+        // Paint the first real main frame BEFORE revealing native EDIT child HWNDs so they never
+        // float over the "Getting things ready..." splash screen, and sync edit brushes to dark mode.
+        self.rebuild_edit_brush();
+        self.invalidate();
+        unsafe {
+            let _ = UpdateWindow(self.hwnd);
         }
         self.update_edit_position();
         self.update_search_edit_position();
@@ -4869,18 +5013,6 @@ impl MainWindow {
 
     /// Cue banner for the search box and browser filter box.
     fn update_search_cue_banner(&self) {
-        if !self.search_edit.is_invalid() {
-            let cue = to_wide(crate::ui::i18n::tf("fluent.search"));
-            // SAFETY: the EDIT and cue string are live; EM_SETCUEBANNER copies the string.
-            unsafe {
-                let _ = SendMessageW(
-                    self.search_edit,
-                    EM_SETCUEBANNER,
-                    WPARAM(1),
-                    LPARAM(cue.as_ptr() as isize),
-                );
-            }
-        }
         if !self.filter_edit.is_invalid() {
             let fcue = to_wide(crate::ui::i18n::tf("browser.filter.placeholder"));
             unsafe {
@@ -4906,7 +5038,8 @@ impl MainWindow {
     /// Keeps the native search EDIT (and inline browser EDITs) on top of their drawn frames.
     fn update_search_edit_position(&mut self) {
         if !self.search_edit.is_invalid() {
-            let visible = !self.startup_preparing
+            let visible = unsafe { GetFocus() == self.search_edit }
+                && !self.startup_preparing
                 && self.fluent_sidebar_tab != TAB_SETTINGS
                 && self.modal_kind == crate::ui::renderer::FluentModalKind::None
                 && !self.onboarding_open
@@ -5646,6 +5779,9 @@ impl MainWindow {
             root: root.clone(),
             letter,
         });
+        if !self.self_test_mode && !root.trim().is_empty() {
+            crate::platform::recent_folders::record_folder_use(&root);
+        }
         st.path = root;
         st.scroll = 0;
         st.selected = -1;
@@ -5761,24 +5897,32 @@ impl MainWindow {
     }
 
     fn open_add_mount_dialog(&mut self) {
-        let Some((site, save_as_site)) =
-            crate::ui::mount_dialog::show_mount_dialog(self.hwnd, self.is_dark(), self.dpi)
-        else {
-            return;
+        let saved_mounts: Vec<(String, String, String)> = self
+            .all_mounts()
+            .into_iter()
+            .map(|(s, _)| {
+                let ep = if s.protocol.eq_ignore_ascii_case("UNC") {
+                    s.remote_path.clone()
+                } else {
+                    format!("{}:{}", s.host, s.port)
+                };
+                (s.name, s.protocol, ep)
+            })
+            .collect();
+        self.modal_qm_protocol_idx = 0;
+        self.modal_qm_password.clear();
+        self.modal_quick_mount = crate::ui::renderer::ModalQuickMountView {
+            url: String::new(),
+            protocol_label: crate::ui::i18n::t("mount.dialog.proto_unc").to_owned(),
+            host: String::new(),
+            username: String::new(),
+            password_masked: String::new(),
+            show_password: false,
+            active_field: 0,
+            saved_mounts,
+            error: String::new(),
         };
-        let target_id = crate::ui::mounts::mount_identity(&site);
-        if save_as_site {
-            self.saved_mounts_cache.push(site);
-            let _ = crate::core::remote::credentials::save_sites(&self.saved_mounts_cache);
-        } else {
-            self.transient_mounts.push(site);
-        }
-        let all = self.all_mounts();
-        let idx = all
-            .iter()
-            .position(|(s, _)| crate::ui::mounts::mount_identity(s) == target_id)
-            .unwrap_or_else(|| all.len().saturating_sub(1));
-        self.open_mount_browser(idx);
+        self.open_fluent_modal(crate::ui::renderer::FluentModalKind::QuickMount);
     }
 
     fn pane_can_go_up(&self, pane: usize) -> bool {
@@ -6143,6 +6287,23 @@ impl MainWindow {
         }
     }
 
+    fn browser_send_remote_files_to_peer(&mut self, pane: usize) {
+        // Browser transfer URLs keep credentials in the session store.
+        let paths: Vec<_> = self.selected_entries_in_pane(pane).into_iter()
+            .filter_map(|entry| {
+                let mut path = self.pane_transfer_url(pane, &entry.path)?;
+                if entry.is_dir && is_transferable_remote(&path) && !path.ends_with('/') {
+                    path.push('/');
+                }
+                Some(std::path::PathBuf::from(path))
+            })
+            .collect();
+        if self.dispatch_live_p2p_paths(paths) {
+            self.lan_ws.active_right_tab = crate::ui::renderer::LanRightTab::Send;
+            self.navigate_to(TAB_LAN_TRANSFER);
+        }
+    }
+
     fn browser_add_to_transfer_from_pane(&mut self, pane: usize) {
         let p = pane.min(1);
         let entries = self.selected_entries_in_pane(p);
@@ -6350,92 +6511,58 @@ impl MainWindow {
     }
 
     fn browser_transfer_between_panes(&mut self, src_pane: usize, dst_pane: usize, is_move: bool) {
-        if src_pane == dst_pane {
-            return;
-        }
-        let sp = src_pane.min(1);
-        let dp = dst_pane.min(1);
-        let selected = self.selected_entries_in_pane(sp);
-        if selected.is_empty() {
-            return;
-        }
-        let sources: Vec<String> = selected
-            .iter()
-            .filter_map(|e| self.pane_transfer_url(sp, &e.path))
-            .collect();
-        let dst_path = self.browser_panes[dp].path.clone();
-        let Some(dest_url) = self.pane_transfer_url(dp, &dst_path) else {
-            return;
-        };
-        if sources.is_empty() || dest_url.is_empty() {
-            return;
-        }
-        let kind = if is_move { JobKind::Move } else { JobKind::Copy };
-        if self.running {
-            let mode = if is_move {
-                TransferMode::MoveOverwrite
-            } else if self.transfer_mode.is_delete()
-                || self.transfer_mode.is_sync()
-                || self.transfer_mode.is_verify()
-                || self.transfer_mode.is_move()
-            {
-                TransferMode::DiffSizeDate
-            } else {
-                self.transfer_mode
-            };
-            self.enqueue_transfer_batch(sources, dest_url, kind, mode);
-            return;
-        }
-        self.clear_entries();
-        self.add_paths(&sources);
-        self.set_destination(&dest_url);
-        self.set_transfer_kind(kind);
-        self.start_operation(kind);
+        self.browser_transfer_from_pane(src_pane, dst_pane, is_move, false);
     }
 
     fn browser_dual_transfer(&mut self, is_move: bool) {
-        if !self.browser_dual_pane {
+        if self.browser_dual_pane {
+            let source = self.active_browser_pane();
+            self.browser_transfer_from_pane(source, 1 - source, is_move, true);
+        }
+    }
+
+    fn browser_transfer_from_pane(
+        &mut self, source: usize, destination: usize, is_move: bool, use_current_folder: bool,
+    ) {
+        if source == destination {
             return;
         }
-        let sp = self.active_browser_pane();
-        let dp = 1 - sp;
-        let selected = self.selected_entries_in_pane(sp);
-        let mut sources: Vec<String> = selected
-            .iter()
-            .filter_map(|e| self.pane_transfer_url(sp, &e.path))
-            .collect();
-        if sources.is_empty() {
-            let p_path = self.browser_panes[sp].path.clone();
-            if let Some(u) = self.pane_transfer_url(sp, &p_path) {
-                sources.push(u);
+        let selected = self.selected_entries_in_pane(source);
+        let mut entries: Vec<ScanEntry> = selected.iter().filter_map(|entry| {
+            self.pane_transfer_url(source, &entry.path).map(|path| ScanEntry {
+                path, is_directory: entry.is_dir, size: entry.size,
+            })
+        }).collect();
+        if entries.is_empty() && use_current_folder && selected.is_empty() {
+            let path = &self.browser_panes[source].path;
+            if let Some(path) = self.pane_transfer_url(source, path) {
+                entries.push(ScanEntry { path, is_directory: true, size: 0 });
             }
         }
-        let dst_path = self.browser_panes[dp].path.clone();
-        let Some(dest_url) = self.pane_transfer_url(dp, &dst_path) else {
+        let Some(target) = self.pane_transfer_url(destination, &self.browser_panes[destination].path) else {
             return;
         };
-        if sources.is_empty() || dest_url.is_empty() {
+        if entries.is_empty() || target.is_empty() {
             return;
         }
         let kind = if is_move { JobKind::Move } else { JobKind::Copy };
+        let mode = if is_move {
+            TransferMode::MoveOverwrite
+        } else if self.transfer_mode.is_delete() || self.transfer_mode.is_sync()
+            || self.transfer_mode.is_verify() || self.transfer_mode.is_move() {
+            TransferMode::DiffSizeDate
+        } else {
+            self.transfer_mode
+        };
+        let paths = entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>();
         if self.running {
-            let mode = if is_move {
-                TransferMode::MoveOverwrite
-            } else if self.transfer_mode.is_delete()
-                || self.transfer_mode.is_sync()
-                || self.transfer_mode.is_verify()
-                || self.transfer_mode.is_move()
-            {
-                TransferMode::DiffSizeDate
-            } else {
-                self.transfer_mode
-            };
-            self.enqueue_transfer_batch(sources, dest_url, kind, mode);
+            self.enqueue_transfer_batch_with_metadata(paths, target, kind, mode, entries);
             return;
         }
         self.clear_entries();
-        self.add_paths(&sources);
-        self.set_destination(&dest_url);
+        self.add_paths_with_metadata(&paths, &entries);
+        self.set_destination(&target);
+        self.transfer_mode = mode;
         self.set_transfer_kind(kind);
         self.start_operation(kind);
     }
@@ -6824,6 +6951,17 @@ impl MainWindow {
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         self.ensure_focused_row_visible();
         if self.is_minimized() {
             // Owned popups are not hidden by minimize on every Windows build, so hide it here.
@@ -6891,6 +7029,17 @@ impl MainWindow {
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         self.ensure_focused_row_visible();
         if self.is_minimized() {
             // Owned popups are not hidden by minimize on every Windows build, so hide it here.
@@ -7118,7 +7267,7 @@ impl MainWindow {
         }
         // Post-update "What's New" window: automatically opens once when upgrading to a newer version.
         if !self.self_test_mode && !self.unattended {
-            let cur_ver = env!("CARGO_PKG_VERSION");
+            let cur_ver = env!("SUPERCOPY_VERSION");
             if self.settings.last_seen_version.is_empty() {
                 self.settings.last_seen_version = cur_ver.to_owned();
                 let _ = self.settings.save();
@@ -7217,6 +7366,9 @@ impl MainWindow {
     }
 
     fn apply_settings_to_ui(&mut self) {
+        crate::net_transfer::transfer_archive::configure(
+            self.settings.lan_pack_folders_zip, self.settings.lan_extract_archives, self.settings.lan_dedupe_files);
+
         let requested_mode =
             crate::platform::gpu_compute::ComputeMode::parse(&self.settings.render_mode);
         // Latch the active render/compute pipeline once on startup so CPU mode starts cleanly
@@ -7287,9 +7439,13 @@ impl MainWindow {
                 let _ = InvalidateRect(self.edit, None, BOOL(1));
             }
         }
-        if !self.settings.custom_font_name.is_empty() || self.settings.custom_font_size > 0 {
-            self.renderer.set_custom_font(&self.settings.custom_font_name, self.settings.custom_font_size);
+        if !self.edit.is_invalid() {
+            self.update_edit_font();
         }
+        self.renderer.set_custom_font(
+            &self.settings.custom_font_name,
+            self.settings.custom_font_size,
+        );
         self.apply_background_image_setting();
         self.restore_session_if_any();
         // Default landing page: the new Home choices when there is nothing queued (an explicit
@@ -7487,6 +7643,14 @@ impl MainWindow {
                     .unwrap_or_default();
                     self.settings_inline_edit = edit;
                     if !edit.is_invalid() {
+                        unsafe {
+                            let _ = SetWindowSubclass(
+                                edit,
+                                Some(settings_inline_edit_subclass_proc),
+                                5,
+                                self as *mut Self as usize,
+                            );
+                        }
                         if !self.edit_font.is_invalid() {
                             unsafe {
                                 let _ = SendMessageW(
@@ -7514,6 +7678,17 @@ impl MainWindow {
                     }
                 }
             }
+            SettingsAction::OpenNativeColorPicker { id, initial_hex } => {
+                if let Some(hex) = pick_native_win32_color(self.hwnd, &initial_hex) {
+                    self.d2d_settings.editing_id = Some(id);
+                    let act = self
+                        .d2d_settings
+                        .commit_inline_edit(&hex, &mut self.settings);
+                    self.handle_settings_action(act);
+                } else {
+                    self.invalidate();
+                }
+            }
             SettingsAction::SetGlassStrength(_value) => {
                 // Defer disk save until WM_LBUTTONUP / WM_CAPTURECHANGED so slider drags stay 60fps smooth.
                 self.d2d_settings
@@ -7526,6 +7701,9 @@ impl MainWindow {
                 theme_changed,
             } => {
                 let _ = self.settings.save();
+                // Sync all live runtime settings (engine speed limit, transfer options, always-on-top,
+                // sound preference, Fluent dialog dark mode, edit brushes, custom fonts, etc.).
+                self.apply_settings_to_ui();
                 // Live-apply LAN/P2P settings (port rebind + RUDP tuning) instead of waiting for a
                 // restart; the D2D settings view previously only saved the file.
                 self.apply_lan_settings();
@@ -7534,6 +7712,8 @@ impl MainWindow {
                 if language_changed {
                     let lang = crate::ui::i18n::Language::from_code(&self.settings.language);
                     crate::ui::i18n::set_current_language(lang);
+                    self.update_edit_font();
+                    self.renderer.set_custom_font(&self.settings.custom_font_name, self.settings.custom_font_size);
                     if let Some(svc) = &self.lan_ws.service {
                         svc.refresh_firewall_status();
                     }
@@ -7739,42 +7919,30 @@ impl MainWindow {
                 }
             }
             SettingsAction::BrowseExcludeFiles => {
-                if let Some(updated) = crate::ui::list_editor_dialog::show_pattern_list_editor(
-                    self.hwnd,
-                    crate::ui::i18n::t("settings.filter.exclude_files"),
+                let items = crate::ui::list_editor_dialog::split_patterns(
                     &self.settings.filter_exclude_files,
-                    false,
-                    self.is_dark(),
-                ) {
-                    self.settings.filter_exclude_files = updated;
-                    let _ = self.settings.save();
-                    self.d2d_settings.saved_flash_t = 1.0;
-                    self.d2d_settings
-                        .build_snapshot(self.layout.client, &self.settings);
-                }
-                unsafe {
-                    let _ = SetFocus(self.hwnd);
-                }
-                self.invalidate();
+                );
+                self.modal_list_editor = crate::ui::renderer::ModalListEditorView {
+                    title: crate::ui::i18n::t("settings.filter.exclude_files").to_owned(),
+                    is_folder: false,
+                    selected: if items.is_empty() { None } else { Some(0) },
+                    items,
+                    input: String::new(),
+                };
+                self.open_fluent_modal(crate::ui::renderer::FluentModalKind::ListEditor);
             }
             SettingsAction::BrowseExcludeFolders => {
-                if let Some(updated) = crate::ui::list_editor_dialog::show_pattern_list_editor(
-                    self.hwnd,
-                    crate::ui::i18n::t("settings.filter.exclude_folders"),
+                let items = crate::ui::list_editor_dialog::split_patterns(
                     &self.settings.filter_exclude_folders,
-                    true,
-                    self.is_dark(),
-                ) {
-                    self.settings.filter_exclude_folders = updated;
-                    let _ = self.settings.save();
-                    self.d2d_settings.saved_flash_t = 1.0;
-                    self.d2d_settings
-                        .build_snapshot(self.layout.client, &self.settings);
-                }
-                unsafe {
-                    let _ = SetFocus(self.hwnd);
-                }
-                self.invalidate();
+                );
+                self.modal_list_editor = crate::ui::renderer::ModalListEditorView {
+                    title: crate::ui::i18n::t("settings.filter.exclude_folders").to_owned(),
+                    is_folder: true,
+                    selected: if items.is_empty() { None } else { Some(0) },
+                    items,
+                    input: String::new(),
+                };
+                self.open_fluent_modal(crate::ui::renderer::FluentModalKind::ListEditor);
             }
             SettingsAction::BrowseLogPath => {
                 if let Some(folder) = dialogs::browse_for_folder(self.hwnd) {
@@ -7788,6 +7956,15 @@ impl MainWindow {
             }
             SettingsAction::BrowseBackgroundImage => {
                 if let Some(path) = dialogs::browse_for_files(self.hwnd).into_iter().next() {
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".model3.json")
+                        || lower.ends_with("rig.json")
+                        || self.settings.background_source == "live2d_custom"
+                    {
+                        self.settings.background_source = "live2d_custom".to_owned();
+                    } else {
+                        self.settings.background_source = "local".to_owned();
+                    }
                     self.settings.background_image = path;
                     let _ = self.settings.save();
                     self.apply_background_image_setting();
@@ -8126,6 +8303,17 @@ impl MainWindow {
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         if tab == TAB_SETTINGS {
             self.show_embedded_settings(true);
         } else if !self.reduced_motion {
@@ -8165,6 +8353,17 @@ impl MainWindow {
         self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
+        self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS && !self.settings_inline_edit.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.settings_inline_edit, SW_HIDE);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+        }
         self.refresh_settings_view();
         self.invalidate();
     }
@@ -10323,11 +10522,8 @@ impl MainWindow {
                 }
                 added.push(pb);
             }
-            if self.lan_peer_drop_page_open && !added.is_empty() {
-                if let Some(h) = &self.wan_share_sender {
-                    let _ = h.enqueue_batch(added);
-                }
-                self.lan_peer_drop_page_open = false;
+            if !added.is_empty() {
+                self.sync_staged_files_to_peer();
             }
             self.invalidate();
             return;
@@ -10407,6 +10603,7 @@ impl MainWindow {
                 if self.d2d_settings.active_scrub.is_some()
                     || self.d2d_settings.active_slider.is_some()
                     || self.d2d_settings.scrollbar_dragging
+                    || self.d2d_settings.dd_scroll_dragging
                     || self.d2d_settings.pressed_id.is_some()
                 {
                     unsafe {
@@ -10892,6 +11089,13 @@ impl MainWindow {
                         )
                         .icon(MenuIcon::AddFolder)
                         .enabled(has_path);
+                    if !is_local_pane && has_sel {
+                        let can_send = self.lan_ws.p2p_live && self.lan_ws.duplex_negotiated;
+                        menu = menu.item(MENU_BROWSER_SEND_PEER,
+                            crate::ui::i18n::t("browser.ctx.send_peer"))
+                            .icon(MenuIcon::AddFile)
+                            .enabled(can_send);
+                    }
                     if self.browser_dual_pane {
                         menu = menu
                             .item(
@@ -10974,6 +11178,7 @@ impl MainWindow {
                             }
                         }
                         MENU_BROWSER_ADD_TRANSFER => self.browser_add_to_transfer_from_pane(p),
+                        MENU_BROWSER_SEND_PEER => self.browser_send_remote_files_to_peer(p),
                         MENU_BROWSER_SET_DEST => self.browser_set_as_destination_from_pane(p),
                         MENU_BROWSER_COPY_OTHER => {
                             self.browser_transfer_between_panes(p, 1 - p, false);
@@ -11294,12 +11499,57 @@ impl MainWindow {
         self.cursor_x = dip.x;
         self.cursor_y = dip.y;
         self.cursor_inside = true;
+        if self.onboarding_open {
+            let spot = if theme::is_empty(self.onboarding_spotlight) {
+                self.onboarding_target_rect(self.onboarding_step)
+            } else {
+                self.onboarding_spotlight
+            };
+            let (_card, skip_rc, prev_rc, next_rc, dots) =
+                Renderer::onboarding_card_rects(self.layout.client, spot);
+            let mut next_hov: u8 = 0;
+            if theme::contains(skip_rc, dip.x, dip.y) {
+                next_hov = 1;
+            } else if self.onboarding_step > 0 && theme::contains(prev_rc, dip.x, dip.y) {
+                next_hov = 2;
+            } else if theme::contains(next_rc, dip.x, dip.y) {
+                next_hov = 3;
+            } else {
+                for (idx, dot_rc) in dots.iter().enumerate() {
+                    if theme::contains(*dot_rc, dip.x, dip.y) {
+                        next_hov = 10 + idx as u8;
+                        break;
+                    }
+                }
+            }
+            if next_hov != 0 {
+                unsafe {
+                    if let Ok(cur) =
+                        LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_HAND)
+                    {
+                        SetCursor(cur);
+                    }
+                }
+            }
+            if next_hov != self.onboarding_hover {
+                self.onboarding_hover = next_hov;
+                self.renderer.set_dirty_rect(None);
+                self.invalidate();
+            }
+            return;
+        }
+        if self.modal_kind != crate::ui::renderer::FluentModalKind::None {
+            self.renderer.set_dirty_rect(None);
+            self.invalidate();
+            return;
+        }
         if self.fluent_sidebar_tab == TAB_SETTINGS
             && self.modal_kind == crate::ui::renderer::FluentModalKind::None
         {
             if !self.d2d_settings.active_scrub.is_some()
                 && !self.d2d_settings.active_slider.is_some()
                 && !self.d2d_settings.scrollbar_dragging
+                && !self.d2d_settings.dd_scroll_dragging
                 && dip.y < theme::K_FLUENT_TITLE_BAR_HEIGHT
             {
                 if self.d2d_settings.hovered_id.is_some()
@@ -11495,6 +11745,15 @@ impl MainWindow {
         self.hide_tooltip();
         self.compute_layout_internal();
         let dip = self.renderer.pixel_to_dip(pixel);
+        if self.fluent_sidebar_tab == TAB_LAN_TRANSFER
+            && (self.lan_ws.transfer_active || self.lan_ws.phase == crate::ui::renderer::P2pPhase::Completed)
+            && (theme::contains(self.layout.lan_send_card, dip.x, dip.y)
+                || theme::contains(self.layout.lan_drop_list_area, dip.x, dip.y))
+            && self.lan_ws.activity[self.lan_ws.activity_dir].scroll(wheel_delta)
+        {
+            self.invalidate();
+            return;
+        }
         if self.fluent_sidebar_tab == TAB_SETTINGS {
             if wheel_delta == 0 {
                 return;
@@ -12060,6 +12319,7 @@ impl MainWindow {
                 && !self.search_edit.is_invalid()
             {
                 unsafe {
+                    let _ = ShowWindow(self.search_edit, SW_SHOW);
                     let _ = SetFocus(self.search_edit);
                 }
                 self.focused = UiHit::SearchBox;
@@ -12143,6 +12403,24 @@ impl MainWindow {
             & 0x8000
             != 0;
 
+        // When a Settings keyboard shortcut row is actively capturing a key chord, intercept
+        // BEFORE global Ctrl+K / Ctrl+1..6 / Ctrl+R shortcuts so any combo can be recorded.
+        if self.fluent_sidebar_tab == TAB_SETTINGS
+            && self.d2d_settings.capturing_shortcut.is_some()
+        {
+            if let Some(act) = self.d2d_settings.handle_shortcut_key(
+                raw_key,
+                ctrl,
+                shift,
+                alt,
+                &mut self.settings,
+            ) {
+                self.handle_settings_action(act);
+                self.invalidate();
+                return;
+            }
+        }
+
         // Global Ctrl+1..6 direct tab switch across the entire app
         if ctrl && !alt {
             let target_tab = match raw_key {
@@ -12162,14 +12440,23 @@ impl MainWindow {
                 }
                 return;
             }
-            // Global Ctrl+Shift+V pushes local clipboard (text / lossless PNG screenshot) over active v3 share session
+            // Global Ctrl+Shift+V pushes local clipboard (text / lossless PNG screenshot) over active
+            // v3 share session ONLY when the user explicitly enabled Clipboard Portal sync.
             if shift && raw_key == 'V' as u32 {
-                self.push_local_clipboard_to_wan_peer(true);
+                if self.modal_share_clipboard_sync {
+                    self.push_local_clipboard_to_wan_peer(true);
+                }
+                return;
+            }
+            // Global Ctrl+R opens Daily / Frequent & Recent Quick Folders ContentDialog
+            if !shift && raw_key == 'R' as u32 {
+                self.open_quick_folders_modal();
                 return;
             }
             // Global Ctrl+K quick-focus top Search / Command box
             if raw_key == 'K' as u32 && !self.search_edit.is_invalid() {
                 unsafe {
+                    let _ = ShowWindow(self.search_edit, SW_SHOW);
                     let _ = SetFocus(self.search_edit);
                 }
                 return;
@@ -12310,6 +12597,7 @@ impl MainWindow {
         if self.fluent_sidebar_tab == TAB_LAN_TRANSFER && !self.composer_open {
             let len = self.lan_ws.peers.len() as i32;
             let action_btns = [
+                UiHit::LanDirect,
                 UiHit::LanSend,
                 UiHit::LanShareCode,
                 UiHit::LanEnterCode,
@@ -12812,6 +13100,10 @@ impl MainWindow {
     }
 
     fn on_command(&mut self, id: i32, notification: u16) {
+        if id == SEARCH_CONTROL_ID && notification as u32 == EN_CHANGE {
+            self.sync_search_from_edit();
+            return;
+        }
         if id == EDIT_CONTROL_ID && notification as u32 == EN_CHANGE {
             self.read_edit_destination();
             return;
@@ -12824,6 +13116,14 @@ impl MainWindow {
             if !self.site_ws.suppress_port_track {
                 self.site_ws.port_manually_edited = true;
             }
+            return;
+        }
+        if (SITE_NAME_EDIT_ID..=SITE_KEEPALIVE_EDIT_ID).contains(&id)
+            && notification as u32 == EN_KILLFOCUS
+        {
+            self.site_ws.focused_field = None;
+            self.update_workspace_edits_position();
+            self.invalidate();
             return;
         }
         self.on_menu_command(id as u32);
@@ -13672,24 +13972,30 @@ impl MainWindow {
     }
 
     fn open_job_dialog(&mut self) {
+        let jobs = crate::platform::jobs::load_jobs();
         let sources = self.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>().join(";");
         let dest = self.destination.clone();
-        let mode = self.transfer_mode.label();
-        let is_dark = self.is_dark();
-        let res = crate::ui::job_dialog::show_job_dialog(self.hwnd, &sources, &dest, mode, is_dark, self.dpi);
-        if let Some(loaded) = res.loaded_job {
-            self.clear_entries();
-            let paths: Vec<String> = loaded.source.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            self.add_paths(&paths);
-            self.set_destination(&loaded.destination);
-            for m in crate::core::types::TransferMode::ALL {
-                if m.label() == loaded.mode || Self::transfer_mode_display_name(m) == loaded.mode {
-                    self.set_transfer_mode(m);
-                    break;
-                }
-            }
-            self.invalidate();
-        }
+        let mode_idx = crate::core::types::TransferMode::ALL
+            .iter()
+            .position(|m| *m == self.transfer_mode)
+            .unwrap_or(0);
+        self.modal_job_mode_idx = mode_idx;
+        let scheduled_tasks = crate::platform::jobs::list_registered_tasks().unwrap_or_default();
+        self.modal_job_manager = crate::ui::renderer::ModalJobManagerView {
+            selected: if jobs.is_empty() { None } else { Some(0) },
+            jobs,
+            name: "MyJob".to_owned(),
+            source: sources,
+            dest,
+            mode_label: Self::transfer_mode_display_name(self.transfer_mode).to_owned(),
+            schedule: "02:00".to_owned(),
+            time_picker_open: false,
+            selected_task: if scheduled_tasks.is_empty() { None } else { Some(0) },
+            scheduled_tasks,
+            active_field: 0,
+            status: String::new(),
+        };
+        self.open_fluent_modal(crate::ui::renderer::FluentModalKind::JobManager);
     }
 
     /// Opens the manual "enter a share code" dialog (Home card / empty-state flow).
@@ -13804,18 +14110,6 @@ impl MainWindow {
         self.site_ws.path_edit = mk(SITE_PATH_EDIT_ID, 0);
         self.site_ws.timeout_edit = mk(SITE_TIMEOUT_EDIT_ID, ES_NUMBER as u32);
         self.site_ws.keepalive_edit = mk(SITE_KEEPALIVE_EDIT_ID, ES_NUMBER as u32);
-        self.lan_ws.manual_ip_edit = mk(LAN_MANUAL_IP_EDIT_ID, 0);
-        if !self.lan_ws.manual_ip_edit.is_invalid() {
-            let cue = to_wide("192.168.1.50:53318");
-            unsafe {
-                let _ = SendMessageW(
-                    self.lan_ws.manual_ip_edit,
-                    EM_SETCUEBANNER,
-                    WPARAM(1),
-                    LPARAM(cue.as_ptr() as isize),
-                );
-            }
-        }
         if !self.unattended && !self.self_test_mode {
             let lan_cfg =
                 crate::net_transfer::udp_transport::LanTransferConfig::from_settings(&self.settings);
@@ -13872,7 +14166,11 @@ impl MainWindow {
         }
         if !visible || theme::is_empty(outer) {
             unsafe {
+                let was_visible = IsWindowVisible(ctrl).as_bool();
                 let _ = ShowWindow(ctrl, SW_HIDE);
+                if was_visible && !self.hwnd.is_invalid() {
+                    let _ = InvalidateRect(self.hwnd, None, true);
+                }
             }
             return;
         }
@@ -13903,23 +14201,31 @@ impl MainWindow {
         );
         let tab0 = in_sites && self.site_ws.active_tab == 0;
         let tab1 = in_sites && self.site_ws.active_tab == 1;
+        if !in_sites {
+            self.site_ws.focused_field = None;
+        }
+        let ff = self.site_ws.focused_field;
 
-        self.position_or_hide_edit(self.site_ws.name_edit, tab0, self.layout.site_field_name);
+        self.position_or_hide_edit(
+            self.site_ws.name_edit,
+            tab0 && ff == Some(0),
+            self.layout.site_field_name,
+        );
         self.position_or_hide_edit(
             self.site_ws.host_edit,
-            tab0 && vis.show_host_port,
+            tab0 && vis.show_host_port && ff == Some(1),
             self.layout.site_field_host,
         );
         self.position_or_hide_edit(
             self.site_ws.port_edit,
-            tab0 && vis.show_host_port,
+            tab0 && vis.show_host_port && ff == Some(2),
             self.layout.site_field_port,
         );
         let is_unc = self.site_ws.draft.protocol == "unc";
         let show_creds = vis.show_credentials || (is_unc && self.site_ws.unc_custom_auth);
         self.position_or_hide_edit(
             self.site_ws.user_edit,
-            tab0 && show_creds,
+            tab0 && show_creds && ff == Some(3),
             if is_unc {
                 self.layout.site_unc_field_user
             } else {
@@ -13928,37 +14234,27 @@ impl MainWindow {
         );
         self.position_or_hide_edit(
             self.site_ws.pass_edit,
-            tab0 && show_creds,
+            tab0 && show_creds && ff == Some(4),
             if is_unc {
                 self.layout.site_unc_field_pass
             } else {
                 self.layout.site_field_pass
             },
         );
-        self.position_or_hide_edit(self.site_ws.path_edit, tab0, self.layout.site_field_path);
+        self.position_or_hide_edit(
+            self.site_ws.path_edit,
+            tab0 && ff == Some(5),
+            self.layout.site_field_path,
+        );
         self.position_or_hide_edit(
             self.site_ws.timeout_edit,
-            tab1,
+            tab1 && ff == Some(6),
             self.layout.site_field_timeout,
         );
         self.position_or_hide_edit(
             self.site_ws.keepalive_edit,
-            tab1,
+            tab1 && ff == Some(7),
             self.layout.site_field_keepalive_secs,
-        );
-        let in_lan = lan_manual_ip_edit_visible(
-            self.startup_preparing,
-            self.composer_open,
-            modal_open,
-            self.onboarding_open,
-            self.fluent_sidebar_tab,
-            self.lan_peer_drop_page_open,
-            self.lan_ws.p2p_live,
-        );
-        self.position_or_hide_edit(
-            self.lan_ws.manual_ip_edit,
-            in_lan,
-            self.layout.lan_manual_ip_field,
         );
     }
 
@@ -14074,7 +14370,22 @@ impl MainWindow {
 
     fn new_workspace_site(&mut self) {
         self.site_ws.selected_idx = -1;
-        self.site_ws.draft = crate::core::remote::credentials::FtpSite::default();
+        let s = &self.settings;
+        self.site_ws.draft = crate::core::remote::credentials::FtpSite::with_global_defaults(
+            s.remote_default_timeout_secs,
+            s.remote_keepalive_enabled,
+            s.remote_keepalive_secs,
+            s.remote_ip_version,
+            s.remote_min_tls_version,
+            s.remote_max_tls_version,
+            s.remote_reuse_tls_session,
+            s.remote_host_key_policy,
+            s.remote_use_user_known_hosts,
+            s.remote_ftp_passive,
+            s.remote_transfer_mode,
+            s.remote_buffer_size_kb,
+            s.remote_cache_directory,
+        );
         self.site_ws.status_text.clear();
         self.load_draft_into_site_edits();
         self.update_workspace_edits_position();
@@ -14473,6 +14784,44 @@ impl MainWindow {
         self.invalidate();
     }
 
+    fn start_direct(&mut self, code: Option<String>, hotspot: bool) {
+        use crate::ui::i18n::t;
+        if self.lan_ws.transfer_active || self.wan_share_sender.is_some() || self.lan_ws.share_recv_active
+            || self.lan_ws.p2p_live || self.wan_session_pending || self.lan_ws.direct.is_some() {
+            self.lan_ws.transfer_status_text = t("direct.busy").into();
+            self.invalidate();
+            return;
+        }
+        let Some(service) = self.lan_ws.service.as_ref() else { return };
+        let host = code.is_none();
+        match crate::p2p::Controller::start(code, self.lan_ws.receive_dir.clone(), service.event_sink(), self.lan_ws.active_port, hotspot, self.settings.lan_sha256_verify) {
+            Ok(controller) => {
+                self.lan_ws.direct_badge = t(if hotspot { "direct.hotspot_start" } else { "direct.connect" }).into();
+                if host {
+                    self.modal_share_code = controller.code.clone();
+                    self.modal_share_copied = false;
+                    self.clear_share_qr_url();
+                    self.open_fluent_modal(crate::ui::renderer::FluentModalKind::DirectCodeShow);
+                }
+                self.lan_ws.direct = Some(controller);
+            }
+            Err(e) => self.lan_ws.transfer_status_text = format!("{} · {e}", t("direct.error")),
+        }
+        self.invalidate();
+    }
+
+    fn stop_direct(&mut self) {
+        self.lan_ws.direct = None;
+        self.lan_ws.direct_badge.clear();
+        self.lan_ws.direct_ble.clear();
+        self.modal_share_code.clear();
+        self.toggle_clipboard_portal_sync(false);
+        self.lan_ws.reset_stopped(crate::ui::i18n::t("share.status.stopped").into());
+        self.lan_peer_drop_page_open = false;
+        self.update_workspace_edits_position();
+        self.invalidate();
+    }
+
     fn on_lan_events(&mut self) {
         use crate::net_transfer::engine::LanEvent;
         let events = self
@@ -14486,6 +14835,61 @@ impl MainWindow {
         }
         for ev in events {
             match ev {
+                LanEvent::Direct(id, state) => {
+                    use crate::p2p::State;
+                    use crate::ui::i18n::t;
+                    let Some(controller) = self.lan_ws.direct.as_mut().filter(|c| c.id == id) else { continue; };
+                    if let State::HotspotReady(invite) = &state {
+                        self.modal_share_code.clone_from(&invite.code);
+                        controller.state = State::HotspotReady(invite.clone());
+                        self.lan_ws.direct_badge = t("direct.hotspot_wait").into();
+                        continue;
+                    }
+                    if matches!(state, State::FirewallWarning) {
+                        let message = t("direct.firewall").to_owned();
+                        self.lan_ws.firewall.allowed = false;
+                        self.lan_ws.firewall.detail = message.clone();
+                        if !controller.hotspot {
+                            self.lan_ws.direct_badge = message;
+                        }
+                        continue;
+                    }
+                    if let State::NearbyBle { name } = &state {
+                        self.lan_ws.direct_ble = format!("BLE · {name}");
+                        continue;
+                    }
+                    let hotspot = controller.hotspot;
+                    controller.state = state.clone();
+                    self.lan_ws.direct_badge = match state {
+                        State::Connecting => t("direct.connect").into(),
+                        State::HotspotReady(_) | State::NearbyBle { .. } | State::FirewallWarning => unreachable!(),
+                        State::Advertising => t("direct.advertise").into(),
+                        State::Scanning => t("direct.scan").into(),
+                        State::Connected { peer_name, local_ip, peer_ip } => {
+                            self.lan_ws.direct_ble.clear();
+                            self.lan_ws.p2p_peer_name = peer_name.clone();
+                            self.lan_ws.p2p_local_name = crate::net_transfer::engine::local_hostname();
+                            self.lan_ws.duplex_negotiated = true;
+                            self.lan_ws.p2p_live = true;
+                            self.lan_ws.session_transport_mode = Some("duplex".into());
+                            if self.modal_kind == crate::ui::renderer::FluentModalKind::DirectCodeShow {
+                                self.close_fluent_modal();
+                            }
+                            format!("{} • {} ({local_ip})  ·  {peer_name} ({peer_ip})", if hotspot { t("direct.hotspot") } else { "Wi-Fi Direct" }, t("lan.mode.duplex"))
+                        }
+                        State::Error(_) | State::Idle => {
+                            if self.modal_kind == crate::ui::renderer::FluentModalKind::DirectCodeShow {
+                                self.close_fluent_modal();
+                            }
+                            self.stop_direct();
+                            if let State::Error(e) = state {
+                                self.lan_ws.transfer_status_text = format!("{} · {e}", t(if hotspot { "direct.hotspot_error" } else { "direct.error" }));
+                            }
+                            continue;
+                        }
+                    };
+                }
+                LanEvent::DuplexProgress(p) => self.lan_ws.receive_progress(p),
                 LanEvent::NetworkStatus {
                     local_ips,
                     active_port,
@@ -14836,7 +15240,18 @@ impl MainWindow {
                     sha256_verified,
                     message,
                 } => {
-                    self.lan_ws.p2p_live = false;
+                    let persistent_live = self.lan_ws.duplex_negotiated
+                        || self
+                            .lan_ws
+                            .service
+                            .as_ref()
+                            .is_some_and(|s| s.has_active_duplex_session())
+                        || self.wan_share_sender.is_some()
+                        || self.lan_ws.share_recv_active;
+                    if !persistent_live {
+                        self.lan_ws.p2p_live = false;
+                        self.lan_ws.session_transport_mode = None;
+                    }
                     if let Some(index) = self.lan_ws.target_by_transfer.get(&transfer_id).copied() {
                         if let Some(row) = self.lan_ws.target_rows.get_mut(index) {
                             row.failed = !success;
@@ -14901,18 +15316,60 @@ impl MainWindow {
                         self.notify_transfer_complete(notif_title, &message, any_failed);
                         if incoming && !any_failed && !self.self_test_mode {
                             let recv_dir = self.lan_ws.receive_dir.clone();
-                            let mut items = std::mem::take(&mut self.lan_ws.received_items);
+                            let mut items: Vec<std::path::PathBuf> =
+                                std::mem::take(&mut self.lan_ws.received_items)
+                                    .into_iter()
+                                    .filter(|p| p.exists())
+                                    .collect();
                             if items.is_empty() && !item_name.is_empty() {
-                                items.push(recv_dir.join(&item_name));
+                                let candidate = recv_dir.join(&item_name);
+                                if candidate.exists() {
+                                    items.push(candidate);
+                                }
                             }
                             // One shared completion path for LAN and WAN (see the helper docs).
                             self.queue_p2p_received_dialog(recv_dir, items, sha256_verified);
                         }
                     }
                 }
+                LanEvent::FileReceived { relative_path } => {
+                    if self.lan_ws.recent_received_files.last().is_some_and(|last| last.0 == relative_path) {
+                        continue;
+                    }
+                    if !relative_path.is_empty() {
+                        let full = self.lan_ws.receive_dir.join(&relative_path);
+                        if !self.lan_ws.received_items.contains(&full) {
+                            self.lan_ws.received_items.push(full.clone());
+                        }
+                        let sz = std::fs::metadata(&full)
+                            .map(|m| format_bytes_for_ui(m.len()))
+                            .unwrap_or_else(|_| "—".to_string());
+                        if !self.lan_ws.recent_received_files.iter().any(|(n, _, _)| n == &relative_path) {
+                            self.lan_ws.recent_received_files.push((relative_path, sz, false));
+                        }
+                    }
+                }
+                LanEvent::PeerStagedFiles { files } => {
+                    let folder_lbl = crate::ui::i18n::t("lan.received_dialog.folder").to_string();
+                    self.lan_ws.peer_staged_files = files
+                        .into_iter()
+                        .map(|f| {
+                            let sz = if f.is_dir {
+                                folder_lbl.clone()
+                            } else {
+                                format_bytes_for_ui(f.size_bytes)
+                            };
+                            (f.name, sz, f.is_dir)
+                        })
+                        .collect();
+                }
                 LanEvent::ShareCodeEvent { role, event } => {
                     use crate::net_transfer::engine::ShareSessionRole;
                     use crate::net_transfer::share_code::ShareCodeEvent as Ev;
+                    if let Ev::DuplexProgress(p) = event {
+                        self.lan_ws.receive_progress(p);
+                        continue;
+                    }
                     let is_error = event.is_error();
                     if let Ev::ClipboardReceived { payload } = &event {
                         self.clipboard_echo_guard.mark_remote_applied(payload);
@@ -14949,6 +15406,25 @@ impl MainWindow {
                         }
                         continue;
                     }
+                    // Peer staged-file preview update: refresh the Receive panel list silently
+                    // without overwriting the main status line.
+                    if let Ev::PeerStagedFiles { files } = &event {
+                        let folder_lbl =
+                            crate::ui::i18n::t("lan.received_dialog.folder").to_string();
+                        self.lan_ws.peer_staged_files = files
+                            .iter()
+                            .map(|f| {
+                                let sz = if f.is_dir {
+                                    folder_lbl.clone()
+                                } else {
+                                    format_bytes_for_ui(f.size_bytes)
+                                };
+                                (f.name.clone(), sz, f.is_dir)
+                            })
+                            .collect();
+                        self.invalidate();
+                        continue;
+                    }
                     let text = share_event_text(&event);
                     crate::platform::console::log_event("P2P-SHARE", &format!("{role:?} {text}"));
                     // Terminal events are role-scoped: a dead host share must never reset a live
@@ -14965,12 +15441,27 @@ impl MainWindow {
                                 self.wan_share_recv_cancel = None;
                                 self.lan_peer_drop_page_open = false;
                                 self.lan_ws.p2p_live = false;
+                                self.lan_ws.duplex_negotiated = false;
+                                self.lan_ws.session_transport_mode = None;
                                 self.lan_ws.transfer_active = false;
                                 self.lan_ws.phase = crate::ui::renderer::P2pPhase::Idle;
                                 self.lan_ws.transfer_progress01 = 0.0;
+                                self.lan_ws.transfer_title.clear();
                                 self.lan_ws.transfer_speed_text.clear();
                                 self.lan_ws.transfer_eta_text.clear();
-                                self.lan_ws.transfer_status_text = if is_error {
+                                self.lan_ws.peer_staged_files.clear();
+                                self.lan_ws.recent_received_files.clear();
+                                let cf_missing = matches!(
+                                    &event,
+                                    Ev::Failed {
+                                        kind: crate::net_transfer::share_code::ShareFailureKind::CloudflaredMissing,
+                                        ..
+                                    }
+                                );
+                                self.lan_ws.transfer_status_text = if cf_missing {
+                                    crate::ui::i18n::tf("share.status.receiver_cloudflared_missing")
+                                        .to_string()
+                                } else if is_error {
                                     // The remote stopped sharing / closed the session.
                                     crate::ui::i18n::tf("share.status.sender_disconnected")
                                         .to_string()
@@ -14978,7 +15469,15 @@ impl MainWindow {
                                     // The user pressed "Stop receiving".
                                     crate::ui::i18n::tf("share.status.receive_stopped").to_string()
                                 };
+                                self.toggle_clipboard_portal_sync(false);
                                 self.update_workspace_edits_position();
+                                if cf_missing && !self.self_test_mode {
+                                    let msg = crate::ui::i18n::tf(
+                                        "share.status.receiver_cloudflared_missing",
+                                    )
+                                    .to_string();
+                                    dialogs::show_error(self.hwnd, &msg);
+                                }
                                 self.invalidate();
                                 continue;
                             }
@@ -14991,8 +15490,11 @@ impl MainWindow {
                                 self.lan_peer_drop_page_open = false;
                                 self.lan_ws.p2p_live = false;
                                 self.lan_ws.transfer_active = false;
+                                self.lan_ws.transfer_title.clear();
                                 self.lan_ws.transfer_speed_text.clear();
                                 self.lan_ws.transfer_eta_text.clear();
+                                self.lan_ws.peer_staged_files.clear();
+                                self.lan_ws.recent_received_files.clear();
                                 self.lan_ws.phase = crate::ui::renderer::P2pPhase::Idle;
                                 self.lan_ws.transfer_progress01 = 0.0;
                                 self.lan_ws.transfer_status_text = if is_error {
@@ -15006,6 +15508,7 @@ impl MainWindow {
                                     self.modal_share_status =
                                         self.lan_ws.transfer_status_text.clone();
                                 }
+                                self.toggle_clipboard_portal_sync(false);
                                 self.update_workspace_edits_position();
                                 self.invalidate();
                                 continue;
@@ -15061,12 +15564,15 @@ impl MainWindow {
                             if !peer_name.is_empty() {
                                 self.lan_ws.p2p_peer_name = peer_name.clone();
                             }
+                            let is_duplex = active_mode.eq_ignore_ascii_case("duplex");
                             if !active_mode.is_empty() {
                                 self.lan_ws.session_transport_mode = Some(active_mode.clone());
                             }
+                            self.lan_ws.duplex_negotiated = is_duplex;
                             self.lan_ws.p2p_live = true;
                             self.lan_ws.p2p_incoming = true;
                             self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_title.clear();
                             self.lan_ws.transfer_speed_text.clear();
                             self.lan_ws.transfer_eta_text.clear();
                             if !matches!(
@@ -15076,10 +15582,20 @@ impl MainWindow {
                             ) {
                                 self.lan_ws.phase = crate::ui::renderer::P2pPhase::WaitingForCode;
                             }
+                            // Open the Connected Peer Drop Page on the Receiver too when full-duplex
+                            // is negotiated so the user can immediately drop/add files to send back!
+                            if is_duplex
+                                && self.lan_ws.queued_paths.is_empty()
+                                && self.fluent_sidebar_tab == TAB_LAN_TRANSFER
+                            {
+                                self.lan_peer_drop_page_open = true;
+                                self.update_workspace_edits_position();
+                            }
                         }
                         Ev::WaitingForFiles => {
                             // Receiver beacon while idle: connected, no bytes flowing.
                             self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_title.clear();
                             self.lan_ws.transfer_speed_text.clear();
                             self.lan_ws.transfer_eta_text.clear();
                         }
@@ -15108,10 +15624,17 @@ impl MainWindow {
                         }
                         Ev::SenderPeerConnected {
                             peer_name,
-                            peer_mode: _,
+                            peer_mode,
                         } => {
                             self.lan_ws.p2p_live = true;
                             self.lan_ws.p2p_incoming = false;
+                            let is_duplex = peer_mode.eq_ignore_ascii_case("duplex");
+                            self.lan_ws.duplex_negotiated = is_duplex;
+                            self.lan_ws.session_transport_mode = Some(if peer_mode.is_empty() {
+                                "tcp".to_string()
+                            } else {
+                                peer_mode.clone()
+                            });
                             self.lan_ws.p2p_local_name =
                                 crate::net_transfer::engine::local_hostname();
                             if !peer_name.is_empty() {
@@ -15154,10 +15677,14 @@ impl MainWindow {
                                 // Friend connected; no batch queued here yet.
                                 self.lan_ws.p2p_live = true;
                                 self.lan_ws.transfer_active = false;
+                                self.lan_ws.transfer_title.clear();
                                 self.lan_ws.transfer_speed_text.clear();
                                 self.lan_ws.transfer_eta_text.clear();
+                                self.lan_ws.peer_staged_files.clear();
+                                self.lan_ws.recent_received_files.clear();
                             } else {
                                 self.lan_ws.transfer_active = false;
+                                self.lan_ws.transfer_title.clear();
                             }
                         }
                         Ev::SenderWaitingForPeer => {
@@ -15193,6 +15720,9 @@ impl MainWindow {
                             self.lan_peer_drop_page_open = false;
                             self.lan_ws.p2p_live = false;
                             self.lan_ws.transfer_active = false;
+                            self.lan_ws.transfer_title.clear();
+                            self.lan_ws.transfer_speed_text.clear();
+                            self.lan_ws.transfer_eta_text.clear();
                             if matches!(
                                 self.lan_ws.phase,
                                 crate::ui::renderer::P2pPhase::Transferring
@@ -15204,9 +15734,8 @@ impl MainWindow {
                         Ev::ReceivingFile { name, .. } => {
                             self.lan_ws.transfer_active = true;
                             self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
-                            self.lan_ws.p2p_current_item = name.clone();
                             if !name.is_empty() {
-                                self.lan_ws.received_items.push(self.lan_ws.receive_dir.join(name));
+                                self.lan_ws.p2p_current_item = name.clone();
                             }
                             self.lan_ws.p2p_live = true;
                             self.lan_ws.p2p_incoming = true;
@@ -15219,6 +15748,25 @@ impl MainWindow {
                                     crate::ui::i18n::t("lan.p2p.wan_peer").to_string();
                             }
                             self.start_motion(240);
+                        }
+                        Ev::FileDone { name, .. } => {
+                            if self.lan_ws.recent_received_files.last().is_some_and(|last| &last.0 == name) {
+                                continue;
+                            }
+                            if !name.is_empty() {
+                                let full = self.lan_ws.receive_dir.join(name);
+                                if !self.lan_ws.received_items.contains(&full) {
+                                    self.lan_ws.received_items.push(full.clone());
+                                }
+                                let sz = std::fs::metadata(&full)
+                                    .map(|m| format_bytes_for_ui(m.len()))
+                                    .unwrap_or_else(|_| "—".to_string());
+                                if !self.lan_ws.recent_received_files.iter().any(|(n, _, _)| n == name) {
+                                    self.lan_ws
+                                        .recent_received_files
+                                        .push((name.clone(), sz, false));
+                                }
+                            }
                         }
                         Ev::TransferProgress {
                             sending,
@@ -15268,8 +15816,14 @@ impl MainWindow {
                             self.lan_ws.transfer_eta_text = format_eta(*eta_seconds as f64);
                         }
                         Ev::BatchDone { .. } | Ev::SenderBatchDone { .. } => {
-                            self.lan_ws.p2p_live = false;
+                            let persistent_live = self.lan_ws.duplex_negotiated
+                                || self.wan_share_sender.is_some()
+                                || self.lan_ws.share_recv_active;
+                            if !persistent_live {
+                                self.lan_ws.p2p_live = false;
+                            }
                             self.lan_ws.transfer_progress01 = 1.0;
+                            self.lan_ws.transfer_title.clear();
                             self.lan_ws.transfer_eta_text.clear();
                         }
                         _ => {}
@@ -15278,13 +15832,14 @@ impl MainWindow {
                         Ev::BatchDone { bytes } => {
                             self.lan_ws.phase = crate::ui::renderer::P2pPhase::Completed;
                             self.lan_ws.transfer_active = false;
+                            let (files_text, duration_text) = self.lan_ws.activity[1].summary();
                             let bytes_text = format_bytes_for_ui(*bytes);
                             self.lan_ws.completed_summary = Some(
                                 crate::ui::renderer::LanSummaryView {
                                     success: true,
-                                    files_text: String::new(),
+                                    files_text,
                                     bytes_text: bytes_text.clone(),
-                                    duration_text: String::new(),
+                                    duration_text,
                                     speed_text: String::new(),
                                 },
                             );
@@ -15298,9 +15853,16 @@ impl MainWindow {
                             self.notify_transfer_complete("SuperCopy", &body, false);
                             if !self.self_test_mode {
                                 let recv_dir = self.lan_ws.receive_dir.clone();
-                                let mut items = std::mem::take(&mut self.lan_ws.received_items);
+                                let mut items: Vec<std::path::PathBuf> =
+                                    std::mem::take(&mut self.lan_ws.received_items)
+                                        .into_iter()
+                                        .filter(|p| p.exists())
+                                        .collect();
                                 if items.is_empty() && !item.is_empty() {
-                                    items.push(recv_dir.join(&item));
+                                    let candidate = recv_dir.join(&item);
+                                    if candidate.exists() {
+                                        items.push(candidate);
+                                    }
                                 }
                                 // One shared completion path for LAN and WAN (see the helper docs).
                                 self.queue_p2p_received_dialog(recv_dir, items, true);
@@ -15309,13 +15871,14 @@ impl MainWindow {
                         Ev::SenderBatchDone { bytes } => {
                             self.lan_ws.phase = crate::ui::renderer::P2pPhase::Completed;
                             self.lan_ws.transfer_active = false;
+                            let (files_text, duration_text) = self.lan_ws.activity[0].summary();
                             let bytes_text = format_bytes_for_ui(*bytes);
                             self.lan_ws.completed_summary = Some(
                                 crate::ui::renderer::LanSummaryView {
                                     success: true,
-                                    files_text: String::new(),
+                                    files_text,
                                     bytes_text: bytes_text.clone(),
-                                    duration_text: String::new(),
+                                    duration_text,
                                     speed_text: String::new(),
                                 },
                             );
@@ -15350,6 +15913,7 @@ impl MainWindow {
                     transport_mode,
                 } => {
                     self.lan_ws.p2p_live = true;
+                    self.lan_ws.duplex_negotiated = true;
                     self.lan_ws.p2p_local_name = crate::net_transfer::engine::local_hostname();
                     self.lan_ws.p2p_peer_name = if peer_name.is_empty() {
                         peer_addr
@@ -15361,15 +15925,23 @@ impl MainWindow {
                 LanEvent::DuplexSessionDisconnected { .. } => {
                     if !self.lan_ws.share_recv_active && self.wan_share_sender.is_none() {
                         self.lan_ws.p2p_live = false;
+                        self.lan_ws.duplex_negotiated = false;
                         self.lan_ws.session_transport_mode = None;
+                        self.lan_ws.transfer_title.clear();
+                        self.lan_ws.peer_staged_files.clear();
+                        self.lan_ws.recent_received_files.clear();
+                    }
+                }
+                LanEvent::SessionModeActive { mode } => {
+                    if !mode.is_empty() {
+                        self.lan_ws.session_transport_mode = Some(mode);
                     }
                 }
             }
         }
+        self.lan_ws.restore_active_direction();
         self.invalidate();
     }
-
-
 
     fn selected_lan_queued_paths(&self) -> Vec<std::path::PathBuf> {
         self.lan_ws
@@ -15381,27 +15953,50 @@ impl MainWindow {
     }
 
     fn start_lan_send(&mut self) {
-        use crate::net_transfer::discovery::{parse_manual_peer_endpoint, DEFAULT_LAN_PORT};
-
-        if self.lan_ws.transfer_active {
-            return;
-        }
-        let manual_txt = Self::get_child_edit_text(self.lan_ws.manual_ip_edit);
-        let trimmed = manual_txt.trim();
-
-        // 1. Serverless Share Code Receive mode: user pasted a `COPY-XXXX-...` share code.
-        //    Both entry points share the same persistent, status-reporting receive session.
-        if trimmed.to_ascii_uppercase().starts_with("COPY-") {
-            let code = trimmed.to_string();
-            self.start_persistent_receive_share_code(code, true);
+        if self.lan_ws.direct.is_some() {
+            self.dispatch_live_p2p_paths(self.selected_lan_queued_paths());
             return;
         }
 
+        let lan_duplex_live = self
+            .lan_ws
+            .service
+            .as_ref()
+            .is_some_and(|s| s.has_active_duplex_session());
+        let wan_duplex_live = self.wan_share_sender.is_some()
+            || (self.lan_ws.share_recv_active
+                && self.lan_ws.duplex_negotiated
+                && self.wan_share_recv_batch_tx.is_some());
+        if self.lan_ws.transfer_active && !lan_duplex_live && !wan_duplex_live {
+            return;
+        }
         let selected_paths = self.selected_lan_queued_paths();
         if selected_paths.is_empty() {
             self.lan_ws.transfer_status_text =
                 crate::ui::i18n::tf("lan.hint.add_files_first").to_string();
             self.invalidate();
+            return;
+        }
+
+        // If already connected via WAN Share Code full-duplex, send directly back over the live
+        // bidirectional socket independently of LAN peer selection.
+        if self.lan_ws.share_recv_active {
+            if self.dispatch_live_p2p_paths(selected_paths.clone()) {
+                self.invalidate();
+                return;
+            }
+            if !self.lan_ws.duplex_negotiated {
+                self.lan_ws.transfer_status_text =
+                    crate::ui::i18n::t("lan.status.one_way_peer").to_string();
+                self.invalidate();
+                return;
+            }
+        }
+
+        if self.wan_share_sender.is_some() {
+            if self.dispatch_live_p2p_paths(selected_paths) {
+                self.invalidate();
+            }
             return;
         }
 
@@ -15411,9 +16006,7 @@ impl MainWindow {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let selected_peer_name = if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else if self.lan_ws.selected_peer >= 0
+        let selected_peer_name = if self.lan_ws.selected_peer >= 0
             && (self.lan_ws.selected_peer as usize) < self.lan_ws.peers.len()
         {
             self.lan_ws.peers[self.lan_ws.selected_peer as usize]
@@ -15424,8 +16017,8 @@ impl MainWindow {
         };
         let local_name = crate::net_transfer::engine::local_hostname();
 
-        // 2. Direct IP:Port or discovered peer(s)
-        if trimmed.is_empty() && !self.lan_ws.checked_peers.is_empty() {
+        // Only dispatch to selected discovery entries.
+        if !self.lan_ws.checked_peers.is_empty() {
             let targets: Vec<std::net::SocketAddrV4> = self
                 .lan_ws
                 .peers
@@ -15479,25 +16072,7 @@ impl MainWindow {
             }
         }
 
-        let target = if !trimmed.is_empty() {
-            match parse_manual_peer_endpoint(trimmed, DEFAULT_LAN_PORT) {
-                Ok(addr) => {
-                    if crate::net_transfer::discovery::is_public_ipv4(*addr.ip()) {
-                        self.lan_ws.transfer_status_text = fill_template(
-                            crate::ui::i18n::t("lan.manual.wan_hint"),
-                            &[addr.port().to_string()],
-                        );
-                        self.invalidate();
-                    }
-                    Some(addr)
-                }
-                Err(e) => {
-                    self.lan_ws.transfer_status_text = e;
-                    self.invalidate();
-                    return;
-                }
-            }
-        } else if self.lan_ws.selected_peer >= 0
+        let target = if self.lan_ws.selected_peer >= 0
             && (self.lan_ws.selected_peer as usize) < self.lan_ws.peers.len()
         {
             let p = &self.lan_ws.peers[self.lan_ws.selected_peer as usize];
@@ -15510,7 +16085,17 @@ impl MainWindow {
             self.lan_ws.target_rows.clear();
             self.lan_ws.target_by_transfer.clear();
             self.lan_ws.multi_pending.clear();
-            self.lan_ws.p2p_live = false;
+            let reused_duplex = self
+                .lan_ws
+                .service
+                .as_ref()
+                .is_some_and(|svc| svc.has_active_duplex_session_for(*target_addr.ip()));
+            self.lan_ws.p2p_live = reused_duplex;
+            if reused_duplex {
+                self.lan_ws.transfer_active = true;
+                self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
+                self.start_motion(240);
+            }
             self.lan_ws.p2p_local_name = local_name;
             self.lan_ws.p2p_peer_name = selected_peer_name;
             self.lan_ws.p2p_payload_is_dir = payload_is_dir;
@@ -15519,6 +16104,7 @@ impl MainWindow {
             if let Some(ref svc) = self.lan_ws.service {
                 svc.send_files_to_peer(target_addr, selected_paths.clone());
             }
+            self.invalidate();
             return;
         }
 
@@ -15540,51 +16126,6 @@ impl MainWindow {
             }
         }
 
-        // 4. If a persistent WAN share session is active (Host or Peer full-duplex), push this batch!
-        if let Some(code) = self.wan_share_sender.as_ref().and_then(|handle| {
-            handle
-                .enqueue_batch(selected_paths.clone())
-                .ok()
-                .map(|_| handle.share_code())
-        }) {
-            self.lan_ws.p2p_live = true;
-            self.lan_ws.transfer_active = true;
-            self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
-            self.lan_ws.p2p_local_name = local_name;
-            if self.lan_ws.p2p_peer_name.is_empty() {
-                self.lan_ws.p2p_peer_name = crate::ui::i18n::t("lan.p2p.wan_peer").to_string();
-            }
-            self.lan_ws.p2p_payload_is_dir = payload_is_dir;
-            self.lan_ws.p2p_current_item = first_item_name;
-            self.lan_ws.p2p_incoming = false;
-            self.start_motion(240);
-            self.lan_ws.transfer_status_text = crate::ui::i18n::fill_template(
-                crate::ui::i18n::tf("lan.status.batch_enqueued"),
-                &[&code],
-            );
-            self.invalidate();
-            return;
-        }
-        if self.lan_ws.share_recv_active {
-            if let Some(ref btx) = self.wan_share_recv_batch_tx {
-                if btx.send(selected_paths.clone()).is_ok() {
-                    self.lan_ws.p2p_live = true;
-                    self.lan_ws.transfer_active = true;
-                    self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
-                    self.lan_ws.p2p_local_name = local_name;
-                    if self.lan_ws.p2p_peer_name.is_empty() {
-                        self.lan_ws.p2p_peer_name =
-                            crate::ui::i18n::t("lan.p2p.wan_peer").to_string();
-                    }
-                    self.lan_ws.p2p_payload_is_dir = payload_is_dir;
-                    self.lan_ws.p2p_current_item = first_item_name;
-                    self.lan_ws.p2p_incoming = false;
-                    self.start_motion(240);
-                    self.invalidate();
-                    return;
-                }
-            }
-        }
         self.lan_ws.transfer_status_text =
             crate::ui::i18n::tf("lan.hint.select_peer_or_wan").to_string();
         self.invalidate();
@@ -15721,30 +16262,23 @@ impl MainWindow {
         }
         self.modal_kind = crate::ui::renderer::FluentModalKind::None;
         self.modal_focused_btn = 0;
-        let to_restore = std::mem::take(&mut self.modal_hidden_children);
+        // Clear the stashed list without blindly calling `SW_SHOW` + `RDW_UPDATENOW` on stale
+        // child HWNDs (Invariants #13 & #16): let tab-gated visibility helpers below own every HWND.
+        self.modal_hidden_children.clear();
         unsafe {
-            for child in to_restore {
-                if !child.is_invalid() && IsWindow(child).as_bool() {
-                    let _ = ShowWindow(child, SW_SHOW);
-                    let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-                        child,
-                        None,
-                        None,
-                        windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                            | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN
-                            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
-                    );
-                }
-            }
             let _ = SetFocus(self.hwnd);
         }
         self.update_edit_position();
         self.update_search_edit_position();
         self.update_workspace_edits_position();
+        if self.fluent_sidebar_tab != TAB_SETTINGS {
+            self.hide_settings_inline_edit(false);
+        }
         self.invalidate();
     }
 
     fn start_wan_share_code_modal(&mut self) {
+        if self.lan_ws.direct.is_some() { return; }
         use crate::net_transfer::udp_transport::LanTransferConfig;
         use crate::ui::i18n::t;
 
@@ -15755,10 +16289,28 @@ impl MainWindow {
         // stops the active share cleanly and resets all P2P progress/speed state.
         if let Some(h) = self.wan_share_sender.take() {
             h.stop();
+            self.toggle_clipboard_portal_sync(false);
+            self.lan_peer_drop_page_open = false;
             self.lan_ws.reset_stopped(t("share.status.stopped").to_string());
+            self.update_workspace_edits_position();
             self.invalidate();
             return;
         }
+        // Always start each new share session with Clipboard Portal sync OFF until opted in.
+        self.toggle_clipboard_portal_sync(false);
+        // Symmetrically, starting a new WAN host share stops any active receive session so the
+        // two modes never stay open simultaneously.
+        if let Some(cancel) = self.wan_share_recv_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.wan_share_recv_clip_tx = None;
+        self.wan_share_recv_batch_tx = None;
+        self.lan_ws.share_recv_active = false;
+        self.lan_peer_drop_page_open = false;
+        self.lan_ws.p2p_live = false;
+        self.lan_ws.duplex_negotiated = false;
+        self.lan_ws.session_transport_mode = None;
+        self.lan_ws.transfer_title.clear();
 
         let cfg = LanTransferConfig::from_settings(&self.settings);
         let share_code_port = self.settings.lan_share_code_port;
@@ -15840,6 +16392,13 @@ impl MainWindow {
     /// Only browser-reachable URLs are encoded (Cloudflare HTTP tunnel → Bore relay → verified WAN
     /// mapping → private/LAN labelled as such). A raw unverified WAN guess is never shown, which is
     /// what made scanned QR codes open an unusable IP page. The QR is cleared when no URL exists.
+    fn clear_share_qr_url(&mut self) {
+        self.modal_share_url.clear();
+        self.modal_share_qr = None;
+        self.modal_share_url_private = false;
+        self.modal_share_url_copied = false;
+    }
+
     fn refresh_share_qr_url(&mut self) {
         use crate::net_transfer::share_code::BrowserUrlKind;
         let (url, private_only) = match self.wan_share_sender.as_ref() {
@@ -15851,6 +16410,7 @@ impl MainWindow {
         };
         self.modal_share_url = url;
         self.modal_share_url_private = private_only;
+        self.modal_share_url_copied = false;
         self.modal_share_qr = if self.modal_share_url.is_empty() {
             None
         } else {
@@ -15918,6 +16478,13 @@ impl MainWindow {
     ) {
         use crate::net_transfer::discovery::MappingMethod;
         use crate::ui::i18n::t;
+
+        // If the user switched to Receive and connected while the host tunnel was still booting,
+        // tear down this stale host session immediately instead of hijacking the UI.
+        if self.lan_ws.share_recv_active {
+            handle.stop();
+            return;
+        }
 
         let code = handle.share_code();
         let method_label = match handle.nat.method {
@@ -16060,7 +16627,7 @@ impl MainWindow {
             .as_ref()
             .map(|h| h.is_e2ee())
             .unwrap_or(false);
-        let has_recv = self.wan_share_recv_clip_tx.is_some();
+        let has_recv = self.wan_share_recv_clip_tx.is_some() || self.lan_ws.direct.is_some();
         if !has_sender && !has_recv {
             return;
         }
@@ -16072,6 +16639,12 @@ impl MainWindow {
         if !manual_trigger && !self.clipboard_echo_guard.should_send_local(&payload) {
             return;
         }
+        if let Some(c) = &self.lan_ws.direct {
+            if matches!(c.state, crate::p2p::State::Connected { .. }) {
+                let _ = c.session.clipboard_tx.send(payload);
+            }
+            return;
+        }
         if has_sender {
             if let Some(h) = &self.wan_share_sender {
                 let _ = h.send_clipboard(payload.clone());
@@ -16081,6 +16654,105 @@ impl MainWindow {
             if tx.send(payload).is_err() {
                 self.wan_share_recv_clip_tx = None;
             }
+        }
+    }
+
+    /// Broadcasts the current checked P2P queue items to any active full-duplex peer so the
+    /// remote client immediately sees which files have been staged before Send is clicked, and
+    /// keeps the WAN HTTP browser download fallback list in sync for phone QR scanners.
+    fn sync_staged_files_to_peer(&mut self) {
+        if !self.lan_ws.transfer_active && self.lan_ws.phase == crate::ui::renderer::P2pPhase::Completed {
+            self.lan_ws.phase = crate::ui::renderer::P2pPhase::Idle;
+        }
+        let checked_paths: Vec<std::path::PathBuf> = self
+            .lan_ws
+            .queued_paths
+            .iter()
+            .filter(|p| !self.lan_ws.queued_excluded.contains(*p))
+            .cloned()
+            .collect();
+        if let Some(h) = &self.wan_share_sender {
+            h.set_shared_paths(checked_paths.clone());
+        }
+        let entries: Vec<crate::net_transfer::duplex_session::StagedFileEntry> = checked_paths
+            .iter()
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok();
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.map(|m| m.len()).unwrap_or(0)
+                };
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                crate::net_transfer::duplex_session::StagedFileEntry {
+                    name,
+                    size_bytes,
+                    is_dir,
+                }
+            })
+            .collect();
+        crate::net_transfer::duplex_session::set_local_staged_files(entries);
+    }
+
+    /// Forwards newly added/selected LAN/P2P paths immediately over any active full-duplex
+    /// session: host (`wan_share_sender` -> peer + live HTTP fallback list), connected WAN receiver
+    /// (`wan_share_recv_batch_tx` -> host over the same bidirectional TCP socket), OR active LAN
+    /// full-duplex stream (`lan_ws.service`).
+    fn dispatch_live_p2p_paths(&mut self, added: Vec<std::path::PathBuf>) -> bool {
+        if let Some(c) = &self.lan_ws.direct {
+            return !added.is_empty() && matches!(c.state, crate::p2p::State::Connected { .. })
+                && c.session.outbound_tx.send(added).is_ok();
+        }
+        if added.is_empty() {
+            return false;
+        }
+        let payload_is_dir = added.iter().any(|p| p.is_dir());
+        let first_item = added
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let sent = if let Some(h) = &self.wan_share_sender {
+            h.enqueue_batch(added).is_ok()
+        } else if self.lan_ws.share_recv_active {
+            if !self.lan_ws.duplex_negotiated {
+                self.lan_ws.transfer_status_text =
+                    crate::ui::i18n::t("lan.status.one_way_peer").to_string();
+                return false;
+            }
+            if let Some(tx) = &self.wan_share_recv_batch_tx {
+                tx.send(added).is_ok()
+            } else {
+                false
+            }
+        } else if let Some(svc) = &self.lan_ws.service {
+            svc.has_active_duplex_session() && svc.enqueue_duplex_batch(added).is_ok()
+        } else {
+            false
+        };
+
+        if sent {
+            self.lan_ws.p2p_live = true;
+            self.lan_ws.transfer_active = true;
+            self.lan_ws.phase = crate::ui::renderer::P2pPhase::Transferring;
+            self.lan_ws.p2p_local_name = crate::net_transfer::engine::local_hostname();
+            if self.lan_ws.p2p_peer_name.is_empty() {
+                self.lan_ws.p2p_peer_name = crate::ui::i18n::t("lan.p2p.wan_peer").to_string();
+            }
+            self.lan_ws.p2p_payload_is_dir = payload_is_dir;
+            if !first_item.is_empty() {
+                self.lan_ws.p2p_current_item = first_item;
+            }
+            self.lan_ws.p2p_incoming = false;
+            self.start_motion(240);
+            true
+        } else {
+            false
         }
     }
 
@@ -16102,6 +16774,11 @@ impl MainWindow {
         }
         // Validate before touching any socket: a typo must produce an inline error, not a
         // never-ending "connecting" state.
+        if trimmed.starts_with(crate::p2p::HOTSPOT_CODE_PREFIX) && close_modal {
+            self.close_fluent_modal();
+            self.start_direct(Some(trimmed), false);
+            return;
+        }
         let payload = match decode_share_code(&trimmed) {
             Ok(payload) => payload,
             Err(e) => {
@@ -16113,9 +16790,32 @@ impl MainWindow {
             }
         };
         self.modal_input_error.clear();
+        if payload.endpoints.iter().any(|ep| ep.ip().is_unspecified()) {
+            if close_modal {
+                self.close_fluent_modal();
+                self.start_direct(Some(trimmed), false);
+            }
+            return;
+        }
+        if self.lan_ws.direct.is_some() { return; }
 
         if let Some(prev) = self.wan_share_recv_cancel.take() {
             prev.store(true, Ordering::SeqCst);
+        }
+        // When the user explicitly connects as a receiver (`close_modal == true`), stop any
+        // previously active or pending WAN host share so it does not keep running in the background.
+        // (`close_modal == false` is reserved for legacy automatic reverse-pairing on the host.)
+        if close_modal {
+            if let Some(h) = self.wan_share_sender.take() {
+                h.stop();
+            }
+            self.toggle_clipboard_portal_sync(false);
+            self.wan_session_pending = false;
+            self.lan_peer_drop_page_open = false;
+            self.lan_ws.p2p_live = false;
+            self.lan_ws.duplex_negotiated = false;
+            self.lan_ws.session_transport_mode = None;
+            self.lan_ws.transfer_title.clear();
         }
         let dest_dir = self
             .lan_ws
@@ -16182,9 +16882,38 @@ impl MainWindow {
         }
         if ch_code == 8 {
             // Backspace
-            self.modal_input_text.pop();
-            if self.modal_kind == FluentModalKind::SpeedLimit {
-                self.modal_speed_mb = self.modal_input_text.parse::<u32>().unwrap_or(0);
+            match self.modal_kind {
+                FluentModalKind::ListEditor => {
+                    self.modal_list_editor.input.pop();
+                }
+                FluentModalKind::JobManager => match self.modal_job_manager.active_field {
+                    0 => { self.modal_job_manager.name.pop(); }
+                    1 => { self.modal_job_manager.source.pop(); }
+                    2 => { self.modal_job_manager.dest.pop(); }
+                    _ => { self.modal_job_manager.schedule.pop(); }
+                },
+                FluentModalKind::QuickMount => {
+                    match self.modal_quick_mount.active_field {
+                        0 => {
+                            self.modal_quick_mount.url.pop();
+                            self.sync_quick_mount_from_url();
+                        }
+                        1 => { self.modal_quick_mount.host.pop(); }
+                        2 => { self.modal_quick_mount.username.pop(); }
+                        _ => {
+                            self.modal_qm_password.pop();
+                            self.modal_quick_mount.password_masked =
+                                "•".repeat(self.modal_qm_password.chars().count());
+                        }
+                    }
+                    self.modal_quick_mount.error.clear();
+                }
+                _ => {
+                    self.modal_input_text.pop();
+                    if self.modal_kind == FluentModalKind::SpeedLimit {
+                        self.modal_speed_mb = self.modal_input_text.parse::<u32>().unwrap_or(0);
+                    }
+                }
             }
             self.invalidate();
             return;
@@ -16192,9 +16921,39 @@ impl MainWindow {
         if ch_code == 22 {
             // Ctrl+V paste
             if let Some(clip) = read_text_from_clipboard(self.hwnd) {
-                self.modal_input_text = clip.trim().to_string();
-                if self.modal_kind == FluentModalKind::SpeedLimit {
-                    self.modal_speed_mb = self.modal_input_text.parse::<u32>().unwrap_or(0);
+                let pasted = clip.trim().to_string();
+                match self.modal_kind {
+                    FluentModalKind::ListEditor => {
+                        self.modal_list_editor.input.push_str(&pasted);
+                    }
+                    FluentModalKind::JobManager => match self.modal_job_manager.active_field {
+                        0 => self.modal_job_manager.name = pasted,
+                        1 => self.modal_job_manager.source = pasted,
+                        2 => self.modal_job_manager.dest = pasted,
+                        _ => self.modal_job_manager.schedule = pasted,
+                    },
+                    FluentModalKind::QuickMount => {
+                        match self.modal_quick_mount.active_field {
+                            0 => {
+                                self.modal_quick_mount.url = pasted;
+                                self.sync_quick_mount_from_url();
+                            }
+                            1 => self.modal_quick_mount.host = pasted,
+                            2 => self.modal_quick_mount.username = pasted,
+                            _ => {
+                                self.modal_qm_password = pasted;
+                                self.modal_quick_mount.password_masked =
+                                    "•".repeat(self.modal_qm_password.chars().count());
+                            }
+                        }
+                        self.modal_quick_mount.error.clear();
+                    }
+                    _ => {
+                        self.modal_input_text = pasted;
+                        if self.modal_kind == FluentModalKind::SpeedLimit {
+                            self.modal_speed_mb = self.modal_input_text.parse::<u32>().unwrap_or(0);
+                        }
+                    }
                 }
                 self.invalidate();
             }
@@ -16218,6 +16977,46 @@ impl MainWindow {
                         self.invalidate();
                     }
                 }
+                FluentModalKind::ListEditor => {
+                    if self.modal_list_editor.input.len() < 260 {
+                        self.modal_list_editor.input.push(ch);
+                        self.invalidate();
+                    }
+                }
+                FluentModalKind::JobManager => {
+                    match self.modal_job_manager.active_field {
+                        0 if self.modal_job_manager.name.len() < 80 => self.modal_job_manager.name.push(ch),
+                        1 if self.modal_job_manager.source.len() < 512 => self.modal_job_manager.source.push(ch),
+                        2 if self.modal_job_manager.dest.len() < 512 => self.modal_job_manager.dest.push(ch),
+                        3 if self.modal_job_manager.schedule.len() < 5 && (ch.is_ascii_digit() || ch == ':') => {
+                            self.modal_job_manager.schedule.push(ch);
+                        }
+                        _ => {}
+                    }
+                    self.invalidate();
+                }
+                FluentModalKind::QuickMount => {
+                    match self.modal_quick_mount.active_field {
+                        0 if self.modal_quick_mount.url.len() < 260 => {
+                            self.modal_quick_mount.url.push(ch);
+                            self.sync_quick_mount_from_url();
+                        }
+                        1 if self.modal_quick_mount.host.len() < 200 => {
+                            self.modal_quick_mount.host.push(ch);
+                        }
+                        2 if self.modal_quick_mount.username.len() < 120 => {
+                            self.modal_quick_mount.username.push(ch);
+                        }
+                        3 if self.modal_qm_password.len() < 120 => {
+                            self.modal_qm_password.push(ch);
+                            self.modal_quick_mount.password_masked =
+                                "•".repeat(self.modal_qm_password.chars().count());
+                        }
+                        _ => {}
+                    }
+                    self.modal_quick_mount.error.clear();
+                    self.invalidate();
+                }
                 _ => {}
             }
         }
@@ -16228,13 +17027,157 @@ impl MainWindow {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000 != 0;
         let btn_count: usize = match self.modal_kind {
             FluentModalKind::SpeedLimit => 8, // 0=Apply, 1=Cancel, 2..7=6 presets
+            FluentModalKind::DirectCodeShow => 2,
             FluentModalKind::ShareCodeShow | FluentModalKind::LanIncomingOffer => 3,
             FluentModalKind::ShareCodeEnter
             | FluentModalKind::ShareCodeDetected
             | FluentModalKind::ConfirmTransfer => 2,
             FluentModalKind::About => 2, // 0=Copy Specs, 1=OK
+            FluentModalKind::ListEditor
+            | FluentModalKind::SmbSharePicker
+            | FluentModalKind::JobManager
+            | FluentModalKind::QuickMount
+            | FluentModalKind::PhoneWebRemote
+            | FluentModalKind::QuickFolders => 2,
             FluentModalKind::None => 0,
         };
+        if matches!(
+            self.modal_kind,
+            FluentModalKind::ListEditor
+                | FluentModalKind::SmbSharePicker
+                | FluentModalKind::JobManager
+                | FluentModalKind::QuickMount
+                | FluentModalKind::PhoneWebRemote
+                | FluentModalKind::QuickFolders
+        ) {
+            match key {
+                VK_ESCAPE_VALUE => self.close_fluent_modal(),
+                VK_TAB_VALUE => {
+                    if self.modal_kind == FluentModalKind::JobManager {
+                        self.modal_job_manager.active_field =
+                            (self.modal_job_manager.active_field + if shift { 3 } else { 1 }) % 4;
+                        self.invalidate();
+                    } else if self.modal_kind == FluentModalKind::QuickMount {
+                        self.modal_quick_mount.active_field =
+                            (self.modal_quick_mount.active_field + if shift { 3 } else { 1 }) % 4;
+                        self.invalidate();
+                    } else if self.modal_kind == FluentModalKind::QuickFolders {
+                        self.modal_quick_folders.tab = 1 - self.modal_quick_folders.tab.min(1);
+                        self.refresh_quick_folders_modal();
+                        self.invalidate();
+                    }
+                }
+                VK_UP_VALUE => {
+                    match self.modal_kind {
+                        FluentModalKind::SmbSharePicker => {
+                            let len = self.modal_smb_picker.shares.len();
+                            if len > 0 {
+                                self.modal_smb_picker.selected =
+                                    (self.modal_smb_picker.selected + len - 1) % len;
+                                self.invalidate();
+                            }
+                        }
+                        FluentModalKind::ListEditor => {
+                            let len = self.modal_list_editor.items.len();
+                            if len > 0 {
+                                let cur = self.modal_list_editor.selected.unwrap_or(0);
+                                self.modal_list_editor.selected = Some((cur + len - 1) % len);
+                                self.invalidate();
+                            }
+                        }
+                        FluentModalKind::JobManager => {
+                            let len = self.modal_job_manager.jobs.len();
+                            if len > 0 {
+                                let cur = self.modal_job_manager.selected.unwrap_or(0);
+                                let next = (cur + len - 1) % len;
+                                self.select_modal_job(next);
+                            }
+                        }
+                        FluentModalKind::QuickFolders => {
+                            let len = self.modal_quick_folders.entries.len();
+                            if len > 0 {
+                                let cur = self.modal_quick_folders.selected.unwrap_or(0);
+                                self.modal_quick_folders.selected = Some((cur + len - 1) % len);
+                                self.invalidate();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                VK_DOWN_VALUE => {
+                    match self.modal_kind {
+                        FluentModalKind::SmbSharePicker => {
+                            let len = self.modal_smb_picker.shares.len();
+                            if len > 0 {
+                                self.modal_smb_picker.selected =
+                                    (self.modal_smb_picker.selected + 1) % len;
+                                self.invalidate();
+                            }
+                        }
+                        FluentModalKind::ListEditor => {
+                            let len = self.modal_list_editor.items.len();
+                            if len > 0 {
+                                let cur = self.modal_list_editor.selected.unwrap_or(0);
+                                self.modal_list_editor.selected = Some((cur + 1) % len);
+                                self.invalidate();
+                            }
+                        }
+                        FluentModalKind::JobManager => {
+                            let len = self.modal_job_manager.jobs.len();
+                            if len > 0 {
+                                let cur = self.modal_job_manager.selected.unwrap_or(0);
+                                let next = (cur + 1) % len;
+                                self.select_modal_job(next);
+                            }
+                        }
+                        FluentModalKind::QuickFolders => {
+                            let len = self.modal_quick_folders.entries.len();
+                            if len > 0 {
+                                let cur = self.modal_quick_folders.selected.unwrap_or(0);
+                                self.modal_quick_folders.selected = Some((cur + 1) % len);
+                                self.invalidate();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                VK_RETURN_VALUE => match self.modal_kind {
+                    FluentModalKind::ListEditor => {
+                        let trimmed = self.modal_list_editor.input.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            for p in crate::ui::list_editor_dialog::split_patterns(&trimmed) {
+                                if !self.modal_list_editor.items.contains(&p) {
+                                    self.modal_list_editor.items.push(p);
+                                }
+                            }
+                            self.modal_list_editor.selected =
+                                self.modal_list_editor.items.len().checked_sub(1);
+                            self.modal_list_editor.input.clear();
+                            self.invalidate();
+                        } else {
+                            self.commit_modal_list_editor();
+                        }
+                    }
+                    FluentModalKind::SmbSharePicker => self.commit_modal_smb_picker(),
+                    FluentModalKind::JobManager => self.load_selected_modal_job(),
+                    FluentModalKind::QuickMount => self.commit_modal_quick_mount(),
+                    FluentModalKind::QuickFolders => {
+                        if let Some(entry) = self
+                            .modal_quick_folders
+                            .selected
+                            .and_then(|i| self.modal_quick_folders.entries.get(i))
+                            .cloned()
+                        {
+                            self.apply_quick_folder_as_destination(&entry.path);
+                            self.close_fluent_modal();
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
         match key {
             VK_ESCAPE_VALUE => self.close_fluent_modal(),
             VK_TAB_VALUE | VK_RIGHT_VALUE | VK_DOWN_VALUE if btn_count > 1 => {
@@ -16305,13 +17248,32 @@ impl MainWindow {
                         self.close_fluent_modal();
                     }
                 }
-                FluentModalKind::ShareCodeShow => match self.modal_focused_btn {
+                FluentModalKind::DirectCodeShow => {
+                if self.modal_focused_btn == 0 {
+                    if self.modal_share_code.is_empty() { return; }
+                    copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
+                    self.modal_share_copied = true;
+                    self.invalidate();
+                } else {
+                    self.close_fluent_modal();
+                    self.stop_direct();
+                }
+            }
+            FluentModalKind::ShareCodeShow => match self.modal_focused_btn {
                     // Ctrl+C copies; Enter closes (the code was auto-copied on open).
                     0 => self.close_fluent_modal(),
                     2 => {
                         if let Some(h) = self.wan_share_sender.take() {
                             h.stop();
                         }
+                        self.toggle_clipboard_portal_sync(false);
+                        self.lan_peer_drop_page_open = false;
+                        self.lan_ws.p2p_live = false;
+                        self.lan_ws.duplex_negotiated = false;
+                        self.lan_ws.session_transport_mode = None;
+                        self.lan_ws.reset_stopped(
+                            crate::ui::i18n::t("share.status.stopped").to_string(),
+                        );
                         self.close_fluent_modal();
                     }
                     _ => self.close_fluent_modal(),
@@ -16340,7 +17302,13 @@ impl MainWindow {
                         self.confirmed_in_app = false;
                     }
                 }
-                FluentModalKind::None => {}
+                FluentModalKind::ListEditor
+                | FluentModalKind::SmbSharePicker
+                | FluentModalKind::JobManager
+                | FluentModalKind::QuickMount
+                | FluentModalKind::PhoneWebRemote
+                | FluentModalKind::QuickFolders
+                | FluentModalKind::None => {}
             },
             _ => {}
         }
@@ -16368,13 +17336,37 @@ impl MainWindow {
             return;
         }
         match self.modal_kind {
+            FluentModalKind::DirectCodeShow => {
+                let code_box = Renderer::pairing_code_box_rect(self.layout.client, self.modal_kind);
+                if !self.modal_share_code.is_empty() && (theme::contains(primary_rc, x, y) || theme::contains(code_box, x, y)) {
+                    copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
+                    self.modal_share_copied = true;
+                    self.invalidate();
+                } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                    self.stop_direct();
+                }
+            }
             FluentModalKind::ShareCodeShow => {
                 let code_box = Renderer::share_code_box_rect(self.layout.client);
+                let qr_zone = theme::rect(
+                    card.right - 24.0 - 134.0,
+                    card.top + 56.0,
+                    card.right - 24.0,
+                    card.top + 230.0,
+                );
                 if theme::contains(code_box, x, y) {
                     // Clicking the code box (or its copy glyph) copies — the footer Copy button is
                     // gone and the code is auto-copied when the dialog opens.
                     copy_text_to_clipboard(self.hwnd, &self.modal_share_code);
                     self.modal_share_copied = true;
+                    self.invalidate();
+                } else if !self.modal_share_url.is_empty()
+                    && (theme::contains(presets[5], x, y) || theme::contains(qr_zone, x, y))
+                {
+                    // Clicking the dedicated "Copy Web Link" button (or QR card) copies the full URL.
+                    copy_text_to_clipboard(self.hwnd, &self.modal_share_url);
+                    self.modal_share_url_copied = true;
                     self.invalidate();
                 } else if theme::contains(primary_rc, x, y)
                     || theme::contains(secondary_rc, x, y)
@@ -16385,8 +17377,14 @@ impl MainWindow {
                     if let Some(h) = self.wan_share_sender.take() {
                         h.stop();
                     }
-                    self.lan_ws.transfer_status_text =
-                        crate::ui::i18n::t("share.status.stopped").to_string();
+                    self.toggle_clipboard_portal_sync(false);
+                    self.lan_peer_drop_page_open = false;
+                    self.lan_ws.p2p_live = false;
+                    self.lan_ws.duplex_negotiated = false;
+                    self.lan_ws.session_transport_mode = None;
+                    self.lan_ws.reset_stopped(
+                        crate::ui::i18n::t("share.status.stopped").to_string(),
+                    );
                     self.close_fluent_modal();
                 } else if theme::contains(presets[0], x, y) {
                     // Regenerate: stop the current session (mapping + tunnel are torn down) and
@@ -16416,6 +17414,33 @@ impl MainWindow {
                     let next = !self.modal_share_clipboard_sync;
                     self.toggle_clipboard_portal_sync(next);
                     self.invalidate();
+                } else if theme::contains(presets[4], x, y) {
+                    let vis_rc = presets[4];
+                    if let Some(h) = &self.wan_share_sender {
+                        let visitors = h.connected_visitors();
+                        let row_h = 28.0f32;
+                        let max_rows = ((theme::height(vis_rc) - 6.0) / row_h).floor().max(1.0) as usize;
+                        for (i, v) in visitors.iter().take(max_rows).enumerate() {
+                            let ry = vis_rc.top + 3.0 + i as f32 * row_h;
+                            let block_rc = theme::rect(vis_rc.right - 74.0, ry + 2.0, vis_rc.right - 6.0, ry + row_h - 4.0);
+                            let kick_rc = theme::rect(block_rc.left - 78.0, ry + 2.0, block_rc.left - 6.0, ry + row_h - 4.0);
+                            if theme::contains(kick_rc, x, y) {
+                                h.kick_visitor(&v.ip);
+                                if matches!(
+                                    v.state,
+                                    crate::net_transfer::http_fallback::ShareVisitorState::P2pPeer
+                                ) {
+                                    h.disconnect_peer();
+                                }
+                                self.invalidate();
+                                break;
+                            } else if theme::contains(block_rc, x, y) {
+                                h.set_visitor_blocked(&v.ip, !v.blocked);
+                                self.invalidate();
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             FluentModalKind::ShareCodeEnter => {
@@ -16504,8 +17529,713 @@ impl MainWindow {
                     self.close_fluent_modal();
                 }
             }
+            FluentModalKind::ListEditor => {
+                let pad = 24.0f32;
+                let footer_top = card.bottom - 68.0;
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    presets[0].bottom + 10.0,
+                    presets[3].left - 10.0,
+                    footer_top - 14.0,
+                );
+                if theme::contains(primary_rc, x, y) {
+                    self.commit_modal_list_editor();
+                } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                } else if theme::contains(presets[1], x, y) {
+                    let trimmed = self.modal_list_editor.input.trim().to_owned();
+                    for p in crate::ui::list_editor_dialog::split_patterns(&trimmed) {
+                        if !self.modal_list_editor.items.contains(&p) {
+                            self.modal_list_editor.items.push(p);
+                        }
+                    }
+                    self.modal_list_editor.selected =
+                        self.modal_list_editor.items.len().checked_sub(1);
+                    self.modal_list_editor.input.clear();
+                    self.invalidate();
+                } else if theme::contains(presets[2], x, y) {
+                    let picked = if self.modal_list_editor.is_folder {
+                        dialogs::browse_for_folder(self.hwnd).map(|p| {
+                            std::path::Path::new(&p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or(p)
+                        })
+                    } else {
+                        dialogs::browse_for_files(self.hwnd).into_iter().next().map(|p| {
+                            std::path::Path::new(&p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or(p)
+                        })
+                    };
+                    if let Some(name) = picked {
+                        if !name.is_empty() && !self.modal_list_editor.items.contains(&name) {
+                            self.modal_list_editor.items.push(name);
+                            self.modal_list_editor.selected =
+                                self.modal_list_editor.items.len().checked_sub(1);
+                        }
+                        self.invalidate();
+                    }
+                } else if theme::contains(presets[3], x, y) {
+                    if let Some(sel) = self.modal_list_editor.selected {
+                        if sel < self.modal_list_editor.items.len() {
+                            self.modal_list_editor.items.remove(sel);
+                            self.modal_list_editor.selected = if self.modal_list_editor.items.is_empty() {
+                                None
+                            } else {
+                                Some(sel.min(self.modal_list_editor.items.len() - 1))
+                            };
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(presets[4], x, y) {
+                    if let Some(sel) = self.modal_list_editor.selected {
+                        if sel > 0 && sel < self.modal_list_editor.items.len() {
+                            self.modal_list_editor.items.swap(sel, sel - 1);
+                            self.modal_list_editor.selected = Some(sel - 1);
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(presets[5], x, y) {
+                    if let Some(sel) = self.modal_list_editor.selected {
+                        if sel + 1 < self.modal_list_editor.items.len() {
+                            self.modal_list_editor.items.swap(sel, sel + 1);
+                            self.modal_list_editor.selected = Some(sel + 1);
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(list_rc, x, y) {
+                    let row = ((y - (list_rc.top + 4.0)) / 30.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_list_editor.items.len() {
+                        self.modal_list_editor.selected = Some(row as usize);
+                        self.invalidate();
+                    }
+                }
+            }
+            FluentModalKind::SmbSharePicker => {
+                let pad = 24.0f32;
+                let footer_top = card.bottom - 68.0;
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    card.top + 94.0,
+                    card.right - pad,
+                    footer_top - 14.0,
+                );
+                if theme::contains(primary_rc, x, y) {
+                    self.commit_modal_smb_picker();
+                } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                } else if theme::contains(list_rc, x, y) {
+                    let row = ((y - (list_rc.top + 4.0)) / 34.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_smb_picker.shares.len() {
+                        let idx = row as usize;
+                        if self.modal_smb_picker.selected == idx {
+                            self.commit_modal_smb_picker();
+                        } else {
+                            self.modal_smb_picker.selected = idx;
+                            self.invalidate();
+                        }
+                    }
+                }
+            }
+            FluentModalKind::JobManager => {
+                let pad = 24.0f32;
+                let footer_top = card.bottom - 68.0;
+                let list_rc = theme::rect(
+                    card.left + pad,
+                    card.top + 60.0,
+                    presets[5].right,
+                    presets[5].top - 8.0,
+                );
+                let src_file = theme::rect(presets[1].right + 4.0, presets[1].top, presets[1].right + 66.0, presets[1].bottom);
+                let src_dir = theme::rect(src_file.right + 4.0, presets[1].top, src_file.right + 66.0, presets[1].bottom);
+                let src_rem = theme::rect(src_dir.right + 4.0, presets[1].top, card.right - pad, presets[1].bottom);
+                let dst_dir = theme::rect(presets[2].right + 4.0, presets[2].top, presets[2].right + 68.0, presets[2].bottom);
+                let dst_rem = theme::rect(dst_dir.right + 4.0, presets[2].top, card.right - pad, presets[2].bottom);
+                let btn_minus = theme::rect(presets[4].right + 4.0, presets[4].top, presets[4].right + 32.0, presets[4].bottom);
+                let btn_plus = theme::rect(btn_minus.right + 4.0, presets[4].top, btn_minus.right + 32.0, presets[4].bottom);
+                let sched_btn = theme::rect(btn_plus.right + 6.0, presets[4].top, card.right - pad, presets[4].bottom);
+                let sched_sec_top = presets[4].bottom + 14.0;
+                let sched_list_rc = theme::rect(
+                    card.left + pad,
+                    sched_sec_top + 26.0,
+                    card.right - pad - 150.0,
+                    footer_top - 10.0,
+                );
+                let btn_rm_task = theme::rect(
+                    sched_list_rc.right + 8.0,
+                    sched_list_rc.top,
+                    card.right - pad,
+                    sched_list_rc.top + 30.0,
+                );
+
+                // Handle quick-pick time popup first if open
+                if self.modal_job_manager.time_picker_open {
+                    let tp = theme::rect(presets[4].left, presets[4].bottom + 4.0, presets[4].left + 216.0, presets[4].bottom + 76.0);
+                    let times = ["00:00", "02:00", "06:00", "12:00", "18:00", "22:00"];
+                    if theme::contains(tp, x, y) {
+                        for (ti, ts) in times.iter().enumerate() {
+                            let col = (ti % 3) as f32;
+                            let row = (ti / 3) as f32;
+                            let tr = theme::rect(tp.left + 6.0 + col * 68.0, tp.top + 6.0 + row * 32.0, tp.left + 70.0 + col * 68.0, tp.top + 34.0 + row * 32.0);
+                            if theme::contains(tr, x, y) {
+                                self.modal_job_manager.schedule = (*ts).to_owned();
+                                self.modal_job_manager.time_picker_open = false;
+                                self.invalidate();
+                                return;
+                            }
+                        }
+                    }
+                    self.modal_job_manager.time_picker_open = false;
+                    self.invalidate();
+                }
+
+                if theme::contains(primary_rc, x, y) {
+                    self.load_selected_modal_job();
+                } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                } else if theme::contains(extra_rc, x, y) {
+                    self.save_modal_job();
+                } else if theme::contains(presets[5], x, y) {
+                    if let Some(sel) = self.modal_job_manager.selected {
+                        if sel < self.modal_job_manager.jobs.len() {
+                            let removed = self.modal_job_manager.jobs.remove(sel);
+                            let _ = crate::platform::jobs::save_jobs(&self.modal_job_manager.jobs);
+                            let _ = crate::platform::jobs::delete_task_scheduler(&removed.name);
+                            self.modal_job_manager.scheduled_tasks =
+                                crate::platform::jobs::list_registered_tasks().unwrap_or_default();
+                            self.modal_job_manager.selected = if self.modal_job_manager.jobs.is_empty() {
+                                None
+                            } else {
+                                Some(sel.min(self.modal_job_manager.jobs.len() - 1))
+                            };
+                            self.modal_job_manager.status = crate::ui::i18n::fill_template(
+                                crate::ui::i18n::t("job.status.deleted"),
+                                &[&removed.name],
+                            );
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(list_rc, x, y) {
+                    let row = ((y - (list_rc.top + 4.0)) / 32.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_job_manager.jobs.len() {
+                        self.select_modal_job(row as usize);
+                    }
+                } else if theme::contains(presets[0], x, y) {
+                    self.modal_job_manager.active_field = 0;
+                    self.invalidate();
+                } else if theme::contains(presets[1], x, y) {
+                    self.modal_job_manager.active_field = 1;
+                    self.invalidate();
+                } else if theme::contains(presets[2], x, y) {
+                    self.modal_job_manager.active_field = 2;
+                    self.invalidate();
+                } else if theme::contains(presets[3], x, y) {
+                    let all = crate::core::types::TransferMode::ALL;
+                    self.modal_job_mode_idx = (self.modal_job_mode_idx + 1) % all.len();
+                    self.modal_job_manager.mode_label =
+                        Self::transfer_mode_display_name(all[self.modal_job_mode_idx]).to_owned();
+                    self.invalidate();
+                } else if theme::contains(presets[4], x, y) {
+                    self.modal_job_manager.active_field = 3;
+                    self.modal_job_manager.time_picker_open = !self.modal_job_manager.time_picker_open;
+                    self.invalidate();
+                } else if theme::contains(btn_minus, x, y) {
+                    self.step_modal_job_time(-15);
+                } else if theme::contains(btn_plus, x, y) {
+                    self.step_modal_job_time(15);
+                } else if theme::contains(src_file, x, y) {
+                    let files = dialogs::browse_for_files(self.hwnd);
+                    if !files.is_empty() {
+                        self.modal_job_manager.source = files.join(";");
+                        self.invalidate();
+                    }
+                } else if theme::contains(src_dir, x, y) {
+                    if let Some(dir) = dialogs::browse_for_folder(self.hwnd) {
+                        self.modal_job_manager.source = dir;
+                        self.invalidate();
+                    }
+                } else if theme::contains(src_rem, x, y) {
+                    if let Some((site, _)) = self.all_mounts().into_iter().next() {
+                        if let Some(url) = crate::ui::remote_folder_picker::pick_remote_folder_modal(
+                            self.hwnd,
+                            &site,
+                            None,
+                            self.is_dark(),
+                            self.dpi,
+                        ) {
+                            self.modal_job_manager.source = url;
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(dst_dir, x, y) {
+                    if let Some(dir) = dialogs::browse_for_folder(self.hwnd) {
+                        self.modal_job_manager.dest = dir;
+                        self.invalidate();
+                    }
+                } else if theme::contains(dst_rem, x, y) {
+                    if let Some((site, _)) = self.all_mounts().into_iter().next() {
+                        if let Some(url) = crate::ui::remote_folder_picker::pick_remote_folder_modal(
+                            self.hwnd,
+                            &site,
+                            None,
+                            self.is_dark(),
+                            self.dpi,
+                        ) {
+                            self.modal_job_manager.dest = url;
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(sched_btn, x, y) {
+                    let name = self.modal_job_manager.name.trim().to_owned();
+                    let time = self.modal_job_manager.schedule.trim().to_owned();
+                    if !name.is_empty() && !time.is_empty() {
+                        self.save_modal_job();
+                        if let Some(job) = self
+                            .modal_job_manager
+                            .jobs
+                            .iter()
+                            .find(|j| j.name == name)
+                            .cloned()
+                        {
+                            match crate::platform::jobs::register_task_scheduler(&job, &time) {
+                                Ok(msg) => {
+                                    self.modal_job_manager.status = msg;
+                                    self.modal_job_manager.scheduled_tasks =
+                                        crate::platform::jobs::list_registered_tasks()
+                                            .unwrap_or_default();
+                                }
+                                Err(e) => {
+                                    self.modal_job_manager.status = e;
+                                }
+                            }
+                            self.invalidate();
+                        }
+                    }
+                } else if theme::contains(sched_list_rc, x, y) {
+                    let row = ((y - (sched_list_rc.top + 3.0)) / 24.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_job_manager.scheduled_tasks.len() {
+                        self.modal_job_manager.selected_task = Some(row as usize);
+                        self.invalidate();
+                    }
+                } else if theme::contains(btn_rm_task, x, y) {
+                    if let Some(sel) = self.modal_job_manager.selected_task {
+                        if let Some(tname) = self.modal_job_manager.scheduled_tasks.get(sel).cloned() {
+                            let stripped = tname.strip_prefix("SuperCopy_").unwrap_or(&tname);
+                            match crate::platform::jobs::delete_task_scheduler(stripped) {
+                                Ok(()) => {
+                                    self.modal_job_manager.scheduled_tasks =
+                                        crate::platform::jobs::list_registered_tasks()
+                                            .unwrap_or_default();
+                                    self.modal_job_manager.selected_task =
+                                        if self.modal_job_manager.scheduled_tasks.is_empty() {
+                                            None
+                                        } else {
+                                            Some(sel.min(self.modal_job_manager.scheduled_tasks.len() - 1))
+                                        };
+                                    self.modal_job_manager.status = crate::ui::i18n::fill_template(
+                                        crate::ui::i18n::t("job.sched.remove_ok"),
+                                        &[&tname],
+                                    );
+                                }
+                                Err(e) => {
+                                    self.modal_job_manager.status = e;
+                                }
+                            }
+                            self.invalidate();
+                        }
+                    }
+                }
+            }
+            FluentModalKind::QuickFolders => {
+                let mut changed = false;
+                if theme::contains(extra_rc, x, y) {
+                    if !self.self_test_mode {
+                        crate::platform::recent_folders::clear_unpinned_default();
+                    }
+                    self.refresh_quick_folders_modal();
+                    changed = true;
+                } else if theme::contains(presets[0], x, y) {
+                    self.modal_quick_folders.tab = 0;
+                    self.refresh_quick_folders_modal();
+                    changed = true;
+                } else if theme::contains(presets[1], x, y) {
+                    self.modal_quick_folders.tab = 1;
+                    self.refresh_quick_folders_modal();
+                    changed = true;
+                } else if theme::contains(presets[2], x, y) {
+                    let list_rc = presets[2];
+                    let row = ((y - (list_rc.top + 4.0)) / 36.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_quick_folders.entries.len() {
+                        let idx = row as usize;
+                        self.modal_quick_folders.selected = Some(idx);
+                        // Check if clicked on the ★ Pin button on the right 38px of the row
+                        if x >= list_rc.right - 40.0 {
+                            let path = self.modal_quick_folders.entries[idx].path.clone();
+                            if !self.self_test_mode {
+                                crate::platform::recent_folders::toggle_pin_default(&path);
+                            }
+                            self.refresh_quick_folders_modal();
+                        }
+                        changed = true;
+                    }
+                } else if theme::contains(primary_rc, x, y) {
+                    if let Some(entry) = self
+                        .modal_quick_folders
+                        .selected
+                        .and_then(|i| self.modal_quick_folders.entries.get(i))
+                        .cloned()
+                    {
+                        self.apply_quick_folder_as_destination(&entry.path);
+                        self.close_fluent_modal();
+                        return;
+                    }
+                } else if theme::contains(secondary_rc, x, y) {
+                    if let Some(entry) = self
+                        .modal_quick_folders
+                        .selected
+                        .and_then(|i| self.modal_quick_folders.entries.get(i))
+                        .cloned()
+                    {
+                        let p = self.active_browser_pane();
+                        let label = std::path::Path::new(&entry.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&entry.path)
+                            .to_string();
+                        self.close_fluent_modal();
+                        self.open_local_browser_in_pane(p, label, entry.path, None);
+                        return;
+                    }
+                }
+                if changed {
+                    self.invalidate();
+                }
+            }
+            FluentModalKind::PhoneWebRemote => {
+                if theme::contains(primary_rc, x, y) {
+                    self.close_fluent_modal();
+                } else if theme::contains(secondary_rc, x, y) {
+                    if let Some(mut s) = self.web_remote.take() {
+                        s.shutdown();
+                    }
+                    self.close_fluent_modal();
+                } else if theme::contains(extra_rc, x, y) {
+                    copy_text_to_clipboard(self.hwnd, &self.modal_phone_remote.url);
+                    self.modal_phone_remote.copied = true;
+                    self.invalidate();
+                } else if theme::contains(presets[0], x, y) {
+                    let dev_rc = presets[0];
+                    if let Some(srv) = &self.web_remote {
+                        let clients = srv.connected_clients();
+                        let row_h = 30.0f32;
+                        let max_rows = ((theme::height(dev_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                        for (i, c) in clients.iter().take(max_rows).enumerate() {
+                            let ry = dev_rc.top + 4.0 + i as f32 * row_h;
+                            let block_rc = theme::rect(dev_rc.right - 76.0, ry + 2.0, dev_rc.right - 6.0, ry + row_h - 4.0);
+                            let kick_rc = theme::rect(block_rc.left - 82.0, ry + 2.0, block_rc.left - 6.0, ry + row_h - 4.0);
+                            if theme::contains(kick_rc, x, y) {
+                                srv.disconnect_client(&c.id);
+                                self.invalidate();
+                                break;
+                            } else if theme::contains(block_rc, x, y) {
+                                srv.set_client_blocked(&c.ip, !c.blocked);
+                                self.invalidate();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            FluentModalKind::QuickMount => {
+                if theme::contains(primary_rc, x, y) {
+                    self.commit_modal_quick_mount();
+                } else if theme::contains(secondary_rc, x, y) {
+                    self.close_fluent_modal();
+                } else if theme::contains(extra_rc, x, y) {
+                    // "Manage Sites ->" jumps straight to the full Remote Sites tab
+                    self.close_fluent_modal();
+                    self.navigate_to(TAB_REMOTE_SITES);
+                } else if theme::contains(presets[0], x, y) {
+                    self.modal_quick_mount.active_field = 0;
+                    self.invalidate();
+                } else if theme::contains(presets[1], x, y) {
+                    self.modal_qm_protocol_idx = (self.modal_qm_protocol_idx + 1) % 6;
+                    self.modal_quick_mount.protocol_label =
+                        Self::quick_mount_protocol_label(self.modal_qm_protocol_idx);
+                    self.invalidate();
+                } else if theme::contains(presets[2], x, y) {
+                    self.modal_quick_mount.active_field = 1;
+                    self.invalidate();
+                } else if theme::contains(presets[3], x, y) {
+                    self.modal_quick_mount.active_field = 2;
+                    self.invalidate();
+                } else if theme::contains(presets[4], x, y) {
+                    self.modal_quick_mount.active_field = 3;
+                    self.invalidate();
+                } else if theme::contains(presets[5], x, y) {
+                    let row = ((y - (presets[5].top + 4.0)) / 30.0).floor() as isize;
+                    if row >= 0 && (row as usize) < self.modal_quick_mount.saved_mounts.len() {
+                        let idx = row as usize;
+                        self.close_fluent_modal();
+                        self.open_mount_browser(idx);
+                    }
+                }
+            }
             FluentModalKind::None => {}
         }
+    }
+
+    fn commit_modal_list_editor(&mut self) {
+        let joined = crate::ui::list_editor_dialog::join_patterns(&self.modal_list_editor.items);
+        if self.modal_list_editor.is_folder {
+            self.settings.filter_exclude_folders = joined;
+        } else {
+            self.settings.filter_exclude_files = joined;
+        }
+        let _ = self.settings.save();
+        self.d2d_settings.saved_flash_t = 1.0;
+        self.d2d_settings
+            .build_snapshot(self.layout.client, &self.settings);
+        self.close_fluent_modal();
+    }
+
+    fn commit_modal_smb_picker(&mut self) {
+        if let Some(share) = self
+            .modal_smb_picker
+            .shares
+            .get(self.modal_smb_picker.selected)
+            .cloned()
+        {
+            let target_host = self.modal_smb_picker.host.clone();
+            let unc_path = format!(r"\\{}\{}", target_host, share);
+            self.site_ws.draft.remote_path = unc_path.clone();
+            Self::set_child_edit_text(self.site_ws.path_edit, &unc_path);
+            let cur_name = Self::get_child_edit_text(self.site_ws.name_edit);
+            if cur_name.trim().is_empty() || cur_name.trim() == "New Connection" {
+                self.site_ws.draft.name = target_host;
+                Self::set_child_edit_text(self.site_ws.name_edit, &self.site_ws.draft.name);
+            }
+        }
+        self.close_fluent_modal();
+    }
+
+    fn step_modal_job_time(&mut self, delta_mins: i32) {
+        let mut parts = self.modal_job_manager.schedule.split(':');
+        let h = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(2);
+        let m = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        let total = (h * 60 + m + delta_mins).rem_euclid(24 * 60);
+        self.modal_job_manager.schedule = format!("{:02}:{:02}", total / 60, total % 60);
+        self.invalidate();
+    }
+
+    fn select_modal_job(&mut self, idx: usize) {
+        if let Some(job) = self.modal_job_manager.jobs.get(idx).cloned() {
+            self.modal_job_manager.selected = Some(idx);
+            self.modal_job_manager.name = job.name;
+            self.modal_job_manager.source = job.source;
+            self.modal_job_manager.dest = job.destination;
+            self.modal_job_manager.schedule = if job.schedule.is_empty() {
+                "02:00".to_owned()
+            } else {
+                job.schedule
+            };
+            let all = crate::core::types::TransferMode::ALL;
+            self.modal_job_mode_idx = all
+                .iter()
+                .position(|m| m.label() == job.mode || Self::transfer_mode_display_name(*m) == job.mode)
+                .unwrap_or(0);
+            self.modal_job_manager.mode_label =
+                Self::transfer_mode_display_name(all[self.modal_job_mode_idx]).to_owned();
+            self.invalidate();
+        }
+    }
+
+    fn save_modal_job(&mut self) {
+        let name = self.modal_job_manager.name.trim().to_owned();
+        let source = self.modal_job_manager.source.trim().to_owned();
+        let dest = self.modal_job_manager.dest.trim().to_owned();
+        if name.is_empty() || source.is_empty() || dest.is_empty() {
+            self.modal_job_manager.status =
+                crate::ui::i18n::t("job.err.required_fields").to_owned();
+            self.invalidate();
+            return;
+        }
+        let all = crate::core::types::TransferMode::ALL;
+        let selected_mode = all[self.modal_job_mode_idx % all.len()];
+        let existing = self
+            .modal_job_manager
+            .jobs
+            .iter()
+            .find(|j| j.name == name)
+            .cloned();
+        let new_job = crate::platform::jobs::JobDefinition {
+            name: name.clone(),
+            source,
+            destination: dest,
+            mode: selected_mode.label().to_owned(),
+            include_filter: existing.as_ref().map(|j| j.include_filter.clone()).unwrap_or_default(),
+            exclude_filter: existing.as_ref().map(|j| j.exclude_filter.clone()).unwrap_or_default(),
+            verify: existing.as_ref().map(|j| j.verify).unwrap_or(false)
+                || selected_mode == crate::core::types::TransferMode::VerifyOnly,
+            preserve_acl: existing.as_ref().map(|j| j.preserve_acl).unwrap_or(false),
+            preserve_timestamps: existing.as_ref().map(|j| j.preserve_timestamps).unwrap_or(true),
+            schedule: self.modal_job_manager.schedule.trim().to_owned(),
+        };
+        if let Some(pos) = self.modal_job_manager.jobs.iter().position(|j| j.name == name) {
+            self.modal_job_manager.jobs[pos] = new_job;
+            self.modal_job_manager.selected = Some(pos);
+        } else {
+            self.modal_job_manager.jobs.push(new_job);
+            self.modal_job_manager.selected = Some(self.modal_job_manager.jobs.len() - 1);
+        }
+        let _ = crate::platform::jobs::save_jobs(&self.modal_job_manager.jobs);
+        self.modal_job_manager.status = crate::ui::i18n::fill_template(
+            crate::ui::i18n::t("job.status.saved"),
+            &[&name],
+        );
+        self.invalidate();
+    }
+
+    fn load_selected_modal_job(&mut self) {
+        let loaded = self
+            .modal_job_manager
+            .selected
+            .and_then(|i| self.modal_job_manager.jobs.get(i).cloned());
+        if let Some(job) = loaded {
+            self.clear_entries();
+            let paths: Vec<String> = job
+                .source
+                .split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.add_paths(&paths);
+            self.set_destination(&job.destination);
+            for m in crate::core::types::TransferMode::ALL {
+                if m.label() == job.mode || Self::transfer_mode_display_name(m) == job.mode {
+                    self.set_transfer_mode(m);
+                    break;
+                }
+            }
+            self.close_fluent_modal();
+        } else {
+            self.modal_job_manager.status =
+                crate::ui::i18n::t("job.status.select_to_load").to_owned();
+            self.invalidate();
+        }
+    }
+
+    fn quick_mount_protocol_label(idx: usize) -> String {
+        match idx % 6 {
+            0 => crate::ui::i18n::t("mount.dialog.proto_unc").to_owned(),
+            1 => "FTPS (21)".to_owned(),
+            2 => "SFTP (22)".to_owned(),
+            3 => "WebDAV (443)".to_owned(),
+            4 => "NFS (2049)".to_owned(),
+            _ => "FTP (21)".to_owned(),
+        }
+    }
+
+    fn sync_quick_mount_from_url(&mut self) {
+        let raw = self.modal_quick_mount.url.trim();
+        let lower = raw.to_ascii_lowercase();
+        if raw.starts_with(r"\\") {
+            self.modal_qm_protocol_idx = 0;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(0);
+            self.modal_quick_mount.host = raw.to_owned();
+        } else if let Some(rest) = lower.strip_prefix("smb://") {
+            self.modal_qm_protocol_idx = 0;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(0);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = format!(r"\\{}", orig.replace('/', r"\"));
+        } else if let Some(rest) = lower.strip_prefix("ftps://") {
+            self.modal_qm_protocol_idx = 1;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(1);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = orig.split('/').next().unwrap_or(orig).to_owned();
+        } else if let Some(rest) = lower.strip_prefix("sftp://") {
+            self.modal_qm_protocol_idx = 2;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(2);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = orig.split('/').next().unwrap_or(orig).to_owned();
+        } else if let Some(rest) = lower
+            .strip_prefix("webdavs://")
+            .or_else(|| lower.strip_prefix("webdav://"))
+            .or_else(|| lower.strip_prefix("https://"))
+            .or_else(|| lower.strip_prefix("http://"))
+        {
+            self.modal_qm_protocol_idx = 3;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(3);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = orig.split('/').next().unwrap_or(orig).to_owned();
+        } else if let Some(rest) = lower.strip_prefix("nfs://") {
+            self.modal_qm_protocol_idx = 4;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(4);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = orig.split('/').next().unwrap_or(orig).to_owned();
+        } else if let Some(rest) = lower.strip_prefix("ftp://") {
+            self.modal_qm_protocol_idx = 5;
+            self.modal_quick_mount.protocol_label = Self::quick_mount_protocol_label(5);
+            let orig = &raw[raw.len() - rest.len()..];
+            self.modal_quick_mount.host = orig.split('/').next().unwrap_or(orig).to_owned();
+        }
+    }
+
+    fn commit_modal_quick_mount(&mut self) {
+        let host_in = self.modal_quick_mount.host.trim().to_owned();
+        let url_in = self.modal_quick_mount.url.trim().to_owned();
+        let target = if !host_in.is_empty() { host_in } else { url_in };
+        if target.is_empty() {
+            self.modal_quick_mount.error =
+                crate::ui::i18n::t("job.err.required_fields").to_owned();
+            self.invalidate();
+            return;
+        }
+        let (protocol, default_port) = match self.modal_qm_protocol_idx % 6 {
+            0 => ("unc", 445u16),
+            1 => ("ftps_explicit", 21u16),
+            2 => ("sftp", 22u16),
+            3 => ("webdavs", 443u16),
+            4 => ("nfs", 2049u16),
+            _ => ("ftp", 21u16),
+        };
+        let (host, port, remote_path) = if protocol == "unc" {
+            let p = if target.starts_with(r"\\") {
+                target.clone()
+            } else {
+                format!(r"\\{}", target.trim_start_matches('\\'))
+            };
+            let h = p.trim_start_matches('\\').split('\\').next().unwrap_or("").to_owned();
+            (h, 445u16, p)
+        } else if let Some((h, p_str)) = target.rsplit_once(':') {
+            (h.to_owned(), p_str.parse::<u16>().unwrap_or(default_port), "/".to_owned())
+        } else {
+            (target.clone(), default_port, "/".to_owned())
+        };
+        let mut site = crate::core::remote::credentials::FtpSite::default();
+        site.name = if host.is_empty() { target.clone() } else { host.clone() };
+        site.protocol = protocol.to_owned();
+        site.host = host;
+        site.port = port;
+        site.user = self.modal_quick_mount.username.trim().to_owned();
+        if !self.modal_qm_password.is_empty() {
+            site.encrypted_password =
+                crate::core::remote::credentials::encrypt_password(&self.modal_qm_password)
+                    .unwrap_or_default();
+        }
+        site.remote_path = remote_path;
+        site.passive = true;
+        let target_id = crate::ui::mounts::mount_identity(&site);
+        self.transient_mounts.push(site);
+        let all = self.all_mounts();
+        let idx = all
+            .iter()
+            .position(|(s, _)| crate::ui::mounts::mount_identity(s) == target_id)
+            .unwrap_or_else(|| all.len().saturating_sub(1));
+        self.close_fluent_modal();
+        self.open_mount_browser(idx);
     }
 
     fn _legacy_about_unused(&mut self) {
@@ -16622,19 +18352,62 @@ impl MainWindow {
         if let Some(srv) = &self.web_remote {
             let url = srv.url_with_pin();
             let pin = srv.pin.clone();
-            let stop = crate::ui::whats_new_dialog::show_phone_remote_dialog(
-                self.hwnd,
-                &url,
-                &pin,
-                self.is_dark(),
-                self.dpi,
-            );
-            if stop {
-                if let Some(mut s) = self.web_remote.take() {
-                    s.shutdown();
-                }
+            let qr = crate::net_transfer::http_fallback::encode_qr_code(&url).ok();
+            self.modal_phone_remote = crate::ui::renderer::ModalPhoneRemoteView {
+                url,
+                pin,
+                qr,
+                copied: false,
+                clients: srv.connected_clients(),
+            };
+            self.open_fluent_modal(crate::ui::renderer::FluentModalKind::PhoneWebRemote);
+        }
+    }
+
+    pub(crate) fn refresh_quick_folders_modal(&mut self) {
+        let store = crate::platform::recent_folders::load_default();
+        let entries = if self.modal_quick_folders.tab == 0 {
+            store.daily_frequent(20)
+        } else {
+            store.recent(20)
+        };
+        let prev_sel = self.modal_quick_folders.selected;
+        self.modal_quick_folders.entries = entries;
+        self.modal_quick_folders.selected = if self.modal_quick_folders.entries.is_empty() {
+            None
+        } else {
+            Some(prev_sel.unwrap_or(0).min(self.modal_quick_folders.entries.len() - 1))
+        };
+    }
+
+    pub(crate) fn open_quick_folders_modal(&mut self) {
+        self.refresh_quick_folders_modal();
+        self.open_fluent_modal(crate::ui::renderer::FluentModalKind::QuickFolders);
+    }
+
+    fn apply_quick_folder_as_destination(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.self_test_mode {
+            crate::platform::recent_folders::record_folder_use(trimmed);
+        }
+        if self.running && self.composer_open {
+            self.composer_draft_destination = trimmed.to_string();
+        } else {
+            self.destination = trimmed.to_string();
+            self.destination_invalid = false;
+            self.destination_error.clear();
+        }
+        if !self.edit.is_invalid() {
+            let wide = to_wide(trimmed);
+            unsafe {
+                let _ = SetWindowTextW(self.edit, PCWSTR::from_raw(wide.as_ptr()));
             }
         }
+        self.update_menu_state();
+        self.invalidate();
     }
 
     fn open_license_dialog(&mut self) {
@@ -16836,6 +18609,12 @@ impl MainWindow {
         };
         self.engine_state = state;
         if is_terminal_state(state) {
+            // A coalesced progress message can trail the terminal state message.
+            if let Some(engine) = self.engine.as_ref() {
+                self.progress = engine.progress();
+                self.has_progress = true;
+                self.snapshot.lock().has_pending_progress = false;
+            }
             self.last_elapsed_seconds = self.run_elapsed_seconds();
             self.running = false;
             self.paused = false;
@@ -18007,9 +19786,14 @@ impl MainWindow {
         if self.edit.is_invalid() {
             return;
         }
-        let family = ui_font_family();
+        let family = theme::resolve_dwrite_font_family(
+            &self.settings.custom_font_name, crate::ui::i18n::current_language());
         let wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
-        let height = -(14 * self.dpi as i32 / 96);
+        let dip = match self.settings.custom_font_size {
+            0 => 14,
+            size => size.clamp(11, 24),
+        };
+        let height = -(dip as i32 * self.dpi as i32 / 96);
         // SAFETY: the face-name string outlives the call; the font is owned by this window.
         let font = unsafe {
             CreateFontW(
@@ -18090,14 +19874,6 @@ impl MainWindow {
                     LPARAM(1),
                 );
             }
-            if !self.lan_ws.manual_ip_edit.is_invalid() {
-                let _ = SendMessageW(
-                    self.lan_ws.manual_ip_edit,
-                    WM_SETFONT,
-                    WPARAM(self.edit_font.0 as usize),
-                    LPARAM(1),
-                );
-            }
         }
     }
 
@@ -18111,17 +19887,6 @@ impl MainWindow {
                     EM_SETCUEBANNER,
                     WPARAM(1),
                     LPARAM(cue.as_ptr() as isize),
-                );
-            }
-        }
-        if !self.search_edit.is_invalid() {
-            let search_cue = to_wide(crate::ui::i18n::tf("fluent.search"));
-            unsafe {
-                let _ = SendMessageW(
-                    self.search_edit,
-                    EM_SETCUEBANNER,
-                    WPARAM(1),
-                    LPARAM(search_cue.as_ptr() as isize),
                 );
             }
         }
@@ -18157,24 +19922,46 @@ impl MainWindow {
             }
             self.sunken_edit_brush = HBRUSH::default();
         }
+        let dark = self.is_dark();
         let background = if self.high_contrast {
             // SAFETY: GetSysColor has no preconditions.
             COLORREF(unsafe { GetSysColor(COLOR_WINDOW) })
-        } else if self.is_dark() {
-            to_color_ref(theme::dark::K_SURFACE)
         } else {
-            to_color_ref(theme::K_SURFACE)
+            to_color_ref(self.renderer.resolved_color_for(dark, theme::ColorToken::Surface))
         };
         let sunken_bg = if self.high_contrast {
             COLORREF(unsafe { GetSysColor(COLOR_WINDOW) })
-        } else if self.is_dark() {
-            to_color_ref(theme::dark::K_SURFACE_SUNKEN)
         } else {
-            to_color_ref(theme::K_SURFACE_SUNKEN)
+            to_color_ref(self.renderer.resolved_color_for(dark, theme::ColorToken::SurfaceSunken))
         };
         // SAFETY: CreateSolidBrush allocates a GDI object owned by this window.
         self.edit_brush = unsafe { CreateSolidBrush(background) };
         self.sunken_edit_brush = unsafe { CreateSolidBrush(sunken_bg) };
+        // Repaint only currently visible child EDIT HWNDs so hidden startup controls never flash.
+        let child_edits = [
+            self.edit,
+            self.search_edit,
+            self.path_edit,
+            self.filter_edit,
+            self.settings_inline_edit,
+            self.site_ws.name_edit,
+            self.site_ws.host_edit,
+            self.site_ws.port_edit,
+            self.site_ws.user_edit,
+            self.site_ws.pass_edit,
+            self.site_ws.path_edit,
+            self.site_ws.timeout_edit,
+            self.site_ws.keepalive_edit,
+        ];
+        for hwnd in child_edits {
+            if !hwnd.is_invalid()
+                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool()
+            {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, true);
+                }
+            }
+        }
     }
 
     fn refresh_accessibility_settings(&mut self) {
@@ -18183,6 +19970,9 @@ impl MainWindow {
         let high_contrast_changed = high_contrast != self.high_contrast;
         self.high_contrast = high_contrast;
         self.reduced_motion = reduced_motion;
+        let material = if high_contrast { "solid" } else { &self.settings.backdrop_material };
+        self.renderer.set_backdrop_material(self.hwnd, material);
+        self.invalidate();
 
         if high_contrast_changed {
             // Brushes are cached per render target; drop them once so the next frame rebuilds
@@ -18294,6 +20084,13 @@ impl MainWindow {
     }
 
     fn add_paths(&mut self, paths: &[String]) {
+        self.add_paths_with_metadata(paths, &[]);
+    }
+
+    fn add_paths_with_metadata(&mut self, paths: &[String], entries: &[ScanEntry]) {
+        let metadata: HashMap<_, _> = entries.iter().map(|entry| (
+            path_key(&entry.path), (entry.is_directory, entry.size),
+        )).collect();
         if paths.is_empty() {
             return;
         }
@@ -18312,11 +20109,13 @@ impl MainWindow {
                     continue;
                 }
                 let key = path_key(&path);
-                if !draft_keys.insert(key) {
+                if !draft_keys.insert(key.clone()) {
                     continue;
                 }
                 let is_ftp = path_utils::is_remote_url(&path);
-                let (is_directory, size) = if is_ftp {
+                let (is_directory, size) = if let Some(&known) = metadata.get(&key) {
+                    known
+                } else if is_ftp {
                     let last_seg = path_utils::get_file_name(&path);
                     let is_dir = path.ends_with('/') || last_seg.is_empty() || !last_seg.contains('.');
                     (is_dir, 0)
@@ -18363,7 +20162,9 @@ impl MainWindow {
                 continue;
             }
             let is_ftp = path_utils::is_remote_url(&path);
-            let (is_directory, size) = if is_ftp {
+            let (is_directory, size) = if let Some(&known) = metadata.get(&key) {
+                    known
+                } else if is_ftp {
                 let last_seg = path_utils::get_file_name(&path);
                 let is_dir = path.ends_with('/') || last_seg.is_empty() || !last_seg.contains('.');
                 (is_dir, 0)
@@ -18540,6 +20341,9 @@ impl MainWindow {
                     let _ = SetWindowTextW(self.edit, PCWSTR::from_raw(wide.as_ptr()));
                 }
             }
+            if !self.self_test_mode {
+                crate::platform::recent_folders::record_folder_use(&path);
+            }
             // EN_CHANGE updates `destination`; force it in case the text was identical.
             self.destination = path;
             self.destination_invalid = false;
@@ -18654,15 +20458,23 @@ impl MainWindow {
         kind: JobKind,
         mode: TransferMode,
     ) {
+        self.enqueue_transfer_batch_with_metadata(sources, destination, kind, mode, Vec::new());
+    }
+
+    fn enqueue_transfer_batch_with_metadata(
+        &mut self, sources: Vec<String>, destination: String, kind: JobKind, mode: TransferMode,
+        browser_sources: Vec<ScanEntry>,
+    ) {
         if sources.is_empty() {
             return;
         }
-        let first_is_dir = sources
-            .first()
-            .map(|p| !path_utils::is_remote_url(p) && path_utils::directory_exists(p))
-            .unwrap_or(false);
+        let first_is_dir = browser_sources.first().map_or_else(
+            || sources.first().is_some_and(|p| !path_utils::is_remote_url(p) && path_utils::directory_exists(p)),
+            |entry| entry.is_directory,
+        );
         if !self.running {
             let batch = PendingTransferBatch {
+                browser_sources,
                 id: self.next_batch_id,
                 sources,
                 destination,
@@ -18677,6 +20489,7 @@ impl MainWindow {
         let id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.saturating_add(1);
         self.pending_batches.push_back(PendingTransferBatch {
+                browser_sources,
             id,
             sources,
             destination,
@@ -18690,7 +20503,7 @@ impl MainWindow {
 
     fn start_pending_batch(&mut self, batch: PendingTransferBatch) {
         self.clear_entries();
-        self.add_paths(&batch.sources);
+        self.add_paths_with_metadata(&batch.sources, &batch.browser_sources);
         if !batch.destination.is_empty() {
             self.set_destination(&batch.destination);
         }
@@ -18812,6 +20625,9 @@ impl MainWindow {
             self.destination_error.clear();
         }
 
+        if !self.self_test_mode && !normalized_destination.is_empty() {
+            crate::platform::recent_folders::record_folder_use(&normalized_destination);
+        }
         let ctrl_down = self.settings.ctrl_execute_confirm
             && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         // `--no-confirm` (Integration → "Don't confirm in Copy(drag&drop) / Move / Paste")
@@ -19365,9 +21181,6 @@ impl MainWindow {
         self.result_text.clear();
         self.paused = false;
         self.engine_state = EngineState::Queued;
-        // SAFETY: GetTickCount64 has no preconditions.
-        self.run_start_tick = unsafe { GetTickCount64() };
-        self.last_elapsed_seconds = 0;
         self.display_progress = 0.0;
         self.stop_motion();
         self.build_entry_index();
@@ -19435,6 +21248,8 @@ impl MainWindow {
         options.log_ads_errors = self.settings.log_ads_errors;
         options.file_log_path = self.settings.effective_log_path();
         options.large_fetch = self.settings.large_fetch;
+        options.enhanced_media = self.settings.enhanced_media;
+        options.cloud_placeholder_policy = self.settings.cloud_placeholder_policy;
         options.disk_aware_queue = self.settings.disk_aware_queue;
         if options.undo_log_path.is_none()
             && !options.transfer_mode.is_delete()
@@ -19449,6 +21264,41 @@ impl MainWindow {
             );
         }
 
+        // A single worker asks for consent per batch. The UI never waits on COM or disk I/O.
+        let history = if self.unattended || self.self_test_mode || options.dry_run {
+            None
+        } else {
+            let snapshot = Arc::clone(&self.snapshot);
+            let generation = snapshot.run_generation.load(Ordering::Acquire);
+            let hwnd = self.hwnd.0 as usize;
+            let consent = std::sync::OnceLock::new();
+            Some(Arc::new(move |cancel: &AtomicBool| *consent.get_or_init(|| {
+                use crate::platform::file_history::request_windows_backup;
+                if request_windows_backup().is_ok() {
+                    return true;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                {
+                    let mut state = snapshot.lock();
+                    if generation != snapshot.run_generation.load(Ordering::Acquire) { return false; }
+                    state.history_reply = Some((generation, tx));
+                }
+                if unsafe { PostMessageW(HWND(hwnd as _), MSG_HISTORY_CONSENT, WPARAM(0), LPARAM(0)) }.is_err() {
+                    return false;
+                }
+                while !cancel.load(Ordering::Acquire) && generation == snapshot.run_generation.load(Ordering::Acquire) {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(answer) => return answer,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                        Err(_) => {}
+                    }
+                }
+                false
+            })) as crate::core::engine::HistoryConsent)
+        };
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_history_consent(history);
+        }
         crate::core::engine::clear_failure_details();
         let started = self
             .engine
@@ -19529,8 +21379,22 @@ impl MainWindow {
     }
 
     fn apply_background_image_setting(&mut self) {
-        self.renderer.set_accent_color(&self.settings.accent_color);
-        apply_window_backdrop_material(self.hwnd, &self.settings.backdrop_material);
+        self.renderer.apply_style_config(&self.settings);
+        self.rebuild_edit_brush();
+        let material = if self.high_contrast { "solid" } else { &self.settings.backdrop_material };
+        self.renderer.set_backdrop_material(self.hwnd, material);
+        if !self.hwnd.is_invalid() {
+            // Repaint the Win32 backing surface as well as the composition visual.
+            unsafe { let _ = InvalidateRect(self.hwnd, None, BOOL(1)); }
+        }
+        let is_live_girl =
+            crate::ui::puppet::PuppetSource::from_setting(&self.settings.background_image).is_some();
+        if is_live_girl {
+            if !self.reduced_motion {
+                self.start_motion(500);
+            }
+            return;
+        }
         let raw = self.settings.background_image.trim().to_string();
         if let Some(preset_path) = crate::ui::background::resolve_preset_path(&raw) {
             self.renderer
@@ -19725,7 +21589,7 @@ impl MainWindow {
             failed_files: self.progress.failed_files,
             skipped_files: self.progress.skipped_files,
             total_bytes: self.progress.total_bytes,
-            elapsed_ms: 0,
+            elapsed_ms: self.run_elapsed_seconds().saturating_mul(1000),
             entries,
         };
         match report.export_html(&html_path).and_then(|_| report.export_csv(&csv_path)) {
@@ -20118,6 +21982,10 @@ impl MainWindow {
             for idx in 0..self.lan_ws.peers.len().min(12) {
                 add(UiHit::LanSelectPeer(idx));
             }
+            if crate::p2p::wireless_available() {
+                add(UiHit::LanDirect);
+                if self.lan_ws.direct.is_none() { add(UiHit::LanHotspot); }
+            }
             add(UiHit::LanSend);
             add(UiHit::LanShareCode);
             add(UiHit::LanEnterCode);
@@ -20459,11 +22327,7 @@ impl MainWindow {
                     added.push(pb);
                 }
                 if !added.is_empty() {
-                    if let Some(h) = &self.wan_share_sender {
-                        let _ = h.enqueue_batch(added);
-                    }
-                    self.lan_peer_drop_page_open = false;
-                    self.update_workspace_edits_position();
+                    self.sync_staged_files_to_peer();
                 }
                 self.invalidate();
                 return;
@@ -20479,19 +22343,46 @@ impl MainWindow {
                     added.push(pb);
                 }
                 if !added.is_empty() {
-                    if let Some(h) = &self.wan_share_sender {
-                        let _ = h.enqueue_batch(added);
-                    }
-                    self.lan_peer_drop_page_open = false;
-                    self.update_workspace_edits_position();
+                    self.sync_staged_files_to_peer();
                 }
                 self.invalidate();
                 return;
             }
+            UiHit::LanDropSend => {
+                let checked: Vec<std::path::PathBuf> = self
+                    .lan_ws
+                    .queued_paths
+                    .iter()
+                    .filter(|p| !self.lan_ws.queued_excluded.contains(*p))
+                    .cloned()
+                    .collect();
+                if !checked.is_empty() && self.dispatch_live_p2p_paths(checked) {
+                    self.invalidate();
+                }
+                return;
+            }
+            UiHit::LanShowShareCode => {
+                if self.lan_ws.direct.is_some() {
+                    self.clear_share_qr_url();
+                    self.open_fluent_modal(crate::ui::renderer::FluentModalKind::DirectCodeShow);
+                } else if self.wan_share_sender.is_some() {
+                    self.refresh_share_qr_url();
+                    self.open_fluent_modal(crate::ui::renderer::FluentModalKind::ShareCodeShow);
+                }
+                return;
+            }
             UiHit::LanDropDisconnect => {
+                if self.lan_ws.direct.is_some() { self.stop_direct(); return; }
                 if let Some(h) = self.wan_share_sender.take() {
                     h.stop();
                 }
+                self.toggle_clipboard_portal_sync(false);
+                if let Some(cancel) = self.wan_share_recv_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                self.wan_share_recv_clip_tx = None;
+                self.wan_share_recv_batch_tx = None;
+                self.lan_ws.share_recv_active = false;
                 self.lan_ws.p2p_live = false;
                 self.lan_peer_drop_page_open = false;
                 self.lan_ws.reset_stopped(
@@ -20501,12 +22392,27 @@ impl MainWindow {
                 self.invalidate();
                 return;
             }
-            UiHit::LanRefreshNetwork => {
-                if let Some(service) = &self.lan_ws.service {
-                    service.refresh_network();
+            UiHit::LanHotspot => {
+                self.start_direct(None, true);
+                return;
+            }
+            UiHit::LanDirect => {
+                if self.lan_ws.direct.is_some() { self.stop_direct(); }
+                else { self.start_direct(None, false); }
+                return;
+            }
+            UiHit::LanRefreshNetwork | UiHit::LanRefreshPeers => {
+                if !self.reduced_motion {
+                    self.lan_ws.refresh_started = Some(Instant::now());
+                    unsafe { let _ = SetTimer(self.hwnd, LAN_REFRESH_TIMER_ID, 33, None); }
                 }
-                self.lan_ws.transfer_status_text =
-                    crate::ui::i18n::t("lan.refresh_ip").to_string();
+                if let Some(service) = &self.lan_ws.service {
+                    if hit == UiHit::LanRefreshPeers {
+                        service.refresh_peers();
+                    } else {
+                        service.refresh_network();
+                    }
+                }
                 self.invalidate();
                 return;
             }
@@ -20515,7 +22421,8 @@ impl MainWindow {
                     crate::ui::i18n::tf("lan.firewall.waiting_uac").to_string();
                 let hwnd_raw = self.hwnd.0 as isize;
                 // Authorize the LAN listener port and the fixed share-code port in one UAC prompt.
-                let mut ports: Vec<u16> = Vec::new();
+                let mut ports: Vec<u16> = self.lan_ws.direct.as_ref()
+                    .map(|controller| vec![controller.port]).unwrap_or_default();
                 for port in [self.lan_ws.active_port, self.settings.lan_share_code_port] {
                     if !ports.contains(&port) {
                         ports.push(port);
@@ -20559,7 +22466,16 @@ impl MainWindow {
                 return;
             }
             UiHit::LanAddFiles | UiHit::LanDropZone => {
-                if self.lan_ws.transfer_active {
+                let live_duplex = self.wan_share_sender.is_some()
+                    || (self.lan_ws.share_recv_active
+                        && self.lan_ws.duplex_negotiated
+                        && self.wan_share_recv_batch_tx.is_some())
+                    || self
+                        .lan_ws
+                        .service
+                        .as_ref()
+                        .is_some_and(|s| s.has_active_duplex_session());
+                if self.lan_ws.transfer_active && !live_duplex {
                     return;
                 }
                 let picked = dialogs::browse_for_files(self.hwnd);
@@ -20569,11 +22485,21 @@ impl MainWindow {
                         self.lan_ws.queued_paths.push(pb);
                     }
                 }
+                self.sync_staged_files_to_peer();
                 self.invalidate();
                 return;
             }
             UiHit::LanAddFolder => {
-                if self.lan_ws.transfer_active {
+                let live_duplex = self.wan_share_sender.is_some()
+                    || (self.lan_ws.share_recv_active
+                        && self.lan_ws.duplex_negotiated
+                        && self.wan_share_recv_batch_tx.is_some())
+                    || self
+                        .lan_ws
+                        .service
+                        .as_ref()
+                        .is_some_and(|s| s.has_active_duplex_session());
+                if self.lan_ws.transfer_active && !live_duplex {
                     return;
                 }
                 let picked = dialogs::browse_for_folders(self.hwnd);
@@ -20583,6 +22509,7 @@ impl MainWindow {
                         self.lan_ws.queued_paths.push(pb);
                     }
                 }
+                self.sync_staged_files_to_peer();
                 self.invalidate();
                 return;
             }
@@ -20592,6 +22519,7 @@ impl MainWindow {
                 }
                 self.lan_ws.queued_paths.clear();
                 self.lan_ws.queued_excluded.clear();
+                self.sync_staged_files_to_peer();
                 self.invalidate();
                 return;
             }
@@ -20600,6 +22528,7 @@ impl MainWindow {
                     if !self.lan_ws.queued_excluded.insert(p.clone()) {
                         self.lan_ws.queued_excluded.remove(&p);
                     }
+                    self.sync_staged_files_to_peer();
                     self.invalidate();
                 }
                 return;
@@ -20608,6 +22537,7 @@ impl MainWindow {
                 if idx < self.lan_ws.queued_paths.len() {
                     let removed = self.lan_ws.queued_paths.remove(idx);
                     self.lan_ws.queued_excluded.remove(&removed);
+                    self.sync_staged_files_to_peer();
                     self.invalidate();
                 }
                 return;
@@ -20637,13 +22567,29 @@ impl MainWindow {
                     if !self.lan_ws.checked_peers.insert(addr) {
                         self.lan_ws.checked_peers.remove(&addr);
                     }
-                    Self::set_child_edit_text(self.lan_ws.manual_ip_edit, "");
                     self.invalidate();
                 }
                 return;
             }
             UiHit::LanSend => {
-                if self.lan_ws.transfer_active || self.lan_ws.queued_paths.is_empty() {
+                if self.lan_ws.queued_paths.is_empty() {
+                    return;
+                }
+                // If already connected over a live full-duplex P2P session (either as share host
+                // OR as connected receiver), push checked items directly over the active duplex
+                // stream so both PCs can send bidirectionally without reconnecting.
+                let checked: Vec<std::path::PathBuf> = self
+                    .lan_ws
+                    .queued_paths
+                    .iter()
+                    .filter(|p| !self.lan_ws.queued_excluded.contains(*p))
+                    .cloned()
+                    .collect();
+                if !checked.is_empty() && self.dispatch_live_p2p_paths(checked) {
+                    self.invalidate();
+                    return;
+                }
+                if self.lan_ws.transfer_active {
                     return;
                 }
                 self.start_lan_send();
@@ -20651,6 +22597,14 @@ impl MainWindow {
             }
             UiHit::LanShareCode => {
                 self.start_wan_share_code_modal();
+                return;
+            }
+            UiHit::LanRecvSendBack => {
+                if self.lan_ws.share_recv_active && self.lan_ws.p2p_live && self.lan_ws.duplex_negotiated {
+                    self.lan_peer_drop_page_open = true;
+                    self.update_workspace_edits_position();
+                    self.invalidate();
+                }
                 return;
             }
             UiHit::LanEnterCode | UiHit::EmptyShareCode => {
@@ -20702,7 +22656,7 @@ impl MainWindow {
                     let cur = self.settings.lan_transport_mode.as_str();
                     let is_auto = cur == "auto" || cur == "duplex";
                     let menu = crate::ui::fluent_menu::FluentMenu::new()
-                        .item(1, crate::ui::i18n::t("lan.mode.auto"))
+                        .item(1, crate::ui::i18n::t("lan.mode.duplex"))
                         .checked(is_auto)
                         .item(2, crate::ui::i18n::t("lan.mode.udp"))
                         .checked(cur == "udp")
@@ -20720,7 +22674,7 @@ impl MainWindow {
                         self.settings.lan_transport_mode = match choice {
                             2 => "udp".to_owned(),
                             3 => "tcp".to_owned(),
-                            _ => "auto".to_owned(),
+                            _ => "duplex".to_owned(),
                         };
                         let _ = self.settings.save();
                         if let Some(ref svc) = self.lan_ws.service {
@@ -20810,37 +22764,13 @@ impl MainWindow {
                     if shares.len() == 1 {
                         unc_path = format!(r"\\{}\{}", target_host, shares[0]);
                     } else if shares.len() > 1 {
-                        let items: Vec<String> = shares
-                            .iter()
-                            .map(|s| format!(r"\\{}\{}", target_host, s))
-                            .collect();
-                        let spec = crate::ui::fluent_dialog::FluentFormSpec::new(
-                            crate::ui::i18n::t("smb.picker.title"),
-                        )
-                        .width_dip(480)
-                        .field(crate::ui::fluent_dialog::FluentField::list(
-                            "share",
-                            &format!("{} ({})", crate::ui::i18n::t("smb.picker.subtitle"), target_host),
-                            items,
-                            Some(0),
-                            180,
-                        ))
-                        .button(crate::ui::i18n::t("settings.btn.cancel"), false)
-                        .button(crate::ui::i18n::t("settings.btn.ok"), true);
-                        if let Some(res) = crate::ui::fluent_dialog::show_fluent_form(
-                            self.hwnd,
-                            &spec,
-                            self.is_dark(),
-                            self.dpi,
-                        ) {
-                            if res.button_index == 1 {
-                                if let Some(s_idx) = res.index("share") {
-                                    if let Some(share) = shares.get(s_idx) {
-                                        unc_path = format!(r"\\{}\{}", target_host, share);
-                                    }
-                                }
-                            }
-                        }
+                        self.modal_smb_picker = crate::ui::renderer::ModalSmbPickerView {
+                            host: target_host.clone(),
+                            shares,
+                            selected: 0,
+                        };
+                        self.open_fluent_modal(crate::ui::renderer::FluentModalKind::SmbSharePicker);
+                        return;
                     }
                     self.site_ws.draft.remote_path = unc_path.clone();
                     Self::set_child_edit_text(self.site_ws.path_edit, &unc_path);
@@ -20900,6 +22830,20 @@ impl MainWindow {
             }
             UiHit::SiteKnownHostsToggle => {
                 self.site_ws.draft.use_user_known_hosts = !self.site_ws.draft.use_user_known_hosts;
+                self.invalidate();
+                return;
+            }
+            UiHit::SiteEditField(idx) => {
+                self.site_ws.focused_field = Some(idx);
+                self.update_workspace_edits_position();
+                let edits = self.site_ws.all_edits();
+                if let Some(&h) = edits.get(idx as usize) {
+                    if !h.is_invalid() {
+                        unsafe {
+                            let _ = SetFocus(h);
+                        }
+                    }
+                }
                 self.invalidate();
                 return;
             }
@@ -21356,7 +23300,8 @@ impl MainWindow {
                 if !self.search_edit.is_invalid() {
                     // SAFETY: the EDIT is live.
                     unsafe {
-                        let _ = SetFocus(self.search_edit);
+                        let _ = ShowWindow(self.search_edit, SW_SHOW);
+                    let _ = SetFocus(self.search_edit);
                     }
                 }
                 self.focused = UiHit::SearchBox;
@@ -21913,15 +23858,7 @@ impl MainWindow {
     // ---- Motion ------------------------------------------------------------------------------
 
     fn target_progress(&self) -> f32 {
-        if self.progress.total_bytes > 0 {
-            return (self.progress.completed_bytes as f64 / self.progress.total_bytes as f64)
-                .clamp(0.0, 1.0) as f32;
-        }
-        if self.progress.total_files > 0 {
-            return (self.progress.completed_files as f64 / self.progress.total_files as f64)
-                .clamp(0.0, 1.0) as f32;
-        }
-        0.0
+        transfer_fraction(&self.progress, self.engine_state)
     }
 
     fn snap_progress(&mut self) {
@@ -22164,6 +24101,36 @@ impl MainWindow {
                 );
             }
             keep_alive = true;
+        }
+
+        // 6.2 Live2D-style multi-layer puppet / Cubism procedural motion (breathing, sway, hair, parallax, blink)
+        if crate::ui::puppet::PuppetSource::from_setting(&self.settings.background_image).is_some()
+            && !self.reduced_motion
+            && !self.is_minimized()
+        {
+            let focused = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                == self.hwnd;
+            if focused || !self.settings.glass_freeze_unfocused {
+                self.live_girl_phase = (self.live_girl_phase + dt) % 3600.0;
+                let w = theme::width(self.layout.client).max(1.0);
+                let h = theme::height(self.layout.client).max(1.0);
+                let target_nx = if self.cursor_inside {
+                    ((self.cursor_x / w) * 2.0 - 1.0).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let target_ny = if self.cursor_inside {
+                    ((self.cursor_y / h) * 2.0 - 1.0).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let f = damp(6.0);
+                self.live_girl_nx += (target_nx - self.live_girl_nx) * f;
+                self.live_girl_ny += (target_ny - self.live_girl_ny) * f;
+                let target_tx = if self.running { 1.0 } else { 0.0 };
+                self.live_girl_transfer_t += (target_tx - self.live_girl_transfer_t) * damp(5.0);
+                keep_alive = true;
+            }
         }
 
         // 6.5 File-list clear broom sweep & remove slide-out-right animations
@@ -23054,11 +25021,61 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
             result.hit = UiHit::SiteMount;
             return result;
         }
+        // Check Site Manager text field rects so clicking any frosted glass input opens its native EDIT.
+        let is_unc = window.site_ws.draft.protocol == "unc";
+        let show_creds = vis.show_credentials || (is_unc && window.site_ws.unc_custom_auth);
+        if window.site_ws.active_tab == 0 {
+            let tab0_fields: &[(u8, bool, D2D_RECT_F)] = &[
+                (0, true, layout.site_field_name),
+                (1, vis.show_host_port, layout.site_field_host),
+                (2, vis.show_host_port, layout.site_field_port),
+                (
+                    3,
+                    show_creds,
+                    if is_unc {
+                        layout.site_unc_field_user
+                    } else {
+                        layout.site_field_user
+                    },
+                ),
+                (
+                    4,
+                    show_creds,
+                    if is_unc {
+                        layout.site_unc_field_pass
+                    } else {
+                        layout.site_field_pass
+                    },
+                ),
+                (5, true, layout.site_field_path),
+            ];
+            for &(idx, enabled, rc) in tab0_fields {
+                if enabled && contains(rc) {
+                    result.hit = UiHit::SiteEditField(idx);
+                    return result;
+                }
+            }
+        } else if window.site_ws.active_tab == 1 {
+            if contains(layout.site_field_timeout) {
+                result.hit = UiHit::SiteEditField(6);
+                return result;
+            }
+            if contains(layout.site_field_keepalive_secs) {
+                result.hit = UiHit::SiteEditField(7);
+                return result;
+            }
+        }
         return result;
     }
 
     if window.fluent_sidebar_tab == TAB_LAN_TRANSFER {
+        let showing_completed_rows = window.lan_ws.phase == crate::ui::renderer::P2pPhase::Completed
+            && window.lan_ws.activity[window.lan_ws.activity_dir].has_files();
         if window.lan_peer_drop_page_open && window.lan_ws.p2p_live {
+            if window.wan_share_sender.is_some() && contains(layout.lan_drop_show_code) {
+                result.hit = UiHit::LanShowShareCode;
+                return result;
+            }
             if contains(layout.lan_drop_disconnect) {
                 result.hit = UiHit::LanDropDisconnect;
                 return result;
@@ -23071,6 +25088,29 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 result.hit = UiHit::LanDropAddFolder;
                 return result;
             }
+            if contains(layout.lan_drop_send) {
+                result.hit = UiHit::LanDropSend;
+                return result;
+            }
+            if !window.lan_ws.transfer_active && !showing_completed_rows
+                && !window.lan_ws.queued_paths.is_empty() && contains(layout.lan_drop_list_area) {
+                let list_box = layout.lan_drop_list_area;
+                let row_h = 28.0f32;
+                let max_rows =
+                    ((theme::height(list_box) - 8.0) / row_h).floor().max(1.0) as usize;
+                let rel_y = dip_y - (list_box.top + 4.0);
+                if rel_y >= 0.0 {
+                    let idx = (rel_y / row_h).floor() as usize;
+                    if idx < window.lan_ws.queued_paths.len().min(max_rows) {
+                        if dip_x >= list_box.right - 30.0 {
+                            result.hit = UiHit::LanQueuedRemove(idx);
+                        } else {
+                            result.hit = UiHit::LanQueuedToggle(idx);
+                        }
+                        return result;
+                    }
+                }
+            }
             return result;
         }
         if !window.lan_ws.firewall.allowed && contains(layout.lan_btn_fix_firewall) {
@@ -23079,6 +25119,18 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
         }
         if !window.lan_ws.transfer_active && contains(layout.lan_btn_refresh_network) {
             result.hit = UiHit::LanRefreshNetwork;
+            return result;
+        }
+        if crate::p2p::wireless_available() && window.lan_ws.direct.is_none() && contains(layout.lan_btn_hotspot) {
+            result.hit = UiHit::LanHotspot;
+            return result;
+        }
+        if crate::p2p::wireless_available() && contains(layout.lan_btn_direct) {
+            result.hit = UiHit::LanDirect;
+            return result;
+        }
+        if !window.lan_ws.transfer_active && contains(layout.lan_btn_refresh_peers) {
+            result.hit = UiHit::LanRefreshPeers;
             return result;
         }
         if window.lan_ws.incoming_offer.is_some() {
@@ -23126,11 +25178,15 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 result.hit = UiHit::LanSend;
                 return result;
             }
+            if (window.wan_share_sender.is_some() || window.lan_ws.direct.is_some()) && contains(layout.lan_btn_show_code) {
+                result.hit = UiHit::LanShowShareCode;
+                return result;
+            }
             if contains(layout.lan_btn_share_code) {
                 result.hit = UiHit::LanShareCode;
                 return result;
             }
-            if !window.lan_ws.transfer_active && contains(layout.lan_drop_area) {
+            if !window.lan_ws.transfer_active && !showing_completed_rows && contains(layout.lan_drop_area) {
                 if window.lan_ws.queued_paths.is_empty() {
                     result.hit = UiHit::LanDropZone;
                     return result;
@@ -23151,6 +25207,13 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                     }
                 }
             }
+        } else if window.lan_ws.share_recv_active
+            && window.lan_ws.p2p_live
+            && window.lan_ws.duplex_negotiated
+            && contains(layout.lan_btn_recv_send_back)
+        {
+            result.hit = UiHit::LanRecvSendBack;
+            return result;
         } else if contains(layout.lan_btn_enter_code) {
             result.hit = UiHit::LanEnterCode;
             return result;
@@ -23495,7 +25558,9 @@ fn hit_test_legacy(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
     let contains = |rect: D2D_RECT_F| theme::contains(rect, dip_x, dip_y);
 
     // Command row: disabled buttons are not hit targets (contract 3.3).
-    if !window.running {
+    // In `draft_mode` (`window.running && window.composer_open`), the user is queueing a next batch.
+    let draft_mode = window.running && window.composer_open;
+    if !window.running || draft_mode {
         if contains(layout.add_files) {
             result.hit = UiHit::AddFiles;
             return result;
@@ -23504,11 +25569,16 @@ fn hit_test_legacy(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
             result.hit = UiHit::AddFolder;
             return result;
         }
+        let has_items = if draft_mode {
+            !window.composer_draft_entries.is_empty()
+        } else {
+            !window.entries.is_empty()
+        };
         if window.any_selected() && contains(layout.remove_button) {
             result.hit = UiHit::Remove;
             return result;
         }
-        if !window.entries.is_empty() && contains(layout.clear_button) {
+        if has_items && contains(layout.clear_button) {
             result.hit = UiHit::Clear;
             return result;
         }
@@ -23523,7 +25593,6 @@ fn hit_test_legacy(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
         return result;
     }
 
-    let draft_mode = window.running && window.composer_open;
     if !window.running || draft_mode {
         if !window.transfer_mode.is_delete() && contains(layout.destination_field) {
             result.hit = UiHit::DestinationField;
@@ -23960,58 +26029,6 @@ fn query_reduced_motion() -> bool {
     ok.is_ok() && animation.0 == 0
 }
 
-fn font_family_exists(family: &str) -> bool {
-    let mut log_font = LOGFONTW::default();
-    log_font.lfCharSet = DEFAULT_CHARSET;
-    let wide: Vec<u16> = family.encode_utf16().take(31).collect();
-    for (index, unit) in wide.iter().enumerate() {
-        log_font.lfFaceName[index] = *unit;
-    }
-    // SAFETY: GetDC(null) is the screen DC and is released below.
-    let dc = unsafe { GetDC(None) };
-    if dc.is_invalid() {
-        return false;
-    }
-    unsafe extern "system" fn enum_proc(
-        _: *const LOGFONTW,
-        _: *const TEXTMETRICW,
-        _: u32,
-        lparam: LPARAM,
-    ) -> i32 {
-        let found = lparam.0 as *mut i32;
-        if !found.is_null() {
-            // SAFETY: the caller passes a pointer to a live i32.
-            unsafe { *found = 1 };
-        }
-        0
-    }
-    let mut found = 0i32;
-    // SAFETY: the DC/LOGFONTW are live; the callback only writes to the i32 out-parameter.
-    unsafe {
-        EnumFontFamiliesExW(
-            dc,
-            &log_font,
-            Some(enum_proc),
-            LPARAM(&mut found as *mut i32 as isize),
-            0,
-        );
-        ReleaseDC(None, dc);
-    }
-    found != 0
-}
-
-/// One-time family resolution shared by the native EDIT (contract 2.2 / 3.11).
-fn ui_font_family() -> &'static str {
-    static FONT_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FONT_FAMILY.get_or_init(|| {
-        if font_family_exists(theme::FONT_FAMILY_VARIABLE) {
-            theme::FONT_FAMILY_VARIABLE
-        } else {
-            theme::FONT_FAMILY_FALLBACK
-        }
-    })
-}
-
 /// True when the Explorer notification area exists in this session. The tray icon is an optional
 /// OS integration: in a locked-down session `Shell_NotifyIconW` cannot register, and the app must
 /// keep working (DESIGN.md section 11).
@@ -24026,7 +26043,8 @@ fn trim_copy(text: &str) -> String {
 }
 
 fn path_key(path: &str) -> String {
-    path_utils::normalize_path(path, false).to_lowercase()
+    let normalized = path_utils::normalize_path(path, false);
+    if path_utils::is_remote_url(&normalized) { normalized } else { normalized.to_lowercase() }
 }
 
 
@@ -24068,6 +26086,29 @@ fn format_eta(seconds: f64) -> String {
     } else {
         format!("ETA {minutes:02}:{secs:02}")
     }
+}
+
+fn transfer_fraction(p: &CopyProgress, state: EngineState) -> f32 {
+    if state == EngineState::Completed && p.failed_files == 0 {
+        return 1.0;
+    }
+    let (done, total) = if p.total_bytes > 0 {
+        (p.completed_bytes, p.total_bytes)
+    } else {
+        (p.completed_files.saturating_add(p.skipped_files), p.total_files)
+    };
+    (done as f64 / total.max(1) as f64).min(1.0) as f32
+}
+
+#[test]
+fn rerun_counts_skipped_files_without_inventing_bytes() {
+    let mut p = CopyProgress { total_files: 10100, completed_files: 100,
+        skipped_files: 10000, ..Default::default() };
+    assert_eq!(transfer_fraction(&p, EngineState::Completed), 1.0);
+    p.skipped_files = 4950;
+    assert_eq!(transfer_fraction(&p, EngineState::Cancelled), 0.5);
+    p.total_bytes = 1024;
+    assert_eq!(transfer_fraction(&p, EngineState::Failed), 0.0);
 }
 
 fn format_duration_seconds(seconds: u64) -> String {
@@ -24376,6 +26417,36 @@ const VK_DELETE_VALUE: u32 = 0x2E;
 const VK_OEM_COMMA_VALUE: u32 = 0xBC;
 const VK_OEM_3_VALUE: u32 = 0xC0;
 
+/// Draw the empty cue on the same opaque color as the native text run.
+/// The system cue can composite a gray rectangle over a DirectComposition window.
+fn paint_empty_edit_cue(window: &MainWindow, hwnd: HWND, search: bool) {
+    if window.high_contrast || unsafe { GetWindowTextLengthW(hwnd) } != 0 { return; }
+    let dark = window.is_dark();
+    let token = if search { theme::ColorToken::SurfaceSunken } else { theme::ColorToken::Surface };
+    let background = window.renderer.resolved_color_for(dark, token);
+    let hint = if search { crate::ui::i18n::tf("fluent.search") } else { crate::ui::i18n::t("ui.dest_hint") };
+    let mut text: Vec<_> = hint.encode_utf16().collect();
+    // SAFETY: the subclass runs on the owning thread. The font belongs to the main window.
+    unsafe {
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect).is_err() { return; }
+        let dc = GetDC(hwnd);
+        if dc.is_invalid() { return; }
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            SetDCBrushColor(dc, to_color_ref(background));
+            FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+            SelectObject(dc, HGDIOBJ(window.edit_font.0));
+            SetBkMode(dc, TRANSPARENT);
+            let (_, secondary) = theme::best_text_pair_on(background.rgb);
+            SetTextColor(dc, to_color_ref(theme::Color::new(secondary, 1.0)));
+            DrawTextW(dc, &mut text, &mut rect, DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER);
+            let _ = RestoreDC(dc, saved);
+        }
+        ReleaseDC(hwnd, dc);
+    }
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     message: u32,
@@ -24385,6 +26456,11 @@ unsafe extern "system" fn edit_subclass_proc(
     ref_data: usize,
 ) -> LRESULT {
     let window_ptr = ref_data as *mut MainWindow;
+    if message == WM_PAINT && !window_ptr.is_null() {
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        paint_empty_edit_cue(unsafe { &*window_ptr }, hwnd, false);
+        return result;
+    }
     if !window_ptr.is_null() {
         // SAFETY: `ref_data` is the live MainWindow pointer passed to SetWindowSubclass.
         let window = unsafe { &mut *window_ptr };
@@ -24418,7 +26494,44 @@ unsafe extern "system" fn edit_subclass_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-/// Subclass procedure of the search box's native EDIT.
+/// Subclass procedure of the inline settings EDIT control so Enter commits, Esc cancels,
+/// and focus loss commits cleanly.
+unsafe extern "system" fn settings_inline_edit_subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let window_ptr = ref_data as *mut MainWindow;
+    if !window_ptr.is_null() {
+        // SAFETY: `ref_data` is the live MainWindow pointer passed to SetWindowSubclass.
+        let window = unsafe { &mut *window_ptr };
+        match message {
+            WM_KEYDOWN => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+                let vk = wparam.0 as u16;
+                if vk == VK_RETURN.0 {
+                    window.hide_settings_inline_edit(true);
+                    let _ = unsafe { SetFocus(window.hwnd) };
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE.0 {
+                    window.hide_settings_inline_edit(false);
+                    let _ = unsafe { SetFocus(window.hwnd) };
+                    return LRESULT(0);
+                }
+            }
+            WM_KILLFOCUS => {
+                window.hide_settings_inline_edit(true);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: forwards to the default EDIT procedure.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
 ///
 /// The text is mirrored into `MainWindow::search_query` so the drawing, the accessibility snapshot
 /// and the queue filtering all see exactly what the user typed.
@@ -24475,10 +26588,22 @@ unsafe extern "system" fn search_subclass_proc(
                 }
             }
             WM_SETFOCUS => {
+                window.update_search_edit_position();
                 window.focused = UiHit::SearchBox;
                 window.invalidate();
             }
             WM_KILLFOCUS => {
+                let search = window.layout.search_box;
+                let rect = RECT {
+                    left: theme::px(search.left, window.dpi),
+                    top: theme::px(search.top, window.dpi),
+                    right: theme::px(search.right, window.dpi),
+                    bottom: theme::px(search.bottom, window.dpi),
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = InvalidateRect(window.hwnd, Some(&rect), BOOL(1));
+                }
                 if window.focused == UiHit::SearchBox {
                     window.focused = UiHit::None;
                     window.focus_visible = false;
@@ -24717,23 +26842,6 @@ fn load_history_rows() -> Vec<FluentHistoryRow> {
         }
     }
     rows
-}
-
-fn lan_manual_ip_edit_visible(
-    startup_preparing: bool,
-    composer_open: bool,
-    modal_open: bool,
-    onboarding_open: bool,
-    sidebar_tab: u8,
-    lan_peer_drop_page_open: bool,
-    p2p_live: bool,
-) -> bool {
-    !startup_preparing
-        && !composer_open
-        && !modal_open
-        && !onboarding_open
-        && sidebar_tab == TAB_LAN_TRANSFER
-        && !(lan_peer_drop_page_open && p2p_live)
 }
 
 fn register_supercopy_jump_list() {
@@ -25013,26 +27121,74 @@ pub fn update_maximized_dwm_chrome(hwnd: HWND, maximized: bool) {
     }
 }
 
-pub fn apply_window_backdrop_material(hwnd: HWND, material: &str) {
-    if hwnd.is_invalid() || crate::ui::d2d_backend::query_windows_build() < 22621 {
-        return;
+/// Dynamically invokes `comdlg32.dll!ChooseColorW` (Win7 SP1–Win11 compatible, zero static import)
+/// and returns the selected `#RRGGBB` hex string, or `None` if cancelled.
+fn pick_native_win32_color(hwnd: HWND, initial_hex: &str) -> Option<String> {
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct ChooseColorWArgs {
+        l_struct_size: u32,
+        hwnd_owner: HWND,
+        h_instance: HWND,
+        rgb_result: u32,
+        lp_cust_colors: *mut u32,
+        flags: u32,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
     }
-    // DWMWA_SYSTEMBACKDROP_TYPE = 38:
-    // 1 = DWMSBT_NONE, 2 = DWMSBT_MAINWINDOW (Mica), 3 = DWMSBT_TRANSIENTWINDOW (Acrylic), 4 = DWMSBT_TABBEDWINDOW (Mica Alt)
-    let backdrop_type: i32 = match material {
-        "mica" => 2,
-        "acrylic" => 3,
-        "mica_alt" => 4,
-        _ => 1,
+
+    type ChooseColorWFn = unsafe extern "system" fn(*mut ChooseColorWArgs) -> i32;
+
+    let initial_rgb = initial_hex
+        .trim()
+        .strip_prefix('#')
+        .filter(|h| h.len() == 6)
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0x0EA5E9);
+    let r = (initial_rgb >> 16) & 0xFF;
+    let g = (initial_rgb >> 8) & 0xFF;
+    let b = initial_rgb & 0xFF;
+    // Win32 COLORREF is 0x00BBGGRR.
+    let colorref = (b << 16) | (g << 8) | r;
+
+    let dll_name = to_wide("comdlg32.dll");
+    let lib = unsafe { LoadLibraryW(PCWSTR::from_raw(dll_name.as_ptr())).ok()? };
+    let proc = unsafe { GetProcAddress(lib, windows::core::s!("ChooseColorW")) };
+    let Some(func_ptr) = proc else {
+        unsafe {
+            let _ = FreeLibrary(lib);
+        }
+        return None;
     };
+    let choose_color: ChooseColorWFn = unsafe { std::mem::transmute(func_ptr) };
+
+    let mut cust_colors = [0x00FFFFFFu32; 16];
+    cust_colors[0] = colorref;
+    let mut cc = ChooseColorWArgs {
+        l_struct_size: std::mem::size_of::<ChooseColorWArgs>() as u32,
+        hwnd_owner: hwnd,
+        h_instance: HWND(std::ptr::null_mut()),
+        rgb_result: colorref,
+        lp_cust_colors: cust_colors.as_mut_ptr(),
+        flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+    };
+    let ok = unsafe { choose_color(&mut cc) } != 0;
     unsafe {
-        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
-            &backdrop_type as *const _ as *const core::ffi::c_void,
-            core::mem::size_of::<i32>() as u32,
-        );
+        let _ = FreeLibrary(lib);
     }
+    if !ok {
+        return None;
+    }
+    let out_r = cc.rgb_result & 0xFF;
+    let out_g = (cc.rgb_result >> 8) & 0xFF;
+    let out_b = (cc.rgb_result >> 16) & 0xFF;
+    Some(format!("#{:02X}{:02X}{:02X}", out_r, out_g, out_b))
 }
 
 pub fn update_window_dark_mode(hwnd: HWND, dark: bool) {

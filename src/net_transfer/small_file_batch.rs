@@ -454,6 +454,13 @@ impl SmallFileBatchReceiver {
     /// and returns a single [`BatchAck`].
     pub fn write_batch(&self, packet: &SmallFileBatchPacket) -> Result<BatchAck, String> {
         let (buf_arc, slices) = unpack_small_file_batch(packet)?;
+        self.write_unpacked(packet, buf_arc, &slices)
+    }
+
+    pub(crate) fn write_unpacked(
+        &self, packet: &SmallFileBatchPacket, buf_arc: Arc<Vec<u8>>,
+        slices: &[UnpackedFileSlice],
+    ) -> Result<BatchAck, String> {
 
         // Phase 1: Sanitize EVERY path and batch-precreate unique parent directories BEFORE writing.
         let mut tasks: Vec<(PathBuf, Range<usize>, u64)> = Vec::with_capacity(slices.len());
@@ -465,7 +472,7 @@ impl SmallFileBatchReceiver {
                     unique_parents.insert(parent.to_path_buf());
                 }
             }
-            tasks.push((safe_target, s.byte_range, s.mtime_100ns));
+            tasks.push((safe_target, s.byte_range.clone(), s.mtime_100ns));
         }
         for dir in unique_parents {
             self.dir_cache.ensure_dir(&dir)?;
@@ -498,7 +505,8 @@ impl SmallFileBatchReceiver {
                         let Some((target, range, mtime)) = item else {
                             break;
                         };
-                        let mut f = File::create(&target)
+                        let temp = ReceiveSibling::new(&target)?;
+                        let mut f = File::create_new(&temp.0)
                             .map_err(|e| format!("Create {:?} failed: {e}", target))?;
                         let slice = &data_ref[range];
                         if !slice.is_empty() {
@@ -508,6 +516,7 @@ impl SmallFileBatchReceiver {
                         apply_file_mtime(&f, mtime);
                         // Intentionally drop handle without per-file sync_all() so OS Page Cache coalesces writes.
                         drop(f);
+                        crate::net_transfer::engine::finalize_scpart_file_with_backoff(&temp.0, &target, 0)?;
                     }
                     Ok(())
                 })
@@ -515,10 +524,13 @@ impl SmallFileBatchReceiver {
             handles.push(h);
         }
 
+        let mut failure = None;
         for h in handles {
-            h.join()
-                .map_err(|_| "Small-file writer thread panicked".to_string())??;
+            if let Err(error) = h.join().unwrap_or_else(|_| Err("Small-file writer thread panicked".into())) {
+                failure.get_or_insert(error);
+            }
         }
+        if let Some(error) = failure { return Err(error); }
 
         Ok(BatchAck {
             batch_id: packet.batch_id,
@@ -542,6 +554,7 @@ pub struct DuplicateOfEntry {
 pub struct SessionDedupeTracker {
     /// First file seen for a given size (hashed lazily only when a second file has the same size).
     first_by_size: HashMap<u64, (String, PathBuf)>,
+    indexed_sizes: std::collections::HashSet<u64>,
     /// Fully hashed files keyed by `(size, sha256)` -> canonical `source_rel_path`.
     hashed: HashMap<(u64, [u8; 32]), String>,
 }
@@ -578,10 +591,11 @@ impl SessionDedupeTracker {
         }
         if let Some((first_rel, first_abs)) = self.first_by_size.get(&size).cloned() {
             // Ensure the first file of this size is hashed into `self.hashed`.
-            let first_digest = Self::hash_file(&first_abs)?;
-            self.hashed
-                .entry((size, first_digest))
-                .or_insert_with(|| first_rel.clone());
+            if !self.indexed_sizes.contains(&size) {
+                let first_digest = Self::hash_file(&first_abs)?;
+                self.hashed.insert((size, first_digest), first_rel);
+                self.indexed_sizes.insert(size);
+            }
 
             let cur_digest = Self::hash_file(abs_path)?;
             if let Some(existing_rel) = self.hashed.get(&(size, cur_digest)) {
@@ -616,22 +630,39 @@ pub fn apply_duplicate_local_clone(
     }
     let mut src_w: Vec<u16> = safe_src.as_os_str().to_string_lossy().encode_utf16().collect();
     src_w.push(0);
-    let mut dst_w: Vec<u16> = safe_dst.as_os_str().to_string_lossy().encode_utf16().collect();
+    let temp = ReceiveSibling::new(&safe_dst)?;
+    let mut dst_w: Vec<u16> = temp.0.as_os_str().to_string_lossy().encode_utf16().collect();
     dst_w.push(0);
 
     unsafe {
         CopyFileW(
             PCWSTR::from_raw(src_w.as_ptr()),
             PCWSTR::from_raw(dst_w.as_ptr()),
-            false,
+            true,
         )
         .map_err(|e| {
             format!(
                 "CopyFileW({} -> {}) failed: {e}",
                 entry.source_rel_path, entry.target_rel_path
             )
-        })
+        })?;
     }
+    if temp.0.metadata().map_err(|e| e.to_string())?.len() != entry.size {
+        return Err("Duplicate size changed during transfer".into());
+    }
+    crate::net_transfer::engine::finalize_scpart_file_with_backoff(&temp.0, &safe_dst, 0)
+}
+
+struct ReceiveSibling(PathBuf);
+impl ReceiveSibling {
+    fn new(target: &Path) -> Result<Self, String> {
+        let mut nonce = [0; 16];
+        crate::core::remote::ssh::cng::random_bytes(&mut nonce)?;
+        Ok(Self(target.with_file_name(format!(".sc-{:032x}.part", u128::from_ne_bytes(nonce)))))
+    }
+}
+impl Drop for ReceiveSibling {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
 /// One scanned item emitted by the streaming 100 GB directory walker.

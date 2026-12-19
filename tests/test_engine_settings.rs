@@ -483,3 +483,100 @@ fn direct_io_cancel_seam_is_cleared_and_does_not_affect_other_items() {
     // Keep the imports used and give the scheduler a moment on slow CI hosts.
     thread::sleep(Duration::from_millis(1));
 }
+
+#[test]
+fn consent_gate_keeps_the_old_file_or_saves_an_independent_version() {
+    let _lock = metrics_lock();
+    let temp = TestTempDir::new("versioned_replace");
+    let source = temp.join_str("source.bin");
+    let dest = temp.join_str("dest.bin");
+    create_file_with_content(&source, b"new");
+    create_file_with_content(&dest, b"old");
+    for small_file_bytes in [0, 65536] {
+        let options = CopyOptions {
+            transfer_mode: TransferMode::CopyOverwrite,
+            conflict: supercopy::core::types::ConflictPolicy::Overwrite,
+            preserve_ads: false, verify: false, small_file_bytes,
+            ..base_options()
+        };
+        create_file_with_content(&dest, b"old");
+        for (allow, expected) in [(false, b"old"), (true, b"new")] {
+            let mut engine = CopyEngine::new();
+            engine.set_history_consent(Some(std::sync::Arc::new(move |_| allow)));
+            assert!(engine.start(&[make_item(1, &source, &dest, 3)], &options));
+            engine.wait();
+            assert_eq!(std::fs::read(&dest).unwrap(), expected);
+        }
+        let versions = temp.join_str(".supercopy_versions");
+        for entry in std::fs::read_dir(&versions).unwrap() {
+            assert_eq!(std::fs::read(entry.unwrap().path().join("dest.bin")).unwrap(), b"old");
+        }
+        let mut engine = CopyEngine::new();
+        engine.set_history_consent(Some(std::sync::Arc::new(|_| false)));
+        assert!(engine.start(&[make_item(1, &source, &dest, 3)], &options));
+        engine.wait();
+        assert_eq!(engine.progress().skipped_files, 1);
+        assert_eq!(engine.state(), EngineState::Completed);
+    }
+}
+
+#[test]
+fn streaming_commits_before_seal_and_keeps_completed_items_on_scan_failure() {
+    let _lock = metrics_lock();
+    let temp = TestTempDir::new("streaming_early");
+    let source = temp.join_str("in.txt");
+    let dest = temp.join_str("out.txt");
+    create_file_with_content(&source, b"stream");
+    let mut engine = CopyEngine::new();
+    let options = base_options();
+    let mut scanner = engine.start_streaming(&options, 4096).unwrap();
+    scanner.scan(&source, &dest).unwrap();
+    for _ in 0..500 {
+        if scanner.progress().completed_files == 1 { break; }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!scanner.progress().scan_complete);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"stream");
+    scanner.fail("injected scan failure");
+    engine.wait();
+    assert_eq!(engine.state(), EngineState::Failed);
+    assert_eq!(engine.progress().completed_files, 1);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"stream");
+    engine.start_streaming(&options, 4096).unwrap().finish();
+    engine.wait();
+    assert_eq!(engine.state(), EngineState::Completed);
+    assert!(engine.start_streaming(&CopyOptions { transfer_mode: TransferMode::MoveOverwrite,
+        ..base_options() }, 4096).is_none());
+}
+
+
+#[test]
+fn failed_atomic_replacement_preserves_destination_bytes() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = TestTempDir::new("locked-overwrite");
+    let source = temp.join_str("incoming.bin");
+    let dest = temp.join_str("locked.bin");
+    create_file_with_content(&source, b"new content");
+    create_file_with_content(&dest, b"old content");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE. Rename requires FILE_SHARE_DELETE.
+        .open(&dest)
+        .unwrap();
+    for small_file_bytes in [0, 65536] {
+        let mut engine = CopyEngine::new();
+        let options = CopyOptions {
+            transfer_mode: TransferMode::CopyOverwrite,
+            conflict: supercopy::core::types::ConflictPolicy::Overwrite,
+            small_file_bytes,
+            retry_count: 0,
+            ..base_options()
+        };
+        assert!(engine.start(&[make_item(1, &source, &dest, 11)], &options));
+        engine.wait();
+        assert_eq!(engine.state(), EngineState::Failed);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old content");
+    }
+    drop(held);
+}

@@ -312,7 +312,7 @@ const K_SECTION_HEIGHT_DIP: i32 = 20;
 const K_SECTION_GAP_DIP: i32 = 8;
 const K_SCROLL_LINE_DIP: i32 = 40;
 
-const PAGE_COUNT: usize = 9;
+const PAGE_COUNT: usize = 10;
 pub const PAGE_GENERAL: i32 = 0;
 pub const PAGE_TRANSFER: i32 = 1;
 pub const PAGE_FILTERS: i32 = 2;
@@ -322,6 +322,7 @@ pub const PAGE_INTEGRATION: i32 = 5;
 pub const PAGE_ADVANCED: i32 = 6;
 pub const PAGE_FONT_TYPOGRAPHY: i32 = 7;
 pub const PAGE_LAN_P2P: i32 = 8;
+pub const PAGE_REMOTE_SITES: i32 = 9;
 
 const PAGE_TITLES: [&str; PAGE_COUNT] = [
     "General",
@@ -333,6 +334,7 @@ const PAGE_TITLES: [&str; PAGE_COUNT] = [
     "Advanced",
     "Appearance & Font",
     "LAN P2P (RUDP)",
+    "Remote Sites",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1223,61 +1225,7 @@ fn query_high_contrast_enabled() -> bool {
     ok.is_ok() && (info.dw_flags & 0x1) != 0
 }
 
-fn font_family_exists(family: &str) -> bool {
-    use windows::Win32::Graphics::Gdi::EnumFontFamiliesExW;
-    let mut log_font = LOGFONTW::default();
-    log_font.lfCharSet = DEFAULT_CHARSET;
-    let wide: Vec<u16> = family.encode_utf16().take(31).collect();
-    for (index, unit) in wide.iter().enumerate() {
-        log_font.lfFaceName[index] = *unit;
-    }
-    // SAFETY: GetDC(nullptr) is the screen DC; it is released below.
-    let dc = unsafe { GetDC(None) };
-    if dc.is_invalid() {
-        return false;
-    }
-    let mut found: i32 = 0;
-    unsafe extern "system" fn enum_proc(
-        _: *const LOGFONTW,
-        _: *const windows::Win32::Graphics::Gdi::TEXTMETRICW,
-        _: u32,
-        lparam: LPARAM,
-    ) -> i32 {
-        let found = lparam.0 as *mut i32;
-        if !found.is_null() {
-            // SAFETY: the caller passes a pointer to a live i32.
-            unsafe { *found = 1 };
-        }
-        0
-    }
-    // SAFETY: the DC and LOGFONTW are live; the callback only writes to the i32 out-parameter.
-    unsafe {
-        EnumFontFamiliesExW(
-            dc,
-            &log_font,
-            Some(enum_proc),
-            LPARAM(&mut found as *mut i32 as isize),
-            0,
-        );
-        ReleaseDC(None, dc);
-    }
-    found != 0
-}
-
-fn ui_font_family() -> &'static str {
-    // One-time family resolution shared by every native control (contract 2.2 / 3.11).
-    static FONT_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FONT_FAMILY.get_or_init(|| {
-        if font_family_exists(theme::FONT_FAMILY_VARIABLE) {
-            theme::FONT_FAMILY_VARIABLE
-        } else {
-            theme::FONT_FAMILY_FALLBACK
-        }
-    })
-}
-
-fn create_ui_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
-    let family = ui_font_family();
+fn create_ui_font(family: &str, dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     let wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
     let height = -(size_dip * dpi as i32 / 96);
     // SAFETY: the face-name string outlives the call; the GDI font object is owned by the caller.
@@ -1321,11 +1269,19 @@ fn delete_fonts(context: &mut DialogContext) {
 
 fn create_fonts(context: &mut DialogContext) {
     delete_fonts(context);
-    context.body_font = create_ui_font(context.dpi, K_BODY_SIZE_DIP, FW_NORMAL.0 as i32);
-    context.strong_font = create_ui_font(context.dpi, K_BODY_SIZE_DIP, FW_SEMIBOLD.0 as i32);
-    context.section_font = create_ui_font(context.dpi, K_SECTION_SIZE_DIP, FW_SEMIBOLD.0 as i32);
-    context.caption_font = create_ui_font(context.dpi, K_CAPTION_SIZE_DIP, FW_NORMAL.0 as i32);
-    context.title_font = create_ui_font(context.dpi, K_TITLE_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    let family = theme::resolve_dwrite_font_family(
+        &context.working.custom_font_name, crate::ui::i18n::current_language(),
+    );
+    let base = match context.working.custom_font_size {
+        0 => K_BODY_SIZE_DIP,
+        size => size.clamp(11, 24) as i32,
+    };
+    let make = |size, weight| create_ui_font(&family, context.dpi, base + size - K_BODY_SIZE_DIP, weight);
+    context.body_font = make(K_BODY_SIZE_DIP, FW_NORMAL.0 as i32);
+    context.strong_font = make(K_BODY_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    context.section_font = make(K_SECTION_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    context.caption_font = make(K_CAPTION_SIZE_DIP, FW_NORMAL.0 as i32);
+    context.title_font = make(K_TITLE_SIZE_DIP, FW_SEMIBOLD.0 as i32);
 }
 
 fn delete_brushes(context: &mut DialogContext) {
@@ -1653,6 +1609,7 @@ fn page_heading(page: i32) -> (&'static str, &'static str) {
         PAGE_ADVANCED => ("settings.tab.advanced", "settings.page.advanced.desc"),
         PAGE_FONT_TYPOGRAPHY => ("settings.page.font", "settings.page.font.subtitle"),
         PAGE_LAN_P2P => ("settings.page.lan_p2p", "settings.page.lan_p2p.subtitle"),
+        PAGE_REMOTE_SITES => ("settings.nav.remote_sites", "settings.sub.remote_sites"),
         _ => ("settings.tab.general", "settings.page.general.desc"),
     };
     (t(title), crate::ui::i18n::tf(subtitle))
@@ -5277,13 +5234,6 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         t("settings.copy.dst_grace"),
         ID_DST_GRACE,
     );
-    context.ftp_resume_uploads = add_check_row(
-        context,
-        page,
-        &mut y,
-        t("settings.copy.ftp_resume"),
-        ID_FTP_RESUME_UPLOADS,
-    );
 
     context.page_content_bottom[PAGE_TRANSFER as usize] = y + K_PAGE_PADDING_DIP;
     }
@@ -6257,6 +6207,19 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     y += K_ROW_HEIGHT_DIP;
 
     context.page_content_bottom[PAGE_FONT_TYPOGRAPHY as usize] = y + K_PAGE_PADDING_DIP;
+    }
+
+    if target_page == PAGE_REMOTE_SITES {
+        let page = PAGE_REMOTE_SITES;
+        let mut y = K_PAGE_PADDING_DIP + K_PAGE_TITLE_BLOCK_DIP;
+    context.ftp_resume_uploads = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.copy.ftp_resume"),
+        ID_FTP_RESUME_UPLOADS,
+    );
+        context.page_content_bottom[PAGE_REMOTE_SITES as usize] = y + K_PAGE_PADDING_DIP;
     }
 
     // ---- Page 8: Native Win32 P2P LAN & RUDP 20 Detailed Settings (PAGE_LAN_P2P) ----
@@ -10233,7 +10196,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 // SAFETY: the listbox is live; the string is copied by the listbox.
@@ -10548,7 +10512,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 unsafe {
@@ -10738,7 +10703,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 unsafe {

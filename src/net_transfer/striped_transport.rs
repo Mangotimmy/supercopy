@@ -4,6 +4,7 @@
 //! Zero external crates; 100% Windows 7 SP1+ compatible (`WinSock2`, `SetFilePointerEx`,
 //! `SetEndOfFile`, `GetFileAttributesExW`, dynamic `ntdll.dll` compression).
 
+use crate::net_transfer::mmap_cache::OutgoingFileReader;
 use crate::net_transfer::ntdll_compress::{
     decompress_buffer, should_skip_extension, CompressionFlag, NtdllCompressor,
     DEFAULT_MIN_SAVINGS_PCT,
@@ -326,6 +327,19 @@ pub fn send_file_striped_3stage(
     if streams.is_empty() {
         return Err("At least one TCP stream is required for striped send".to_string());
     }
+    for (stream, _) in &streams {
+        let _ = stream.set_nodelay(true);
+        unsafe {
+            let raw = SOCKET(stream.as_raw_socket() as usize);
+            let buf_val: i32 = DEFAULT_HIGH_BDP_SOCKET_BUF_BYTES;
+            let buf_bytes = core::slice::from_raw_parts(
+                &buf_val as *const i32 as *const u8,
+                core::mem::size_of::<i32>(),
+            );
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(buf_bytes));
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(buf_bytes));
+        }
+    }
     let chunk_cap = chunk_size.clamp(64 * 1024, MAX_DATA_CHUNK_LEN.min(2 * 1024 * 1024));
     let stream_count = streams.len().min(MAX_STRIPE_STREAMS);
     let skip_ext = !enable_compression || should_skip_extension(src_path);
@@ -344,16 +358,15 @@ pub fn send_file_striped_3stage(
     let total_chunks_atomic = Arc::new(AtomicU64::new(0));
     let total_chunks_s1 = Arc::clone(&total_chunks_atomic);
 
-    // Stage 1: Disk read (with first+last 4 MiB media preview priority for .mp4/.mkv) + CNG SHA-256
+    // Stage 1: Disk read (with shared mmap for >= 4 MiB files + first/last 4 MiB media preview
+    // priority for .mp4/.mkv) + CNG SHA-256
     let reader_handle = thread::Builder::new()
         .name("sc-stripe-disk".into())
         .spawn(move || -> Result<(u64, [u8; 32]), String> {
-            let mut file = File::open(&src_owned)
-                .map_err(|e| format!("Open source {:?} failed: {e}", src_owned))?;
-            let total_size = file
-                .metadata()
+            let total_size = std::fs::metadata(&src_owned)
                 .map_err(|e| format!("Metadata {:?} failed: {e}", src_owned))?
                 .len();
+            let mut file = OutgoingFileReader::open(&src_owned, total_size)?;
             let prioritize_media = is_streamable_media_path(&src_owned)
                 && total_size > MEDIA_PREVIEW_PRIORITY_BYTES * 2;
             let schedule = build_chunk_schedule(total_size, chunk_cap, prioritize_media);

@@ -1,6 +1,7 @@
 //! Pre-flight health check: illegal/reserved filenames, path length limits, destination free
 //! space, volume SMART status, and one-click filename sanitizer (Feature #19).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,9 @@ pub enum PreflightKind {
     InsufficientDiskSpace,
     SmartPredictFailure,
     SourceMissing,
+    /// Two distinct source files map to the same case-insensitive Windows destination path
+    /// (e.g. `File.txt` vs `file.txt` from WSL2/ext4/SFTP/NFS).
+    CaseCollision,
 }
 
 /// One issue discovered during pre-flight inspection.
@@ -101,7 +105,7 @@ impl PreflightReport {
 
 const RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 fn is_illegal_char(c: char) -> bool {
@@ -114,7 +118,7 @@ pub fn validate_filename(name: &str) -> Vec<PreflightKind> {
     if name.chars().any(is_illegal_char) {
         problems.push(PreflightKind::IllegalCharacters);
     }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
     if RESERVED_NAMES.contains(&stem.as_str()) {
         problems.push(PreflightKind::ReservedDeviceName);
     }
@@ -210,9 +214,50 @@ pub fn query_volume_smart_predict_failure(dest_dir: &Path) -> Option<bool> {
     }
 }
 
+/// Detects case-insensitive Windows path collisions among projected destination paths
+/// (e.g. `dir\File.txt` and `dir\file.txt` originating from case-sensitive WSL2/ext4/SFTP/NFS).
+pub fn detect_case_collisions(paths: &[String]) -> Vec<PreflightIssue> {
+    let mut seen: HashMap<String, (String, usize)> = HashMap::with_capacity(paths.len());
+    let mut issues = Vec::new();
+    for path in paths {
+        let key = path.to_uppercase();
+        match seen.get_mut(&key) {
+            Some((first, count)) => {
+                if first != path {
+                    *count += 1;
+                    let idx = *count;
+                    let p = Path::new(path);
+                    let suggested = match (
+                        p.file_stem().and_then(|s| s.to_str()),
+                        p.extension().and_then(|e| e.to_str()),
+                    ) {
+                        (Some(stem), Some(ext)) => format!("{stem} (conflict {idx}).{ext}"),
+                        (Some(stem), None) => format!("{stem} (conflict {idx})"),
+                        _ => format!("conflict_{idx}"),
+                    };
+                    issues.push(PreflightIssue {
+                        severity: PreflightSeverity::Error,
+                        kind: PreflightKind::CaseCollision,
+                        path: path.clone(),
+                        message: format!(
+                            "Case-insensitive collision with '{first}' on Windows destination"
+                        ),
+                        suggested_fix: Some(suggested),
+                    });
+                }
+            }
+            None => {
+                seen.insert(key, (path.clone(), 1));
+            }
+        }
+    }
+    issues
+}
+
 /// Runs a full pre-flight health check for copying `sources` into `dest_dir`.
 pub fn run_preflight_check(sources: &[PathBuf], dest_dir: &Path) -> PreflightReport {
     let mut report = PreflightReport::default();
+    let mut projected_paths: Vec<String> = Vec::new();
 
     for src in sources {
         if !src.exists() {
@@ -225,8 +270,12 @@ pub fn run_preflight_check(sources: &[PathBuf], dest_dir: &Path) -> PreflightRep
             });
             continue;
         }
-        inspect_path_recursive(src, src, dest_dir, &mut report);
+        inspect_path_recursive(src, src, dest_dir, &mut report, &mut projected_paths);
     }
+
+    report
+        .issues
+        .extend(detect_case_collisions(&projected_paths));
 
     // Free space check.
     let dest_str = dest_dir.to_string_lossy();
@@ -268,6 +317,7 @@ fn inspect_path_recursive(
     cur: &Path,
     dest_dir: &Path,
     report: &mut PreflightReport,
+    projected_paths: &mut Vec<String>,
 ) {
     let rel = cur.strip_prefix(root).unwrap_or(cur);
     let projected = if rel.as_os_str().is_empty() {
@@ -280,6 +330,7 @@ fn inspect_path_recursive(
     } else {
         dest_dir.join(rel)
     };
+    projected_paths.push(projected.to_string_lossy().into_owned());
 
     if let Some(fname) = cur.file_name().and_then(|n| n.to_str()) {
         let problems = validate_filename(fname);
@@ -324,9 +375,53 @@ fn inspect_path_recursive(
         } else if meta.is_dir() && !meta.file_type().is_symlink() {
             if let Ok(rd) = fs::read_dir(&ext) {
                 for entry in rd.flatten() {
-                    inspect_path_recursive(root, &cur.join(entry.file_name()), dest_dir, report);
+                    inspect_path_recursive(
+                        root,
+                        &cur.join(entry.file_name()),
+                        dest_dir,
+                        report,
+                        projected_paths,
+                    );
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_case_collisions_flags_ext4_style_case_duplicates() {
+        let paths = vec![
+            r"D:\out\README.md".to_string(),
+            r"D:\out\readme.md".to_string(),
+            r"D:\out\unique.txt".to_string(),
+            r"D:\out\Sub\File.bin".to_string(),
+            r"D:\out\sub\FILE.BIN".to_string(),
+        ];
+        let issues = detect_case_collisions(&paths);
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.kind == PreflightKind::CaseCollision));
+        assert!(issues.iter().all(|i| i.severity == PreflightSeverity::Error));
+        assert_eq!(
+            issues[0].suggested_fix.as_deref(),
+            Some("readme (conflict 2).md")
+        );
+        assert_eq!(
+            issues[1].suggested_fix.as_deref(),
+            Some("FILE (conflict 2).BIN")
+        );
+    }
+
+    #[test]
+    fn detect_case_collisions_ignores_identical_or_distinct_paths() {
+        let paths = vec![
+            r"D:\out\alpha.txt".to_string(),
+            r"D:\out\alpha.txt".to_string(),
+            r"D:\out\beta.txt".to_string(),
+        ];
+        assert!(detect_case_collisions(&paths).is_empty());
     }
 }

@@ -278,6 +278,41 @@ impl Default for FtpSite {
 }
 
 impl FtpSite {
+    /// Creates a new `FtpSite` initialized from the user's global Remote Sites Settings defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_global_defaults(
+        timeout_secs: u32,
+        keepalive_enabled: bool,
+        keepalive_secs: u32,
+        ip_version: u8,
+        min_tls_version: u8,
+        max_tls_version: u8,
+        reuse_tls_session: bool,
+        host_key_policy: u8,
+        use_user_known_hosts: bool,
+        passive: bool,
+        transfer_mode: u8,
+        buffer_size_kb: u32,
+        cache_directory: bool,
+    ) -> Self {
+        Self {
+            timeout_secs: timeout_secs.clamp(5, 600),
+            keepalive_enabled,
+            keepalive_secs: keepalive_secs.clamp(5, 300),
+            ip_version: ip_version.min(2),
+            min_tls_version: min_tls_version.min(3),
+            max_tls_version: max_tls_version.min(1),
+            reuse_tls_session,
+            host_key_policy: host_key_policy.min(2),
+            use_user_known_hosts,
+            passive,
+            transfer_mode: transfer_mode.min(1),
+            buffer_size_kb: buffer_size_kb.clamp(64, 4096),
+            cache_directory,
+            ..Self::default()
+        }
+    }
+
     /// Connect options for this site, so the transfer engine honours every Advanced-dialog field.
     pub fn to_connect_options(&self) -> super::FtpConnectOptions {
         super::options_from_site(self)

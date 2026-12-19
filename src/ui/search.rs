@@ -207,7 +207,7 @@ pub fn default_commands() -> Vec<SearchCommand> {
         },
         SearchCommand {
             label: t("job.title").to_string(),
-            keywords: "job manager schedule fastcopy 任務 排程".to_string(),
+            keywords: "job manager schedule 任務 排程".to_string(),
             detail: strip_mnemonic(t("menu.jobmng")),
             action: SearchAction::MenuCommand(40301), // MENU_JOBMNG_MANAGE
         },

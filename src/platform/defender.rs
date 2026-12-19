@@ -9,58 +9,62 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Escapes a value for use inside a PowerShell single-quoted literal (`'...'`).
-/// Rejects NUL/control characters that cannot appear in valid Windows paths.
-fn ps_single_quote(value: &str) -> Option<String> {
-    if value.is_empty() || value.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
-        return None;
-    }
-    Some(format!("'{}'", value.replace('\'', "''")))
+fn is_valid_ps_value(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
 }
 
 /// Adds an exclusion in Windows Defender for the specified executable name or path.
 /// Requires administrative elevation.
 pub fn add_process_exclusion(exe_name: &str) -> bool {
-    let Some(quoted) = ps_single_quote(exe_name) else {
+    if !is_valid_ps_value(exe_name) {
         return false;
-    };
-    let script = format!("Add-MpPreference -ExclusionProcess {quoted}");
-    run_powershell_mp(&script)
+    }
+    run_powershell_mp(
+        "$ErrorActionPreference = 'Stop'; Add-MpPreference -ExclusionProcess $env:SC_DEF_VAL -ErrorAction Stop",
+        exe_name,
+    )
 }
 
 /// Removes an exclusion in Windows Defender for the specified executable name or path.
 /// Requires administrative elevation.
 pub fn remove_process_exclusion(exe_name: &str) -> bool {
-    let Some(quoted) = ps_single_quote(exe_name) else {
+    if !is_valid_ps_value(exe_name) {
         return false;
-    };
-    let script = format!("Remove-MpPreference -ExclusionProcess {quoted}");
-    run_powershell_mp(&script)
+    }
+    run_powershell_mp(
+        "$ErrorActionPreference = 'Stop'; Remove-MpPreference -ExclusionProcess $env:SC_DEF_VAL -ErrorAction Stop",
+        exe_name,
+    )
 }
 
 /// Adds a folder path exclusion in Windows Defender during bulk transfers.
 /// Requires administrative elevation.
 pub fn add_path_exclusion(folder_path: &str) -> bool {
-    let Some(quoted) = ps_single_quote(folder_path) else {
+    if !is_valid_ps_value(folder_path) {
         return false;
-    };
-    let script = format!("Add-MpPreference -ExclusionPath {quoted}");
-    run_powershell_mp(&script)
+    }
+    run_powershell_mp(
+        "$ErrorActionPreference = 'Stop'; Add-MpPreference -ExclusionPath $env:SC_DEF_VAL -ErrorAction Stop",
+        folder_path,
+    )
 }
 
 /// Removes a folder path exclusion in Windows Defender.
 /// Requires administrative elevation.
 pub fn remove_path_exclusion(folder_path: &str) -> bool {
-    let Some(quoted) = ps_single_quote(folder_path) else {
+    if !is_valid_ps_value(folder_path) {
         return false;
-    };
-    let script = format!("Remove-MpPreference -ExclusionPath {quoted}");
-    run_powershell_mp(&script)
+    }
+    run_powershell_mp(
+        "$ErrorActionPreference = 'Stop'; Remove-MpPreference -ExclusionPath $env:SC_DEF_VAL -ErrorAction Stop",
+        folder_path,
+    )
 }
 
-fn run_powershell_mp(script: &str) -> bool {
+fn run_powershell_mp(script: &str, value: &str) -> bool {
     let status = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
+        .env("SC_DEF_VAL", value)
         .args([
             "-NoProfile",
             "-NonInteractive",

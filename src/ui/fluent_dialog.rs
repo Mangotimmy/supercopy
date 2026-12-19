@@ -20,7 +20,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SetActiveWindow, SetFocus, VK_ESCAPE, VK_RETURN,
 };
@@ -164,7 +163,7 @@ pub fn show_fluent_dialog(
     let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
 
     let mk_font = |weight: i32| -> HFONT {
-        let fam = to_wide("Segoe UI");
+        let fam = to_wide(theme::resolve_installed_ui_font());
         let h = -(13 * dpi as i32 / 72);
         unsafe {
             CreateFontW(
@@ -675,7 +674,7 @@ pub fn show_message_themed(
     message: &str,
     is_dark: bool,
 ) -> Option<usize> {
-    let dpi = unsafe { GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let spec = FluentDialogSpec::new(title, message)
         .button(crate::ui::i18n::t("settings.btn.ok"), true);
     show_fluent_message(owner, &spec, is_dark, dpi)
@@ -693,7 +692,7 @@ pub fn confirm_message_themed(
     message: &str,
     is_dark: bool,
 ) -> bool {
-    let dpi = unsafe { GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let spec = FluentDialogSpec::new(title, message)
         .button(crate::ui::i18n::t("settings.btn.cancel"), false)
         .button(crate::ui::i18n::t("settings.btn.ok"), true);
@@ -929,15 +928,9 @@ impl FluentThemeResources {
         let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
         let accent_brush = unsafe { CreateSolidBrush(accent_color) };
         let mk_font = |weight: i32| -> HFONT {
-            // Pick a CJK-capable system UI font when an East-Asian language is active so
-            // GDI never falls back to tofu boxes on stripped or non-CJK Windows locales.
-            let family = match crate::ui::i18n::current_language() {
-                crate::ui::i18n::Language::TraditionalChineseTw
-                | crate::ui::i18n::Language::TraditionalChineseHk => "Microsoft JhengHei UI",
-                crate::ui::i18n::Language::SimplifiedChinese => "Microsoft YaHei UI",
-                crate::ui::i18n::Language::Japanese => "Meiryo UI",
-                _ => "Segoe UI",
-            };
+            // Probe an actually-installed CJK-capable system UI font for the active language so
+            // GDI never renders `口` tofu boxes on stripped or non-CJK Windows locales.
+            let family = theme::resolve_installed_ui_font();
             let fam = to_wide(family);
             let h = -(13 * dpi as i32 / 72);
             unsafe {
@@ -1412,7 +1405,10 @@ pub fn show_fluent_form(
             FluentFieldKind::Text { .. } => y_dip += 54,
             FluentFieldKind::Combo { .. } => y_dip += 54,
             FluentFieldKind::Checkbox { .. } => y_dip += 30,
-            FluentFieldKind::List { height_dip, .. } => y_dip += 22 + *height_dip + 10,
+            FluentFieldKind::List { height_dip, .. } => {
+                let label_h_dip = if field.label.chars().count() > 26 { 42 } else { 22 };
+                y_dip += label_h_dip + 8 + *height_dip + 12;
+            }
         }
     }
     y_dip += 14 + 32 + 18; // gap + buttons + bottom margin
@@ -1714,7 +1710,7 @@ pub fn show_fluent_form(
                         let lbl = to_wide(&field.label);
                         // Allow 2 lines of wrapped subtitle text so long zh-TW / German prompts
                         // (e.g. SMB share picker header) never clip mid-sentence.
-                        let label_h_dip = if field.label.chars().count() > 26 { 38 } else { 20 };
+                        let label_h_dip = if field.label.chars().count() > 26 { 42 } else { 22 };
                         if let Ok(lh) = unsafe {
                             CreateWindowExW(
                                 WINDOW_EX_STYLE(0),
@@ -1735,7 +1731,7 @@ pub fn show_fluent_form(
                                 let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
                             }
                         }
-                        cur_y += label_h_dip + 6;
+                        cur_y += label_h_dip + 8;
                         let cls = to_wide("LISTBOX");
                         let empty = to_wide("");
                         if let Ok(h) = unsafe {
@@ -2013,8 +2009,15 @@ pub fn show_fluent_form(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                // Double-clicking a list item confirms the primary button immediately.
-                if code == LBN_DBLCLK {
+                // Double-clicking a list item confirms the primary button immediately
+                // (strictly guarded to List controls so EDIT/COMBO/BUTTON notifications with code 2
+                // never accidentally close the dialog).
+                let is_list_ctrl = code == LBN_DBLCLK
+                    && field_hwnds.borrow().iter().any(|(_, kind, h)| {
+                        matches!(kind, FluentFieldKind::List { .. })
+                            && h.0 as isize == lparam.0
+                    });
+                if is_list_ctrl {
                     let primary_idx = buttons
                         .iter()
                         .position(|b| b.primary)

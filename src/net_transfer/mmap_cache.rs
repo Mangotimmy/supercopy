@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -250,6 +250,24 @@ impl Read for SharedFileReader {
     }
 }
 
+impl Seek for SharedFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match pos {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(delta) => self.mapping.size as i128 + delta as i128,
+            SeekFrom::Current(delta) => self.cursor as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.cursor = next as u64;
+        Ok(self.cursor)
+    }
+}
+
 /// Outgoing LAN file reader: uses shared OS memory mapping for large files and falls back
 /// transparently to `std::fs::File` for small files or when mapping fails.
 pub enum OutgoingFileReader {
@@ -278,6 +296,15 @@ impl Read for OutgoingFileReader {
         match self {
             Self::Mapped(r) => r.read(buf),
             Self::File(f) => f.read(buf),
+        }
+    }
+}
+
+impl Seek for OutgoingFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Mapped(r) => r.seek(pos),
+            Self::File(f) => f.seek(pos),
         }
     }
 }
@@ -324,6 +351,22 @@ mod tests {
         let mut out = Vec::new();
         m1.reader().read_to_end(&mut out).unwrap();
         assert_eq!(out, payload);
+
+        // Verify SeekFrom::Start, SeekFrom::Current, and SeekFrom::End on SharedFileReader.
+        let mut r = m1.reader();
+        assert_eq!(r.seek(SeekFrom::Start(131_072)).unwrap(), 131_072);
+        let mut slice = [0u8; 64];
+        r.read_exact(&mut slice).unwrap();
+        assert_eq!(&slice[..], &payload[131_072..131_072 + 64]);
+
+        assert_eq!(r.seek(SeekFrom::End(-32)).unwrap(), payload.len() as u64 - 32);
+        let mut tail = [0u8; 32];
+        r.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &payload[payload.len() - 32..]);
+
+        assert_eq!(r.seek(SeekFrom::Current(-16)).unwrap(), payload.len() as u64 - 16);
+        assert!(r.seek(SeekFrom::Start(0)).is_ok());
+        assert!(r.seek(SeekFrom::Current(-1)).is_err());
 
         drop(m1);
         drop(m2);

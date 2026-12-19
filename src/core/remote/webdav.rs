@@ -71,7 +71,11 @@ fn parse_webdav_timestamp(raw: &str) -> Option<i64> {
         return None;
     }
     // ISO 8601: YYYY-MM-DDTHH:MM:SS[Z]
-    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(10) == Some(&b'T') {
+    if s.len() >= 19
+        && s.as_bytes()[..19].is_ascii()
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[10] == b'T'
+    {
         let year: i32 = s[0..4].parse().ok()?;
         let month: u32 = s[5..7].parse().ok()?;
         let day: u32 = s[8..10].parse().ok()?;

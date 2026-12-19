@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use crate::ui::{main_window::query_window_dpi, win_compat::adjust_window_rect_for_dpi};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -248,9 +248,7 @@ pub fn run_sfx_self_extract(
         right: BASE_DIP_W,
         bottom: BASE_DIP_H,
     };
-    unsafe {
-        let _ = AdjustWindowRectExForDpi(&mut rect, style, false, Default::default(), init_dpi);
-    }
+    let _ = adjust_window_rect_for_dpi(&mut rect, style, false, Default::default(), init_dpi);
     let title_wide = to_wide(&title);
     let state_ptr = &mut *state as *mut WindowState as *const core::ffi::c_void;
     let hwnd = match unsafe {
@@ -279,7 +277,7 @@ pub fn run_sfx_self_extract(
     };
 
     // Scale window accurately to the monitor DPI it landed on.
-    let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let actual_dpi = query_window_dpi(hwnd);
     if actual_dpi != init_dpi {
         state.dpi = actual_dpi;
         let mut dpi_rect = RECT {
@@ -290,7 +288,7 @@ pub fn run_sfx_self_extract(
         };
         unsafe {
             let _ =
-                AdjustWindowRectExForDpi(&mut dpi_rect, style, false, Default::default(), actual_dpi);
+                adjust_window_rect_for_dpi(&mut dpi_rect, style, false, Default::default(), actual_dpi);
             let _ = SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -414,7 +412,7 @@ unsafe extern "system" fn sfx_wnd_proc(
 
     match msg {
         WM_CREATE => {
-            state.dpi = GetDpiForWindow(hwnd).max(96);
+            state.dpi = query_window_dpi(hwnd);
             state.rebuild_fonts();
             let btn_cls = to_wide("BUTTON");
             let btn_txt = to_wide("Cancel");
