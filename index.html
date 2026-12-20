@@ -48,22 +48,25 @@
     <section class="frame section" id="features" aria-labelledby="feature-title">
       <h2 id="feature-title">選擇適合的傳輸方式</h2>
       <div class="feature-grid">
-        <article><span class="feature-icon" aria-hidden="true">▤</span><h3>本機與外接磁碟</h3><p>將大量檔案加入佇列，查看逐檔進度，按需要選擇覆寫、略過或驗證。</p></article>
-        <article><span class="feature-icon" aria-hidden="true">⇆</span><h3>電腦與手機互傳</h3><p>在兩部電腦之間雙向傳輸，或用分享碼和手機瀏覽器取用檔案。</p></article>
-        <article><span class="feature-icon" aria-hidden="true">⌘</span><h3>遠端站點</h3><p>用雙窗格瀏覽站點，將檔案複製到另一個站點，或傳給已連線的裝置。</p></article>
+        <article><span class="feature-icon" aria-hidden="true">▤</span><h3>大量小檔案</h3><p>把整個資料夾加入傳輸，從進行中與已完成清單查看每個檔案的去向。</p><details><summary>使用說明<span class="sr-only"> · 大量小檔案</span></summary><p>再次執行同一批工作時，可依大小與日期略過既有檔案。需要逐檔核對內容時，可在設定中啟用雜湊驗證。</p></details></article>
+        <article><span class="feature-icon" aria-hidden="true">⇄</span><h3>兩部電腦雙向互傳</h3><p>選擇附近電腦或輸入對方的分享碼。連線後，雙方都能加入檔案並傳送。</p><details><summary>使用說明<span class="sr-only"> · 兩部電腦雙向互傳</span></summary><p>小檔案會分批送出，等候一批確認時仍可傳送下一批。傳輸畫面分別顯示準備進度、目前檔案與已完成項目。</p></details></article>
+        <article><span class="feature-icon" aria-hidden="true">↓</span><h3>手機瀏覽器下載</h3><p>在一般網頁分享模式開啟下載網址，手機即可透過瀏覽器取用分享的檔案。</p><details><summary>使用說明<span class="sr-only"> · 手機瀏覽器下載</span></summary><p>選取多個檔案時，可選 ZIP 或 7-Zip 打包下載。選 ZIP 方便使用系統內建解壓縮工具，選 7-Zip 則需相容的解壓縮程式。</p></details></article>
+        <article><span class="feature-icon" aria-hidden="true">⌘</span><h3>遠端站點之間複製</h3><p>在雙窗格分別開啟來源與目的站點，選取檔案或資料夾後執行複製。</p><details><summary>使用說明<span class="sr-only"> · 遠端站點之間複製</span></summary><p>可在不同站點之間透過 SuperCopy 中繼傳輸。傳給已連線的電腦時，來源會先暫存到本機，請預留磁碟空間。</p></details></article>
+        <article><span class="feature-icon" aria-hidden="true">▥</span><h3>傳送時打包與解壓縮</h3><p>在雙向傳輸中，可選擇把來源資料夾打包成 ZIP，方便對方整批保存。</p><details><summary>使用說明<span class="sr-only"> · 傳送時打包與解壓縮</span></summary><p>想直接使用資料夾內容時，可選擇在接收端解壓縮到目的地。開始傳輸前，先確認目的資料夾與可用空間。</p></details></article>
+        <article><span class="feature-icon" aria-hidden="true">↳</span><h3>檔案總管右鍵拖曳</h3><p>安裝 x64 版本並啟用檔案總管整合，即可從原本的資料夾開始複製。</p><details><summary>使用說明<span class="sr-only"> · 檔案總管右鍵拖曳</span></summary><p>按住滑鼠右鍵把檔案拖到目的資料夾，放開後選擇「Copy here with SuperCopy」。安裝程式已內含所需的 Shell DLL。</p></details></article>
       </div>
     </section>
 
     <section class="section download-section" id="download" aria-labelledby="download-title">
       <div class="frame">
         <h2 id="download-title">下載 SuperCopy</h2>
-        <p class="download-note">從 GitHub Releases 下載目前已發佈的版本。此專案的 GitHub 下載需要登入有存取權限的帳號。</p>
-        <div class="downloads">
-          <div><h3>x64</h3><p>大多數 Intel 與 AMD 電腦</p><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-x64.exe">安裝程式</a><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-win-x64.exe">免安裝版</a></div>
-          <div><h3>ARM64</h3><p>Windows on Arm 電腦</p><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-arm64.exe">安裝程式</a><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-win-arm64.exe">免安裝版</a></div>
-          <div><h3>x86</h3><p>32 位元 Windows 電腦</p><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-x86.exe">安裝程式</a><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-win-x86.exe">免安裝版</a></div>
+        <p class="download-note">v1.0.33 適用於 Intel 與 AMD 的 x64 電腦，安裝程式內含檔案總管右鍵拖曳擴充功能。可直接從本站下載。</p>
+        <div class="actions">
+          <a class="button primary" href="./downloads/v1.0.33/SuperCopy-Setup-win-x64.exe">下載 x64 安裝程式 ↓</a>
+          <a class="button secondary" href="./downloads/v1.0.33/SHA256SUMS.txt">SHA-256 校驗檔</a>
         </div>
-        <div class="release-links"><a href="https://github.com/Mangotimmy/supercopy/releases/latest">版本說明與適用版本 ↗</a><a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SHA256SUMS.txt">SHA-256 校驗檔 ↗</a></div>
+        <details><summary>如何核對下載的安裝程式？</summary><p>在下載資料夾開啟 PowerShell，執行下列指令。輸出的雜湊值應與校驗檔中的 64 位十六進位值相同。</p><code>Get-FileHash .\SuperCopy-Setup-win-x64.exe -Algorithm SHA256</code></details>
+        <div class="release-links"><a href="https://github.com/Mangotimmy/supercopy/releases/tag/v1.0.33">GitHub 版本說明（限專案成員）↗</a><a href="https://github.com/Mangotimmy/supercopy/releases">歷史版本（限專案成員）↗</a></div>
       </div>
     </section>
   </main>

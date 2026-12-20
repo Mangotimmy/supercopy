@@ -64,3 +64,18 @@ h3 { font-size: 1.14rem; margin-bottom: .4rem; }
   .nav { padding-block: .8rem; min-height: auto; }
   .feature-grid, .downloads { grid-template-columns: 1fr; gap: .25rem; }
 }
+details { margin-top: 1rem; }
+summary { cursor: pointer; width: fit-content; color: var(--accent); font-weight: 650; }
+summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+details p { margin: .75rem 0; }
+code { overflow-wrap: anywhere; }
+.sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes travel { 0%, 100% { transform: translateX(-4px); } 50% { transform: translateX(4px); color: white; } }
+  @keyframes explain { from { opacity: .25; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+  .route-arrow { animation: travel 1.55s ease-in-out 3; }
+  details[open] > p, details[open] > code { animation: explain .24s ease-out; }
+  .feature-icon, .button { transition: transform .18s ease-out; }
+  article:hover .feature-icon, article:focus-within .feature-icon { transform: translateX(4px); }
+  .button:hover { transform: translateY(-2px); }
+}
