@@ -2,6 +2,21 @@
 
 All notable changes to SuperCopy are documented in this file.
 
+## [v1.0.33]
+
+### Added
+- SuperCopy project site with GitHub Releases downloads and a link to the update history.
+- The Windows x64 installers bundle the Explorer right-drag extension. The Explorer integration option adds **Copy here with SuperCopy**.
+- Send files and folders from a mounted remote site to a connected duplex peer. The sender stages the selection locally before transmitting it.
+- Download a shared selection as ZIP or 7-Zip from the phone browser. Duplex transfers can optionally ZIP folders before sending or extract archives after reception.
+
+### Improved
+- Duplex small-file transfers can keep up to four packed batches in flight while waiting for receiver acknowledgements.
+- The transfer view separates completed items from active files and keeps receive actions below the list. Peer refresh animates for ten seconds and starts discovery immediately.
+- Dual-pane remote-to-remote transfers retain the selected file type and size, including files without extensions.
+- Per-transfer logs flush before the engine reports completion.
+- SHA-256 verification and duplicate scanning are configurable, with separate preparation and transfer progress.
+
 ## [v1.0.30] - 2026-12-14
 
 ### Added

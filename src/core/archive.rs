@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::core::path_utils::to_extended_path;
 
@@ -33,8 +33,8 @@ pub struct ZipEntryInfo {
     pub name: String,
     pub method: u16,
     pub crc32: u32,
-    pub compressed_size: u32,
-    pub uncompressed_size: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
 }
 
 /// Computes IEEE 802.3 CRC-32.
@@ -269,8 +269,12 @@ fn read_fixed_litlen(br: &mut BitReader<'_>) -> Result<u32, String> {
     Err("invalid fixed Huffman code in deflate stream".to_string())
 }
 
-/// Decompresses a raw RFC 1951 Deflate stream (stored or fixed-Huffman blocks).
-pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+/// Decompresses a raw RFC 1951 Deflate stream (stored or fixed-Huffman blocks) with a hard
+/// upper bound (`max_output_bytes`) to prevent decompression bombs.
+pub fn deflate_decompress_bounded(
+    input: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(input);
     let mut out = Vec::new();
     loop {
@@ -284,6 +288,9 @@ pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
                 if (len ^ 0xFFFF) != nlen {
                     return Err("corrupt stored deflate block length".to_string());
                 }
+                if out.len().saturating_add(len) > max_output_bytes {
+                    return Err("deflate stream exceeds maximum allowed output size".to_string());
+                }
                 for _ in 0..len {
                     out.push(br.read_bits(8)? as u8);
                 }
@@ -291,6 +298,9 @@ pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
             1 => loop {
                 let sym = read_fixed_litlen(&mut br)?;
                 if sym < 256 {
+                    if out.len() >= max_output_bytes {
+                        return Err("deflate stream exceeds maximum allowed output size".to_string());
+                    }
                     out.push(sym as u8);
                 } else if sym == 256 {
                     break;
@@ -309,6 +319,9 @@ pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
                     if dist == 0 || dist > out.len() {
                         return Err("invalid back-reference distance in deflate stream".to_string());
                     }
+                    if out.len().saturating_add(len) > max_output_bytes {
+                        return Err("deflate stream exceeds maximum allowed output size".to_string());
+                    }
                     for _ in 0..len {
                         let b = out[out.len() - dist];
                         out.push(b);
@@ -326,6 +339,11 @@ pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Decompresses a raw RFC 1951 Deflate stream with a safe default 256 MiB output cap.
+pub fn deflate_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
+    deflate_decompress_bounded(input, 256 * 1024 * 1024)
 }
 
 // ---------------------------------------------------------------------------
@@ -530,69 +548,5 @@ fn add_dir_recursive(
 
 /// Extracts all entries from `zip_path` into `dest_dir`, verifying CRC-32 and rejecting path traversal.
 pub fn extract_zip_to_directory(zip_path: &Path, dest_dir: &Path) -> Result<Vec<ZipEntryInfo>, String> {
-    let ext = to_extended_path(&zip_path.to_string_lossy());
-    let bytes = fs::read(&ext).map_err(|e| format!("read zip {}: {e}", zip_path.display()))?;
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("create dest {}: {e}", dest_dir.display()))?;
-
-    let mut pos = 0usize;
-    let mut extracted = Vec::new();
-    while pos + 30 <= bytes.len() {
-        let sig = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        if sig != 0x0403_4B50 {
-            break;
-        }
-        let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
-        let expected_crc =
-            u32::from_le_bytes([bytes[pos + 14], bytes[pos + 15], bytes[pos + 16], bytes[pos + 17]]);
-        let comp_size =
-            u32::from_le_bytes([bytes[pos + 18], bytes[pos + 19], bytes[pos + 20], bytes[pos + 21]]);
-        let uncomp_size =
-            u32::from_le_bytes([bytes[pos + 22], bytes[pos + 23], bytes[pos + 24], bytes[pos + 25]]);
-        let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
-        let data_start = pos + 30 + name_len + extra_len;
-        let data_end = data_start.saturating_add(comp_size as usize);
-        if data_end > bytes.len() {
-            return Err("truncated ZIP local entry".to_string());
-        }
-        let name = String::from_utf8_lossy(&bytes[pos + 30..pos + 30 + name_len]).into_owned();
-        // Reject Zip Slip traversal paths, Windows drive-letter prefixes, and NTFS ADS colons.
-        if name.starts_with('/')
-            || name.starts_with('\\')
-            || name.contains(':')
-            || name.bytes().any(|b| b < 0x20)
-            || name.split(['/', '\\']).any(|s| s == "..")
-        {
-            return Err(format!("unsafe path traversal in ZIP entry: {name}"));
-        }
-        let payload = &bytes[data_start..data_end];
-        let plain = match method {
-            0 => payload.to_vec(),
-            8 => deflate_decompress(payload)?,
-            other => return Err(format!("unsupported ZIP compression method {other}")),
-        };
-        if crc32(&plain) != expected_crc {
-            return Err(format!("CRC-32 mismatch for ZIP entry {name}"));
-        }
-        if !name.ends_with('/') {
-            let out_path: PathBuf = dest_dir.join(name.replace('/', "\\"));
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-            }
-            let out_ext = to_extended_path(&out_path.to_string_lossy());
-            fs::write(&out_ext, &plain)
-                .map_err(|e| format!("write extracted {}: {e}", out_path.display()))?;
-        }
-        extracted.push(ZipEntryInfo {
-            name,
-            method,
-            crc32: expected_crc,
-            compressed_size: comp_size,
-            uncompressed_size: uncomp_size,
-        });
-        pos = data_end;
-    }
-    Ok(extracted)
+    crate::core::transfer_source::extract_archive(zip_path, dest_dir, Default::default())
 }

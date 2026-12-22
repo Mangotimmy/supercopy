@@ -21,7 +21,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 
-use crate::core::archive::{crc32, deflate_compress, deflate_decompress};
+use crate::core::archive::{crc32, deflate_compress};
 use crate::net_transfer::protocol::CngSha256;
 
 /// Wire prefix for UTF-8 text clipboard frames inside an encrypted `v3` session.
@@ -577,19 +577,22 @@ pub fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, String> {
     if !zlib_header_ok {
         return Err("Unsupported zlib header in PNG IDAT".to_string());
     }
-    let deflated = &idat[2..idat.len() - 4];
-    let expected_adler = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
-    let raw_scanlines = deflate_decompress(deflated)?;
-    if adler32(&raw_scanlines) != expected_adler {
-        return Err("PNG zlib Adler-32 mismatch".to_string());
-    }
-
     let bpp: usize = if color_type == 6 { 4 } else { 3 };
     let stride = (width as usize) * bpp;
     let expected_raw_len = (stride + 1)
         .checked_mul(height as usize)
         .ok_or_else(|| "PNG raw length overflow".to_string())?;
-    if expected_raw_len > MAX_RAW_PIXEL_BYTES || raw_scanlines.len() != expected_raw_len {
+    if expected_raw_len > MAX_RAW_PIXEL_BYTES {
+        return Err("PNG decompressed scanline length exceeds safety cap".to_string());
+    }
+    let deflated = &idat[2..idat.len() - 4];
+    let expected_adler = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
+    let raw_scanlines =
+        crate::core::archive::deflate_decompress_bounded(deflated, expected_raw_len)?;
+    if adler32(&raw_scanlines) != expected_adler {
+        return Err("PNG zlib Adler-32 mismatch".to_string());
+    }
+    if raw_scanlines.len() != expected_raw_len {
         return Err("PNG decompressed scanline length mismatch".to_string());
     }
 

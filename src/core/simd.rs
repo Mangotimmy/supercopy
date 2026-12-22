@@ -192,6 +192,71 @@ unsafe fn is_all_zero_sse2(buf: &[u8]) -> bool {
     true
 }
 
+/// Computes CRC32C (Castagnoli, RFC 3720) with runtime-dispatched SSE4.2 hardware acceleration
+/// and a scalar fallback for older CPUs (Windows 7 SP1 SSE2 compatible).
+pub fn crc32c_simd(initial: u32, data: &[u8]) -> u32 {
+    SIMD_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 availability verified at runtime above.
+            return unsafe { crc32c_sse42(initial, data) };
+        }
+    }
+    crc32c_scalar(initial, data)
+}
+
+fn crc32c_scalar(initial: u32, data: &[u8]) -> u32 {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut crc = !initial;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (POLY & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(initial: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut crc = !initial;
+    let mut i = 0usize;
+    let len = data.len();
+    let ptr = data.as_ptr();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut crc64 = u64::from(crc);
+        while i + 8 <= len {
+            let word = (ptr.add(i) as *const u64).read_unaligned();
+            crc64 = _mm_crc32_u64(crc64, word);
+            i += 8;
+        }
+        crc = crc64 as u32;
+    }
+
+    while i + 4 <= len {
+        let word = (ptr.add(i) as *const u32).read_unaligned();
+        crc = _mm_crc32_u32(crc, word);
+        i += 4;
+    }
+
+    while i < len {
+        crc = _mm_crc32_u8(crc, *ptr.add(i));
+        i += 1;
+    }
+
+    !crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +287,21 @@ mod tests {
             buf[pos] = 1;
             assert!(!is_all_zero_simd(&buf));
             buf[pos] = 0;
+        }
+    }
+
+    #[test]
+    fn crc32c_simd_matches_rfc3720_and_scalar() {
+        assert_eq!(crc32c_simd(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_scalar(0, b"123456789"), 0xE306_9283);
+        let data: Vec<u8> = (0..517).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        for start in 0..9 {
+            let slice = &data[start..];
+            assert_eq!(crc32c_simd(0, slice), crc32c_scalar(0, slice));
+            // Incremental chaining matches one-shot.
+            let mid = slice.len() / 2;
+            let chained = crc32c_simd(crc32c_simd(0, &slice[..mid]), &slice[mid..]);
+            assert_eq!(chained, crc32c_simd(0, slice));
         }
     }
 }

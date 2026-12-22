@@ -272,6 +272,10 @@ const ID_FILTER_DATE_7D: i32 = 1307;
 const ID_FILTER_DATE_30D: i32 = 1308;
 const ID_FILTER_DATE_YEAR: i32 = 1309;
 const ID_FILTER_DATE_CLEAR: i32 = 1310;
+const ID_LAN_HOTSPOT_PASSWORD: i32 = 1311;
+const ID_LAN_MOBILE_SHARE_AUTO: i32 = 1312;
+const ID_LAN_MOBILE_SHARE_QUICK_SAVE: i32 = 1313;
+const ID_LAN_LOCALSEND_PORT: i32 = 1314;
 
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const CB_SHOWDROPDOWN_MSG: u32 = 0x014F;
@@ -312,7 +316,7 @@ const K_SECTION_HEIGHT_DIP: i32 = 20;
 const K_SECTION_GAP_DIP: i32 = 8;
 const K_SCROLL_LINE_DIP: i32 = 40;
 
-const PAGE_COUNT: usize = 9;
+const PAGE_COUNT: usize = 10;
 pub const PAGE_GENERAL: i32 = 0;
 pub const PAGE_TRANSFER: i32 = 1;
 pub const PAGE_FILTERS: i32 = 2;
@@ -322,6 +326,7 @@ pub const PAGE_INTEGRATION: i32 = 5;
 pub const PAGE_ADVANCED: i32 = 6;
 pub const PAGE_FONT_TYPOGRAPHY: i32 = 7;
 pub const PAGE_LAN_P2P: i32 = 8;
+pub const PAGE_REMOTE_SITES: i32 = 9;
 
 const PAGE_TITLES: [&str; PAGE_COUNT] = [
     "General",
@@ -333,6 +338,7 @@ const PAGE_TITLES: [&str; PAGE_COUNT] = [
     "Advanced",
     "Appearance & Font",
     "LAN P2P (RUDP)",
+    "Remote Sites",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,6 +889,10 @@ struct DialogContext {
     lan_relay_mode: HWND,
     lan_relay_server: HWND,
     lan_cf_download_btn: HWND,
+    lan_hotspot_password: HWND,
+    lan_mobile_share_auto: HWND,
+    lan_mobile_share_quick_save: HWND,
+    lan_localsend_port: HWND,
     hud_overlay: HWND,
 }
 
@@ -1149,6 +1159,10 @@ impl DialogContext {
             lan_relay_mode: HWND(std::ptr::null_mut()),
             lan_relay_server: HWND(std::ptr::null_mut()),
             lan_cf_download_btn: HWND(std::ptr::null_mut()),
+            lan_hotspot_password: HWND(std::ptr::null_mut()),
+            lan_mobile_share_auto: HWND(std::ptr::null_mut()),
+            lan_mobile_share_quick_save: HWND(std::ptr::null_mut()),
+            lan_localsend_port: HWND(std::ptr::null_mut()),
             hud_overlay: HWND(std::ptr::null_mut()),
         }
     }
@@ -1223,61 +1237,7 @@ fn query_high_contrast_enabled() -> bool {
     ok.is_ok() && (info.dw_flags & 0x1) != 0
 }
 
-fn font_family_exists(family: &str) -> bool {
-    use windows::Win32::Graphics::Gdi::EnumFontFamiliesExW;
-    let mut log_font = LOGFONTW::default();
-    log_font.lfCharSet = DEFAULT_CHARSET;
-    let wide: Vec<u16> = family.encode_utf16().take(31).collect();
-    for (index, unit) in wide.iter().enumerate() {
-        log_font.lfFaceName[index] = *unit;
-    }
-    // SAFETY: GetDC(nullptr) is the screen DC; it is released below.
-    let dc = unsafe { GetDC(None) };
-    if dc.is_invalid() {
-        return false;
-    }
-    let mut found: i32 = 0;
-    unsafe extern "system" fn enum_proc(
-        _: *const LOGFONTW,
-        _: *const windows::Win32::Graphics::Gdi::TEXTMETRICW,
-        _: u32,
-        lparam: LPARAM,
-    ) -> i32 {
-        let found = lparam.0 as *mut i32;
-        if !found.is_null() {
-            // SAFETY: the caller passes a pointer to a live i32.
-            unsafe { *found = 1 };
-        }
-        0
-    }
-    // SAFETY: the DC and LOGFONTW are live; the callback only writes to the i32 out-parameter.
-    unsafe {
-        EnumFontFamiliesExW(
-            dc,
-            &log_font,
-            Some(enum_proc),
-            LPARAM(&mut found as *mut i32 as isize),
-            0,
-        );
-        ReleaseDC(None, dc);
-    }
-    found != 0
-}
-
-fn ui_font_family() -> &'static str {
-    // One-time family resolution shared by every native control (contract 2.2 / 3.11).
-    static FONT_FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FONT_FAMILY.get_or_init(|| {
-        if font_family_exists(theme::FONT_FAMILY_VARIABLE) {
-            theme::FONT_FAMILY_VARIABLE
-        } else {
-            theme::FONT_FAMILY_FALLBACK
-        }
-    })
-}
-
-fn create_ui_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
-    let family = ui_font_family();
+fn create_ui_font(family: &str, dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     let wide: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
     let height = -(size_dip * dpi as i32 / 96);
     // SAFETY: the face-name string outlives the call; the GDI font object is owned by the caller.
@@ -1321,11 +1281,19 @@ fn delete_fonts(context: &mut DialogContext) {
 
 fn create_fonts(context: &mut DialogContext) {
     delete_fonts(context);
-    context.body_font = create_ui_font(context.dpi, K_BODY_SIZE_DIP, FW_NORMAL.0 as i32);
-    context.strong_font = create_ui_font(context.dpi, K_BODY_SIZE_DIP, FW_SEMIBOLD.0 as i32);
-    context.section_font = create_ui_font(context.dpi, K_SECTION_SIZE_DIP, FW_SEMIBOLD.0 as i32);
-    context.caption_font = create_ui_font(context.dpi, K_CAPTION_SIZE_DIP, FW_NORMAL.0 as i32);
-    context.title_font = create_ui_font(context.dpi, K_TITLE_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    let family = theme::resolve_dwrite_font_family(
+        &context.working.custom_font_name, crate::ui::i18n::current_language(),
+    );
+    let base = match context.working.custom_font_size {
+        0 => K_BODY_SIZE_DIP,
+        size => size.clamp(11, 24) as i32,
+    };
+    let make = |size, weight| create_ui_font(&family, context.dpi, base + size - K_BODY_SIZE_DIP, weight);
+    context.body_font = make(K_BODY_SIZE_DIP, FW_NORMAL.0 as i32);
+    context.strong_font = make(K_BODY_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    context.section_font = make(K_SECTION_SIZE_DIP, FW_SEMIBOLD.0 as i32);
+    context.caption_font = make(K_CAPTION_SIZE_DIP, FW_NORMAL.0 as i32);
+    context.title_font = make(K_TITLE_SIZE_DIP, FW_SEMIBOLD.0 as i32);
 }
 
 fn delete_brushes(context: &mut DialogContext) {
@@ -1653,6 +1621,7 @@ fn page_heading(page: i32) -> (&'static str, &'static str) {
         PAGE_ADVANCED => ("settings.tab.advanced", "settings.page.advanced.desc"),
         PAGE_FONT_TYPOGRAPHY => ("settings.page.font", "settings.page.font.subtitle"),
         PAGE_LAN_P2P => ("settings.page.lan_p2p", "settings.page.lan_p2p.subtitle"),
+        PAGE_REMOTE_SITES => ("settings.nav.remote_sites", "settings.sub.remote_sites"),
         _ => ("settings.tab.general", "settings.page.general.desc"),
     };
     (t(title), crate::ui::i18n::tf(subtitle))
@@ -2575,6 +2544,12 @@ fn apply_to_controls(context: &mut DialogContext, settings: &Settings) {
     set_checked(context.shell_dd_move, settings.shell_dd_move);
     set_checked(context.shell_dd_sub_menu, settings.shell_dd_sub_menu);
     set_checked(context.shell_hook_default_dd, settings.shell_hook_default_dd);
+    if !context.shell_hook_default_dd.is_invalid() {
+        let can_hook = settings.shell_enabled && crate::platform::shell::right_drag_installed();
+        unsafe {
+            let _ = EnableWindow(context.shell_hook_default_dd, can_hook);
+        }
+    }
     set_checked(context.shell_dd_confirm_every_time, settings.shell_dd_confirm_every_time);
     set_checked(context.shell_auto_close, settings.shell_auto_close);
     set_checked(context.shell_no_confirm_del, settings.shell_no_confirm_del);
@@ -2657,6 +2632,10 @@ fn apply_to_controls(context: &mut DialogContext, settings: &Settings) {
         }
     }
     set_window_text(context.lan_relay_server, &settings.lan_relay_server);
+    set_window_text(context.lan_hotspot_password, &settings.hotspot_custom_password);
+    set_checked(context.lan_mobile_share_auto, settings.mobile_share_auto_start);
+    set_checked(context.lan_mobile_share_quick_save, settings.mobile_share_quick_save);
+    set_window_text(context.lan_localsend_port, &format!("{}", settings.localsend_port));
 
     context.suppress_autosave = false;
 }
@@ -3701,6 +3680,20 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
             };
         }
         result.lan_relay_server = read_text(context.lan_relay_server, result.lan_relay_server);
+        result.hotspot_custom_password = read_text(
+            context.lan_hotspot_password,
+            result.hotspot_custom_password,
+        );
+        result.mobile_share_auto_start = is_checked(context.lan_mobile_share_auto);
+        result.mobile_share_quick_save = is_checked(context.lan_mobile_share_quick_save);
+        result.localsend_port = read_int(
+            context.lan_localsend_port,
+            "LocalSend Port",
+            1024,
+            65535,
+            result.localsend_port as i32,
+        )
+        .unwrap_or(result.localsend_port as i32) as u16;
     }
 
     // General page (Page 0) controls — must always be read even when lazy LAN P2P page hasn't been visited.
@@ -3945,12 +3938,6 @@ fn mark_inert_controls(context: &DialogContext) {
         (
             context.delete_dirs_with_filter,
             t("settings.inert.delete_dirs_filter"),
-        ),
-        // Read by the shell builder, but a registry-only integration cannot take over Explorer's
-        // default drop handling (that needs the shell-extension DLL).
-        (
-            context.shell_hook_default_dd,
-            t("settings.inert.hook_default_dd"),
         ),
     ];
     for (control, reason) in inert {
@@ -5277,13 +5264,6 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         t("settings.copy.dst_grace"),
         ID_DST_GRACE,
     );
-    context.ftp_resume_uploads = add_check_row(
-        context,
-        page,
-        &mut y,
-        t("settings.copy.ftp_resume"),
-        ID_FTP_RESUME_UPLOADS,
-    );
 
     context.page_content_bottom[PAGE_TRANSFER as usize] = y + K_PAGE_PADDING_DIP;
     }
@@ -5822,11 +5802,12 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         t("settings.shell.dd_sub_menu"),
         ID_SHELL_DD_SUB_MENU,
     );
-    context.shell_hook_default_dd = add_check_row(
+    context.shell_hook_default_dd = add_check_row_with_desc(
         context,
         page,
         &mut y,
         t("settings.shell.hook_default_dd"),
+        if crate::platform::shell::right_drag_installed() { t("settings.shell.dll_installed") } else { t("settings.shell.dll_unavailable") },
         ID_SHELL_HOOK_DEFAULT_DD,
     );
     context.shell_dd_confirm_every_time = add_check_row(
@@ -6259,6 +6240,19 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     context.page_content_bottom[PAGE_FONT_TYPOGRAPHY as usize] = y + K_PAGE_PADDING_DIP;
     }
 
+    if target_page == PAGE_REMOTE_SITES {
+        let page = PAGE_REMOTE_SITES;
+        let mut y = K_PAGE_PADDING_DIP + K_PAGE_TITLE_BLOCK_DIP;
+    context.ftp_resume_uploads = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.copy.ftp_resume"),
+        ID_FTP_RESUME_UPLOADS,
+    );
+        context.page_content_bottom[PAGE_REMOTE_SITES as usize] = y + K_PAGE_PADDING_DIP;
+    }
+
     // ---- Page 8: Native Win32 P2P LAN & RUDP 20 Detailed Settings (PAGE_LAN_P2P) ----
     if target_page == PAGE_LAN_P2P {
     let page = PAGE_LAN_P2P;
@@ -6566,6 +6560,44 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     );
     crate::ui::accessibility::label_control(context.lan_cf_download_btn, cf_label, "");
     y += K_ROW_HEIGHT_DIP;
+
+    context.lan_hotspot_password = add_full_field_row(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.hotspot_password"),
+        WS_BORDER.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+        ID_LAN_HOTSPOT_PASSWORD,
+    );
+    context.lan_mobile_share_auto = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.mobile_share_auto"),
+        ID_LAN_MOBILE_SHARE_AUTO,
+    );
+    context.lan_mobile_share_quick_save = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.mobile_share_quick_save"),
+        ID_LAN_MOBILE_SHARE_QUICK_SAVE,
+    );
+    context.lan_localsend_port = add_field_row_with_desc(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.localsend_port"),
+        t("settings.lan.localsend_port_hint"),
+        "COMBOBOX",
+        "",
+        WS_TABSTOP.0 | CBS_DROPDOWN as u32 | WS_VSCROLL.0 | CBS_AUTOHSCROLL as u32,
+        160,
+        ID_LAN_LOCALSEND_PORT,
+        200,
+    );
+    populate_presets(context.lan_localsend_port, &["53317", "53316", "53327"]);
+    attach_numeric_subclass(context.lan_localsend_port, 1024, 65535);
 
     context.page_content_bottom[PAGE_LAN_P2P as usize] = y + K_PAGE_PADDING_DIP;
     }
@@ -10233,7 +10265,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 // SAFETY: the listbox is live; the string is copied by the listbox.
@@ -10548,7 +10581,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 unsafe {
@@ -10738,7 +10772,8 @@ impl SettingsDialog {
                     5 => t("settings.tab.integration"),
                     6 => t("settings.tab.advanced"),
                     7 => t("settings.page.font"),
-                    _ => t("settings.page.lan_p2p"),
+                    8 => t("settings.page.lan_p2p"),
+                _ => t("settings.nav.remote_sites"),
                 };
                 let wide = to_wide(nav_text);
                 unsafe {

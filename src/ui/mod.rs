@@ -6,6 +6,7 @@
 
 pub mod accessibility;
 pub mod background;
+pub mod conflict_prompt;
 pub mod liquid_glass;
 pub mod d2d_backend;
 pub mod dark_controls;
@@ -23,12 +24,15 @@ pub mod job_dialog;
 pub mod layout;
 pub mod license_dialog;
 pub mod list_editor_dialog;
+pub mod live2d_cubism;
 pub mod main_window;
 pub mod mount_dialog;
 pub mod mounts;
+pub mod puppet;
 pub mod remote_folder_picker;
 pub mod remote_protocol_ui;
 pub mod renderer;
+mod win_compat;
 pub mod search;
 pub mod settings_dialog;
 pub mod settings_view;

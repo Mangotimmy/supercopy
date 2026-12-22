@@ -20,7 +20,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SetActiveWindow, SetFocus, VK_ESCAPE, VK_RETURN,
 };
@@ -28,12 +27,23 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
 use crate::ui::accessibility;
-use crate::ui::theme::{self, draw_fluent_button, ColorToken};
+use crate::ui::theme::{self, draw_fluent_button, draw_fluent_danger_button, ColorToken};
 
 const CLASS_NAME: &str = "SuperCopyFluentMessageDialog";
 const MODAL_HOST_CLASS_NAME: &str = "SuperCopyFluentModalHost";
 const ID_FIRST_BUTTON: i32 = 100;
+const ID_COPY_BUTTON: i32 = 98;
+const ID_CHECKBOX: i32 = 99;
 const ID_FIRST_FIELD: i32 = 1000;
+
+/// Visual and audible severity level for Fluent message/confirm dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialogSeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
 
 static UI_DARK_MODE: AtomicBool = AtomicBool::new(true);
 static UI_SOUNDS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -69,11 +79,23 @@ pub fn play_warning_sound() {
     }
 }
 
+/// Plays the Windows error sound for critical error dialogs when `play_sounds` is enabled.
+pub fn play_error_sound() {
+    if ui_sounds_enabled() {
+        unsafe {
+            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                windows::Win32::UI::WindowsAndMessaging::MB_ICONHAND,
+            );
+        }
+    }
+}
+
 /// One owner-drawn action button.
 #[derive(Debug, Clone)]
 pub struct FluentButton {
     pub label: String,
     pub primary: bool,
+    pub danger: bool,
 }
 
 /// Optional single-line text input shown below the message.
@@ -82,11 +104,12 @@ pub struct FluentInput {
     pub initial: String,
 }
 
-/// Result of a Fluent dialog: clicked button index plus the input text (empty when none).
+/// Result of a Fluent dialog: clicked button index, optional input text, and optional checkbox state.
 #[derive(Debug, Clone, Default)]
 pub struct FluentDialogResult {
     pub button_index: usize,
     pub input: String,
+    pub checked: bool,
 }
 
 /// Message dialog description. `message` may contain `\n`; it is measured and word-wrapped.
@@ -96,6 +119,12 @@ pub struct FluentDialogSpec {
     pub message: String,
     pub buttons: Vec<FluentButton>,
     pub input: Option<FluentInput>,
+    pub severity: DialogSeverity,
+    pub default_focus: Option<usize>,
+    pub checkbox: Option<(String, bool)>,
+    pub scrollable: bool,
+    pub copy_button: bool,
+    pub width_dip: i32,
 }
 
 impl FluentDialogSpec {
@@ -105,6 +134,12 @@ impl FluentDialogSpec {
             message: message.into(),
             buttons: Vec::new(),
             input: None,
+            severity: DialogSeverity::Info,
+            default_focus: None,
+            checkbox: None,
+            scrollable: false,
+            copy_button: false,
+            width_dip: 460,
         }
     }
 
@@ -112,6 +147,16 @@ impl FluentDialogSpec {
         self.buttons.push(FluentButton {
             label: label.into(),
             primary,
+            danger: false,
+        });
+        self
+    }
+
+    pub fn danger_button(mut self, label: impl Into<String>) -> Self {
+        self.buttons.push(FluentButton {
+            label: label.into(),
+            primary: true,
+            danger: true,
         });
         self
     }
@@ -122,6 +167,89 @@ impl FluentDialogSpec {
         });
         self
     }
+
+    pub fn severity(mut self, severity: DialogSeverity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    pub fn default_focus(mut self, index: usize) -> Self {
+        self.default_focus = Some(index);
+        self
+    }
+
+    pub fn checkbox(mut self, label: impl Into<String>, initial: bool) -> Self {
+        self.checkbox = Some((label.into(), initial));
+        self
+    }
+
+    pub fn scrollable(mut self, scrollable: bool) -> Self {
+        self.scrollable = scrollable;
+        self
+    }
+
+    pub fn copy_button(mut self, enabled: bool) -> Self {
+        self.copy_button = enabled;
+        self
+    }
+
+    pub fn width_dip(mut self, width: i32) -> Self {
+        self.width_dip = width.max(380);
+        self
+    }
+}
+
+/// Computes the initial focused button index for a Fluent dialog.
+pub fn resolve_default_focus(spec: &FluentDialogSpec) -> Option<usize> {
+    if spec.buttons.is_empty() {
+        return None;
+    }
+    match spec.default_focus {
+        Some(idx) if idx < spec.buttons.len() => Some(idx),
+        _ => Some(spec.buttons.len() - 1),
+    }
+}
+
+fn copy_plain_text_to_clipboard(owner: HWND, text: &str) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT_FMT: u32 = 13;
+
+    let wide = to_wide(text);
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(&owner)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(
+                    CF_UNICODETEXT_FMT,
+                    windows::Win32::Foundation::HANDLE(hmem.0),
+                );
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn normalize_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
 }
 
 /// Shows a Fluent modal and returns the clicked button index (primary/OK is last by convention).
@@ -144,7 +272,7 @@ pub fn show_fluent_dialog(
     if spec.buttons.is_empty() {
         return None;
     }
-    const DIP_W: i32 = 460;
+    let dip_w: i32 = spec.width_dip.max(420);
     let dpi = if dpi == 0 { 96 } else { dpi };
     let px = |dip: i32| -> i32 { (dip * dpi as i32) / 96 };
     let pal = if is_dark {
@@ -164,7 +292,7 @@ pub fn show_fluent_dialog(
     let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
 
     let mk_font = |weight: i32| -> HFONT {
-        let fam = to_wide("Segoe UI");
+        let fam = to_wide(theme::resolve_installed_ui_font());
         let h = -(13 * dpi as i32 / 72);
         unsafe {
             CreateFontW(
@@ -188,6 +316,10 @@ pub fn show_fluent_dialog(
     let font = mk_font(FW_NORMAL.0 as i32);
     let bold_font = mk_font(FW_SEMIBOLD.0 as i32);
 
+    let has_badge = spec.severity != DialogSeverity::Info;
+    let content_left_dip = if has_badge { 58 } else { 20 };
+    let text_width_dip = (dip_w - content_left_dip - 20).max(260);
+
     // Measure the message with the real font so the bottom line is never clipped.
     let message_wide = to_wide(&spec.message);
     let mut measure_text = message_wide.clone();
@@ -198,17 +330,23 @@ pub fn show_fluent_dialog(
         let mut rc = RECT {
             left: 0,
             top: 0,
-            right: px(DIP_W - 40),
+            right: px(text_width_dip),
             bottom: 0,
         };
         let _ = DrawTextW(mem, &mut measure_text, &mut rc, DT_CALCRECT | DT_WORDBREAK);
-        let h = (rc.bottom - rc.top).max(px(20));
+        let h = (rc.bottom - rc.top).max(px(28));
         SelectObject(mem, old);
         let _ = windows::Win32::Graphics::Gdi::DeleteDC(mem);
         let _ = ReleaseDC(None, screen);
         h
     };
-    let message_h = measure_height.min(px(360));
+    let use_scrollable = spec.scrollable || measure_height > px(320);
+    let show_copy_btn = spec.copy_button || use_scrollable;
+    let message_h = if use_scrollable {
+        measure_height.clamp(px(140), px(380))
+    } else {
+        measure_height.min(px(340))
+    };
     let button_h = px(32);
     let input = spec.input.clone();
     let input_block = if input.is_some() {
@@ -216,11 +354,19 @@ pub fn show_fluent_dialog(
     } else {
         0
     };
-    let client_h = px(20) + message_h + input_block + px(18) + button_h + px(16);
+    let checkbox_block = if spec.checkbox.is_some() {
+        px(10) + px(24)
+    } else {
+        0
+    };
+    let top_pad = px(20);
+    let client_h = top_pad + message_h + input_block + checkbox_block + px(18) + button_h + px(16);
     let buttons = spec.buttons.clone();
 
     struct State {
         is_dark: bool,
+        dpi: u32,
+        severity: DialogSeverity,
         canvas_brush: HBRUSH,
         sunken_brush: HBRUSH,
         canvas_color: COLORREF,
@@ -231,10 +377,31 @@ pub fn show_fluent_dialog(
         buttons: Vec<FluentButton>,
         result: Option<usize>,
         edit: HWND,
+        checkbox: HWND,
         input_text: String,
+        checked: bool,
+        message_text: String,
+        copy_label: String,
+        copied_label: String,
+        copy_btn: HWND,
+        copied_feedback: bool,
     }
+    let copy_label = crate::ui::i18n::t("dialog.btn.copy").to_string();
+    let copy_label = if copy_label == "dialog.btn.copy" || copy_label.is_empty() {
+        "Copy".to_string()
+    } else {
+        copy_label
+    };
+    let copied_label = crate::ui::i18n::t("dialog.btn.copied").to_string();
+    let copied_label = if copied_label == "dialog.btn.copied" || copied_label.is_empty() {
+        "Copied".to_string()
+    } else {
+        copied_label
+    };
     let mut state = Box::new(State {
         is_dark,
+        dpi,
+        severity: spec.severity,
         canvas_brush,
         sunken_brush,
         canvas_color,
@@ -245,7 +412,14 @@ pub fn show_fluent_dialog(
         buttons,
         result: None,
         edit: HWND::default(),
+        checkbox: HWND::default(),
         input_text: String::new(),
+        checked: spec.checkbox.as_ref().map(|(_, v)| *v).unwrap_or(false),
+        message_text: spec.message.clone(),
+        copy_label,
+        copied_label,
+        copy_btn: HWND::default(),
+        copied_feedback: false,
     });
 
     unsafe extern "system" fn proc(
@@ -267,19 +441,129 @@ pub fn show_fluent_dialog(
                 }
                 LRESULT(0)
             }
+            WM_DPICHANGED => {
+                if lparam.0 != 0 {
+                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
             WM_ERASEBKGND => {
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
                     let mut client = RECT::default();
                     let _ = unsafe { GetClientRect(hwnd, &mut client) };
+                    let hdc = HDC(wparam.0 as *mut _);
                     unsafe {
-                        FillRect(HDC(wparam.0 as *mut _), &client, st.canvas_brush);
+                        FillRect(hdc, &client, st.canvas_brush);
+                        if st.severity != DialogSeverity::Info {
+                            let accent_cr = match st.severity {
+                                DialogSeverity::Warning => {
+                                    if st.is_dark { COLORREF(0x0000B9FF) } else { COLORREF(0x00007A9D) }
+                                }
+                                DialogSeverity::Error => COLORREF(0x001C2BC4),
+                                DialogSeverity::Info => COLORREF(0x00BD6C0F),
+                            };
+                            let bar_h = (4 * st.dpi as i32 / 96).max(3);
+                            let bar = RECT {
+                                left: 0,
+                                top: 0,
+                                right: client.right,
+                                bottom: bar_h,
+                            };
+                            let bar_brush = CreateSolidBrush(accent_cr);
+                            FillRect(hdc, &bar, bar_brush);
+                            let bx = 18 * st.dpi as i32 / 96;
+                            let by = 18 * st.dpi as i32 / 96;
+                            let bsz = 28 * st.dpi as i32 / 96;
+                            let pen = windows::Win32::Graphics::Gdi::CreatePen(
+                                windows::Win32::Graphics::Gdi::PS_SOLID,
+                                1,
+                                accent_cr,
+                            );
+                            let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+                            let old_b = SelectObject(hdc, HGDIOBJ(bar_brush.0));
+                            let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                                hdc,
+                                bx,
+                                by,
+                                bx + bsz,
+                                by + bsz,
+                            );
+                            SelectObject(hdc, old_b);
+                            SelectObject(hdc, old_p);
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                            let _ = DeleteObject(HGDIOBJ(bar_brush.0));
+
+                            let glyph = match st.severity {
+                                DialogSeverity::Warning => "!",
+                                DialogSeverity::Error => "X",
+                                DialogSeverity::Info => "i",
+                            };
+                            let mut gw = to_wide(glyph);
+                            let mut grc = RECT {
+                                left: bx,
+                                top: by,
+                                right: bx + bsz,
+                                bottom: by + bsz,
+                            };
+                            let old_f = SelectObject(hdc, HGDIOBJ(st.bold_font.0));
+                            SetBkMode(hdc, TRANSPARENT);
+                            SetTextColor(
+                                hdc,
+                                if st.severity == DialogSeverity::Warning && st.is_dark {
+                                    COLORREF(0x00141414)
+                                } else {
+                                    COLORREF(0x00FFFFFF)
+                                },
+                            );
+                            let _ = DrawTextW(
+                                hdc,
+                                &mut gw,
+                                &mut grc,
+                                windows::Win32::Graphics::Gdi::DT_CENTER
+                                    | windows::Win32::Graphics::Gdi::DT_VCENTER
+                                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+                            );
+                            SelectObject(hdc, old_f);
+                        }
                     }
                     return LRESULT(1);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CTLCOLORSTATIC => {
+                if !ptr.is_null() {
+                    let st = unsafe { &*ptr };
+                    let hdc = HDC(wparam.0 as *mut _);
+                    let ctl = HWND(lparam.0 as *mut _);
+                    if ctl == st.edit {
+                        unsafe {
+                            SetBkColor(hdc, st.sunken_color);
+                            SetTextColor(hdc, st.text_color);
+                        }
+                        return LRESULT(st.sunken_brush.0 as isize);
+                    }
+                    unsafe {
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetBkColor(hdc, st.canvas_color);
+                        SetTextColor(hdc, st.text_color);
+                    }
+                    return LRESULT(st.canvas_brush.0 as isize);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CTLCOLORBTN => {
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
                     let hdc = HDC(wparam.0 as *mut _);
@@ -308,21 +592,79 @@ pub fn show_fluent_dialog(
                 if !ptr.is_null() {
                     let st = unsafe { &*ptr };
                     let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
-                    let index = dis.CtlID as i32 - ID_FIRST_BUTTON;
-                    if index >= 0 && (index as usize) < st.buttons.len() {
-                        let button = &st.buttons[index as usize];
-                        let pressed = (dis.itemState.0 & 0x0001) != 0;
-                        let disabled = (dis.itemState.0 & 0x0004) != 0;
+                    let ctl_id = dis.CtlID as i32;
+                    let pressed = (dis.itemState.0 & 0x0001) != 0;
+                    let disabled = (dis.itemState.0 & 0x0004) != 0;
+                    let focused = (dis.itemState.0 & 0x0010) != 0;
+                    if ctl_id == ID_COPY_BUTTON {
+                        let label = if st.copied_feedback {
+                            &st.copied_label
+                        } else {
+                            &st.copy_label
+                        };
                         draw_fluent_button(
                             dis.hDC,
                             &dis.rcItem,
-                            &button.label,
-                            button.primary,
+                            label,
+                            false,
                             pressed,
                             disabled,
                             st.is_dark,
-                            if button.primary { st.bold_font } else { st.font },
+                            st.font,
                         );
+                        if focused {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::DrawFocusRect(
+                                    dis.hDC,
+                                    &RECT {
+                                        left: dis.rcItem.left + 3,
+                                        top: dis.rcItem.top + 3,
+                                        right: dis.rcItem.right - 3,
+                                        bottom: dis.rcItem.bottom - 3,
+                                    },
+                                );
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                    let index = ctl_id - ID_FIRST_BUTTON;
+                    if index >= 0 && (index as usize) < st.buttons.len() {
+                        let button = &st.buttons[index as usize];
+                        if button.danger {
+                            draw_fluent_danger_button(
+                                dis.hDC,
+                                &dis.rcItem,
+                                &button.label,
+                                pressed,
+                                disabled,
+                                st.is_dark,
+                                st.bold_font,
+                            );
+                        } else {
+                            draw_fluent_button(
+                                dis.hDC,
+                                &dis.rcItem,
+                                &button.label,
+                                button.primary,
+                                pressed,
+                                disabled,
+                                st.is_dark,
+                                if button.primary { st.bold_font } else { st.font },
+                            );
+                        }
+                        if focused {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::DrawFocusRect(
+                                    dis.hDC,
+                                    &RECT {
+                                        left: dis.rcItem.left + 3,
+                                        top: dis.rcItem.top + 3,
+                                        right: dis.rcItem.right - 3,
+                                        bottom: dis.rcItem.bottom - 3,
+                                    },
+                                );
+                            }
+                        }
                         return LRESULT(1);
                     }
                 }
@@ -332,11 +674,32 @@ pub fn show_fluent_dialog(
                 if !ptr.is_null() {
                     let st = unsafe { &mut *ptr };
                     let id = (wparam.0 & 0xFFFF) as i32;
+                    if id == ID_COPY_BUTTON {
+                        copy_plain_text_to_clipboard(hwnd, &st.message_text);
+                        st.copied_feedback = true;
+                        if !st.copy_btn.is_invalid() {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                    st.copy_btn,
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
+                        return LRESULT(0);
+                    }
                     let index = id - ID_FIRST_BUTTON;
                     if index >= 0 && (index as usize) < st.buttons.len() {
                         st.result = Some(index as usize);
-                        if !st.edit.is_invalid() {
-                            st.input_text = window_text(st.edit);
+                        if !st.edit.is_invalid() && st.input_text.is_empty() {
+                            let style_bits = unsafe { GetWindowLongW(st.edit, GWL_STYLE) as u32 };
+                            if (style_bits & (ES_READONLY as u32)) == 0 {
+                                st.input_text = window_text(st.edit);
+                            }
+                        }
+                        if !st.checkbox.is_invalid() {
+                            let chk = unsafe { SendMessageW(st.checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 };
+                            st.checked = chk == BST_CHECKED.0 as isize;
                         }
                         let _ = unsafe { DestroyWindow(hwnd) };
                         return LRESULT(0);
@@ -383,14 +746,18 @@ pub fn show_fluent_dialog(
     let mut win_rc = RECT {
         left: 0,
         top: 0,
-        right: px(DIP_W),
+        right: px(dip_w),
         bottom: client_h,
     };
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-    unsafe {
-        let _ = AdjustWindowRectEx(&mut win_rc, style, false, ex_style);
-    }
+    let _ = crate::ui::win_compat::adjust_window_rect_for_dpi(
+        &mut win_rc,
+        style,
+        false,
+        ex_style,
+        dpi,
+    );
     let dlg_w = win_rc.right - win_rc.left;
     let dlg_h = win_rc.bottom - win_rc.top;
     let dlg_x = if owner_rect.right > owner_rect.left {
@@ -425,6 +792,7 @@ pub fn show_fluent_dialog(
     let Ok(dlg) = created else {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(canvas_brush.0));
+            let _ = DeleteObject(HGDIOBJ(sunken_brush.0));
             let _ = DeleteObject(HGDIOBJ(font.0));
             let _ = DeleteObject(HGDIOBJ(bold_font.0));
         }
@@ -433,32 +801,67 @@ pub fn show_fluent_dialog(
     crate::ui::main_window::update_window_dark_mode(dlg, is_dark);
 
     let static_class = to_wide("STATIC");
+    let edit_class = to_wide("EDIT");
     let button_class = to_wide("BUTTON");
-    let msg_wide = to_wide(&spec.message);
-    let lbl = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            PCWSTR::from_raw(static_class.as_ptr()),
-            PCWSTR::from_raw(msg_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            px(20),
-            px(16),
-            px(DIP_W - 40),
-            message_h,
-            Some(&dlg),
-            None,
-            hinstance,
-            None,
-        )
-        .unwrap_or_default()
+    let lbl = if use_scrollable {
+        let crlf_wide = to_wide(&normalize_crlf(&spec.message));
+        let viewer = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(edit_class.as_ptr()),
+                PCWSTR::from_raw(crlf_wide.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_VSCROLL
+                    | WS_TABSTOP
+                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
+                px(content_left_dip),
+                px(18),
+                px(text_width_dip),
+                message_h,
+                Some(&dlg),
+                None,
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        unsafe {
+            SendMessageW(viewer, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        if input.is_none() {
+            state.edit = viewer;
+        }
+        viewer
+    } else {
+        let msg_wide = to_wide(&spec.message);
+        let st_lbl = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(static_class.as_ptr()),
+                PCWSTR::from_raw(msg_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                px(content_left_dip),
+                px(18),
+                px(text_width_dip),
+                message_h,
+                Some(&dlg),
+                None,
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        unsafe {
+            SendMessageW(st_lbl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        st_lbl
     };
-    unsafe {
-        SendMessageW(lbl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-    }
 
+    let mut cur_y = top_pad + message_h;
     let mut edit_hwnd = HWND::default();
     if let Some(input) = &input {
-        let edit_class = to_wide("EDIT");
         let initial = to_wide(&input.initial);
         edit_hwnd = unsafe {
             CreateWindowExW(
@@ -470,9 +873,9 @@ pub fn show_fluent_dialog(
                     | WS_BORDER
                     | WS_TABSTOP
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                px(20),
-                px(20) + message_h + px(10),
-                px(DIP_W - 40),
+                px(content_left_dip),
+                cur_y + px(10),
+                px(text_width_dip),
                 px(28),
                 Some(&dlg),
                 None,
@@ -486,10 +889,47 @@ pub fn show_fluent_dialog(
             SendMessageW(edit_hwnd, 0x00B1, WPARAM(0), LPARAM(-1));
         }
         state.edit = edit_hwnd;
+        cur_y += px(10) + px(28);
+    }
+
+    let mut checkbox_hwnd = HWND::default();
+    if let Some((chk_label, initial_checked)) = &spec.checkbox {
+        let chk_wide = to_wide(chk_label);
+        checkbox_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(button_class.as_ptr()),
+                PCWSTR::from_raw(chk_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                px(content_left_dip),
+                cur_y + px(10),
+                px(text_width_dip),
+                px(24),
+                Some(&dlg),
+                Some(&HMENU(ID_CHECKBOX as isize as *mut _)),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if is_dark && !checkbox_hwnd.is_invalid() {
+            crate::ui::dark_controls::disable_theming(checkbox_hwnd);
+        }
+        unsafe {
+            SendMessageW(
+                checkbox_hwnd,
+                BM_SETCHECK,
+                WPARAM(if *initial_checked { BST_CHECKED.0 as usize } else { BST_UNCHECKED.0 as usize }),
+                LPARAM(0),
+            );
+        }
+        state.checkbox = checkbox_hwnd;
+        cur_y += px(10) + px(24);
     }
 
     let count = spec.buttons.len();
     let gap = px(8);
+    let copy_btn_w = if show_copy_btn { px(96) } else { 0 };
     let btn_widths: Vec<i32> = spec
         .buttons
         .iter()
@@ -504,18 +944,25 @@ pub fn show_fluent_dialog(
         })
         .collect();
     let total: i32 = btn_widths.iter().sum::<i32>() + (count.saturating_sub(1) as i32) * gap;
+    let left_reserved = if show_copy_btn { copy_btn_w + px(16) } else { 0 };
     // Widen the dialog automatically if the button row needs more horizontal room.
-    let min_client_w = total + px(40);
-    let eff_client_w = px(DIP_W).max(min_client_w);
-    if eff_client_w > px(DIP_W) {
+    let min_client_w = left_reserved + total + px(40);
+    let eff_client_w = px(dip_w).max(min_client_w);
+    if eff_client_w > px(dip_w) {
         let mut new_rc = RECT {
             left: 0,
             top: 0,
             right: eff_client_w,
             bottom: client_h,
         };
+        let _ = crate::ui::win_compat::adjust_window_rect_for_dpi(
+            &mut new_rc,
+            style,
+            false,
+            ex_style,
+            dpi,
+        );
         unsafe {
-            let _ = AdjustWindowRectEx(&mut new_rc, style, false, ex_style);
             let nw = new_rc.right - new_rc.left;
             let nh = new_rc.bottom - new_rc.top;
             let nx = if owner_rect.right > owner_rect.left {
@@ -524,11 +971,42 @@ pub fn show_fluent_dialog(
                 dlg_x
             };
             let _ = SetWindowPos(dlg, None, nx, dlg_y, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(lbl, None, px(20), px(16), eff_client_w - px(40), message_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let new_text_w = eff_client_w - px(content_left_dip) - px(20);
+            let _ = SetWindowPos(lbl, None, px(content_left_dip), px(18), new_text_w, message_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if !edit_hwnd.is_invalid() {
+                let _ = SetWindowPos(edit_hwnd, None, px(content_left_dip), top_pad + message_h + px(10), new_text_w, px(28), SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if !checkbox_hwnd.is_invalid() {
+                let _ = SetWindowPos(checkbox_hwnd, None, px(content_left_dip), cur_y - px(24), new_text_w, px(24), SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
     }
+    let btn_y = cur_y + px(18);
+    if show_copy_btn {
+        let copy_wide = to_wide(&state.copy_label);
+        let h_copy = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR::from_raw(button_class.as_ptr()),
+                PCWSTR::from_raw(copy_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                px(20),
+                btn_y,
+                copy_btn_w,
+                button_h,
+                Some(&dlg),
+                Some(&HMENU(ID_COPY_BUTTON as isize as *mut _)),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        unsafe {
+            SendMessageW(h_copy, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        state.copy_btn = h_copy;
+    }
     let mut cur_x = eff_client_w - px(20) - total;
-    let btn_y = px(20) + message_h + input_block + px(18);
     let mut handles = Vec::with_capacity(count);
     for (i, button) in spec.buttons.iter().enumerate() {
         let bw = btn_widths[i];
@@ -555,13 +1033,14 @@ pub fn show_fluent_dialog(
             SendMessageW(
                 h,
                 WM_SETFONT,
-                WPARAM(if button.primary { bold_font } else { font }.0 as usize),
+                WPARAM(if button.primary || button.danger { bold_font } else { font }.0 as usize),
                 LPARAM(1),
             );
         }
         handles.push(h);
     }
 
+    let default_focus_idx = resolve_default_focus(spec);
     if !owner.is_invalid() {
         unsafe {
             let _ = EnableWindow(owner, false);
@@ -575,6 +1054,8 @@ pub fn show_fluent_dialog(
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(dlg);
         if !edit_hwnd.is_invalid() {
             let _ = SetFocus(edit_hwnd);
+        } else if let Some(idx) = default_focus_idx.and_then(|i| handles.get(i)) {
+            let _ = SetFocus(*idx);
         } else if let Some(last) = handles.last() {
             let _ = SetFocus(*last);
         }
@@ -602,6 +1083,20 @@ pub fn show_fluent_dialog(
                 } else {
                     0
                 };
+                if focused_id == ID_COPY_BUTTON {
+                    copy_plain_text_to_clipboard(dlg, &state.message_text);
+                    state.copied_feedback = true;
+                    if !state.copy_btn.is_invalid() {
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                state.copy_btn,
+                                None,
+                                true,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let focused_btn_idx = if focused_id >= ID_FIRST_BUTTON
                     && ((focused_id - ID_FIRST_BUTTON) as usize) < count
                 {
@@ -609,9 +1104,13 @@ pub fn show_fluent_dialog(
                 } else {
                     None
                 };
-                state.result = focused_btn_idx.or_else(|| count.checked_sub(1));
-                if !state.edit.is_invalid() {
-                    state.input_text = window_text(state.edit);
+                state.result = focused_btn_idx.or(default_focus_idx);
+                if !edit_hwnd.is_invalid() {
+                    state.input_text = window_text(edit_hwnd);
+                }
+                if !checkbox_hwnd.is_invalid() {
+                    let chk = unsafe { SendMessageW(checkbox_hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 };
+                    state.checked = chk == BST_CHECKED.0 as isize;
                 }
                 unsafe {
                     let _ = DestroyWindow(dlg);
@@ -646,6 +1145,7 @@ pub fn show_fluent_dialog(
     state.result.map(|button_index| FluentDialogResult {
         button_index,
         input: state.input_text.clone(),
+        checked: state.checked,
     })
 }
 
@@ -675,10 +1175,94 @@ pub fn show_message_themed(
     message: &str,
     is_dark: bool,
 ) -> Option<usize> {
-    let dpi = unsafe { GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let spec = FluentDialogSpec::new(title, message)
         .button(crate::ui::i18n::t("settings.btn.ok"), true);
     show_fluent_message(owner, &spec, is_dark, dpi)
+}
+
+/// Shows a Fluent warning dialog with amber badge + scoped warning sound.
+pub fn show_warning_message(owner: HWND, title: &str, message: &str) -> Option<usize> {
+    play_warning_sound();
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let spec = FluentDialogSpec::new(title, message)
+        .severity(DialogSeverity::Warning)
+        .button(crate::ui::i18n::t("settings.btn.ok"), true);
+    show_fluent_message(owner, &spec, current_ui_dark_mode(), dpi)
+}
+
+/// Shows a Fluent error dialog with crimson badge + scoped error sound + copy button on long errors.
+pub fn show_error_message(owner: HWND, title: &str, message: &str) -> Option<usize> {
+    play_error_sound();
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let spec = FluentDialogSpec::new(title, message)
+        .severity(DialogSeverity::Error)
+        .copy_button(message.len() > 140)
+        .button(crate::ui::i18n::t("settings.btn.ok"), true);
+    show_fluent_message(owner, &spec, current_ui_dark_mode(), dpi)
+}
+
+/// Shows a wide scrollable Fluent report dialog (e.g. Pre-flight / Diff Preview) with Copy support.
+pub fn show_scrollable_report(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    severity: DialogSeverity,
+) -> Option<usize> {
+    match severity {
+        DialogSeverity::Warning => play_warning_sound(),
+        DialogSeverity::Error => play_error_sound(),
+        DialogSeverity::Info => {}
+    }
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let spec = FluentDialogSpec::new(title, message)
+        .severity(severity)
+        .scrollable(true)
+        .copy_button(true)
+        .width_dip(620)
+        .button(crate::ui::i18n::t("settings.btn.ok"), true);
+    show_fluent_message(owner, &spec, current_ui_dark_mode(), dpi)
+}
+
+/// Shows a destructive confirmation dialog with danger-red button, warning sound, and SAFE default
+/// focus on Cancel (index 0) so pressing Enter cannot confirm irreversible deletion accidentally.
+pub fn confirm_danger_message(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+) -> bool {
+    play_warning_sound();
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let spec = FluentDialogSpec::new(title, message)
+        .severity(DialogSeverity::Warning)
+        .button(crate::ui::i18n::t("settings.btn.cancel"), false)
+        .danger_button(confirm_label)
+        .default_focus(0);
+    show_fluent_message(owner, &spec, current_ui_dark_mode(), dpi) == Some(1)
+}
+
+/// Shows a destructive confirmation dialog with an opt-in checkbox (e.g. "Move to Recycle Bin").
+/// Returns `Some(checked)` if confirmed, or `None` if cancelled/closed.
+pub fn confirm_danger_with_checkbox(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    checkbox_label: &str,
+    default_checked: bool,
+) -> Option<bool> {
+    play_warning_sound();
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let spec = FluentDialogSpec::new(title, message)
+        .severity(DialogSeverity::Warning)
+        .checkbox(checkbox_label, default_checked)
+        .button(crate::ui::i18n::t("settings.btn.cancel"), false)
+        .danger_button(confirm_label)
+        .default_focus(0);
+    show_fluent_dialog(owner, &spec, current_ui_dark_mode(), dpi)
+        .filter(|r| r.button_index == 1)
+        .map(|r| r.checked)
 }
 
 /// Shows a Fluent OK/Cancel dialog using the current application theme; returns true when OK is clicked.
@@ -693,7 +1277,7 @@ pub fn confirm_message_themed(
     message: &str,
     is_dark: bool,
 ) -> bool {
-    let dpi = unsafe { GetDpiForWindow(owner) };
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let spec = FluentDialogSpec::new(title, message)
         .button(crate::ui::i18n::t("settings.btn.cancel"), false)
         .button(crate::ui::i18n::t("settings.btn.ok"), true);
@@ -852,6 +1436,7 @@ impl FluentFormSpec {
         self.buttons.push(FluentButton {
             label: label.into(),
             primary,
+            danger: false,
         });
         self
     }
@@ -929,15 +1514,9 @@ impl FluentThemeResources {
         let sunken_brush = unsafe { CreateSolidBrush(sunken_color) };
         let accent_brush = unsafe { CreateSolidBrush(accent_color) };
         let mk_font = |weight: i32| -> HFONT {
-            // Pick a CJK-capable system UI font when an East-Asian language is active so
-            // GDI never falls back to tofu boxes on stripped or non-CJK Windows locales.
-            let family = match crate::ui::i18n::current_language() {
-                crate::ui::i18n::Language::TraditionalChineseTw
-                | crate::ui::i18n::Language::TraditionalChineseHk => "Microsoft JhengHei UI",
-                crate::ui::i18n::Language::SimplifiedChinese => "Microsoft YaHei UI",
-                crate::ui::i18n::Language::Japanese => "Meiryo UI",
-                _ => "Segoe UI",
-            };
+            // Probe an actually-installed CJK-capable system UI font for the active language so
+            // GDI never renders `口` tofu boxes on stripped or non-CJK Windows locales.
+            let family = theme::resolve_installed_ui_font();
             let fam = to_wide(family);
             let h = -(13 * dpi as i32 / 72);
             unsafe {
@@ -1412,7 +1991,10 @@ pub fn show_fluent_form(
             FluentFieldKind::Text { .. } => y_dip += 54,
             FluentFieldKind::Combo { .. } => y_dip += 54,
             FluentFieldKind::Checkbox { .. } => y_dip += 30,
-            FluentFieldKind::List { height_dip, .. } => y_dip += 22 + *height_dip + 10,
+            FluentFieldKind::List { height_dip, .. } => {
+                let label_h_dip = if field.label.chars().count() > 26 { 42 } else { 22 };
+                y_dip += label_h_dip + 8 + *height_dip + 12;
+            }
         }
     }
     y_dip += 14 + 32 + 18; // gap + buttons + bottom margin
@@ -1714,7 +2296,7 @@ pub fn show_fluent_form(
                         let lbl = to_wide(&field.label);
                         // Allow 2 lines of wrapped subtitle text so long zh-TW / German prompts
                         // (e.g. SMB share picker header) never clip mid-sentence.
-                        let label_h_dip = if field.label.chars().count() > 26 { 38 } else { 20 };
+                        let label_h_dip = if field.label.chars().count() > 26 { 42 } else { 22 };
                         if let Ok(lh) = unsafe {
                             CreateWindowExW(
                                 WINDOW_EX_STYLE(0),
@@ -1735,7 +2317,7 @@ pub fn show_fluent_form(
                                 let _ = SendMessageW(lh, WM_SETFONT, WPARAM(theme.font.0 as usize), LPARAM(1));
                             }
                         }
-                        cur_y += label_h_dip + 6;
+                        cur_y += label_h_dip + 8;
                         let cls = to_wide("LISTBOX");
                         let empty = to_wide("");
                         if let Ok(h) = unsafe {
@@ -2013,8 +2595,15 @@ pub fn show_fluent_form(
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                // Double-clicking a list item confirms the primary button immediately.
-                if code == LBN_DBLCLK {
+                // Double-clicking a list item confirms the primary button immediately
+                // (strictly guarded to List controls so EDIT/COMBO/BUTTON notifications with code 2
+                // never accidentally close the dialog).
+                let is_list_ctrl = code == LBN_DBLCLK
+                    && field_hwnds.borrow().iter().any(|(_, kind, h)| {
+                        matches!(kind, FluentFieldKind::List { .. })
+                            && h.0 as isize == lparam.0
+                    });
+                if is_list_ctrl {
                     let primary_idx = buttons
                         .iter()
                         .position(|b| b.primary)
@@ -2092,5 +2681,32 @@ mod tests {
         assert_eq!(res.text("host"), "10.0.0.5");
         assert_eq!(res.index("proto"), Some(1));
         assert!(res.bool("save"));
+    }
+
+    #[test]
+    fn resolve_default_focus_protects_destructive_dialogs() {
+        let normal = FluentDialogSpec::new("Info", "Done")
+            .button("Cancel", false)
+            .button("OK", true);
+        assert_eq!(resolve_default_focus(&normal), Some(1));
+
+        let danger = FluentDialogSpec::new("Delete", "Remove files?")
+            .severity(DialogSeverity::Warning)
+            .button("Cancel", false)
+            .danger_button("Delete")
+            .default_focus(0)
+            .checkbox("Move to Recycle Bin", true)
+            .copy_button(true)
+            .scrollable(true);
+        assert_eq!(resolve_default_focus(&danger), Some(0));
+        assert!(danger.buttons[1].danger);
+        assert_eq!(danger.checkbox.as_ref().unwrap().1, true);
+        assert!(danger.copy_button);
+        assert!(danger.scrollable);
+
+        let clamped = FluentDialogSpec::new("Edge", "Clamp")
+            .button("Only", true)
+            .default_focus(99);
+        assert_eq!(resolve_default_focus(&clamped), Some(0));
     }
 }

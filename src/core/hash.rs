@@ -803,239 +803,18 @@ impl Keccak {
 }
 
 // ---------------------------------------------------------------------------------------------
-// BLAKE3 (pure Rust, zero external dependencies)
+// BLAKE3 (SIMD-accelerated via `blake3` crate: AVX-512 / AVX2 / SSE4.1 / SSE2 runtime dispatch)
 // ---------------------------------------------------------------------------------------------
 
 const BLAKE3_OUT_LEN: usize = 32;
-const BLAKE3_BLOCK_LEN: usize = 64;
-const BLAKE3_CHUNK_LEN: usize = 1024;
-const BLAKE3_CHUNK_START: u32 = 1 << 0;
-const BLAKE3_CHUNK_END: u32 = 1 << 1;
-const BLAKE3_PARENT: u32 = 1 << 2;
-const BLAKE3_ROOT: u32 = 1 << 3;
 
-const BLAKE3_IV: [u32; 8] = [
-    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
-    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
-];
-
-const BLAKE3_MSG_PERMUTATION: [usize; 16] = [
-    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
-];
-
-#[inline]
-fn blake3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
-}
-
-#[inline]
-fn blake3_round(state: &mut [u32; 16], m: &[u32; 16]) {
-    blake3_g(state, 0, 4, 8, 12, m[0], m[1]);
-    blake3_g(state, 1, 5, 9, 13, m[2], m[3]);
-    blake3_g(state, 2, 6, 10, 14, m[4], m[5]);
-    blake3_g(state, 3, 7, 11, 15, m[6], m[7]);
-    blake3_g(state, 0, 5, 10, 15, m[8], m[9]);
-    blake3_g(state, 1, 6, 11, 12, m[10], m[11]);
-    blake3_g(state, 2, 7, 8, 13, m[12], m[13]);
-    blake3_g(state, 3, 4, 9, 14, m[14], m[15]);
-}
-
-#[inline]
-fn blake3_permute(m: &mut [u32; 16]) {
-    let mut permuted = [0u32; 16];
-    for i in 0..16 {
-        permuted[i] = m[BLAKE3_MSG_PERMUTATION[i]];
-    }
-    *m = permuted;
-}
-
-fn blake3_words_from_le_bytes(block: &[u8; BLAKE3_BLOCK_LEN]) -> [u32; 16] {
-    let mut words = [0u32; 16];
-    for (i, w) in words.iter_mut().enumerate() {
-        let off = i * 4;
-        *w = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-    }
-    words
-}
-
-fn blake3_compress(
-    chaining_value: &[u32; 8],
-    block_words: &[u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    let mut state = [
-        chaining_value[0],
-        chaining_value[1],
-        chaining_value[2],
-        chaining_value[3],
-        chaining_value[4],
-        chaining_value[5],
-        chaining_value[6],
-        chaining_value[7],
-        BLAKE3_IV[0],
-        BLAKE3_IV[1],
-        BLAKE3_IV[2],
-        BLAKE3_IV[3],
-        counter as u32,
-        (counter >> 32) as u32,
-        block_len,
-        flags,
-    ];
-    let mut m = *block_words;
-    for r in 0..7 {
-        blake3_round(&mut state, &m);
-        if r < 6 {
-            blake3_permute(&mut m);
-        }
-    }
-    for i in 0..8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= chaining_value[i];
-    }
-    state
-}
-
-#[derive(Clone, Copy)]
-struct Blake3Output {
-    input_cv: [u32; 8],
-    block_words: [u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-}
-
-impl Blake3Output {
-    fn chaining_value(&self) -> [u32; 8] {
-        let out = blake3_compress(
-            &self.input_cv,
-            &self.block_words,
-            self.counter,
-            self.block_len,
-            self.flags,
-        );
-        [
-            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
-        ]
-    }
-
-    fn root_bytes(&self) -> [u8; BLAKE3_OUT_LEN] {
-        let words = blake3_compress(
-            &self.input_cv,
-            &self.block_words,
-            self.counter,
-            self.block_len,
-            self.flags | BLAKE3_ROOT,
-        );
-        let mut out = [0u8; BLAKE3_OUT_LEN];
-        for (i, word) in words[..8].iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
-}
-
-struct Blake3ChunkState {
-    cv: [u32; 8],
-    chunk_counter: u64,
-    block: [u8; BLAKE3_BLOCK_LEN],
-    block_len: u8,
-    blocks_compressed: u8,
-    flags: u32,
-}
-
-impl Blake3ChunkState {
-    fn new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> Self {
-        Self {
-            cv: key_words,
-            chunk_counter,
-            block: [0u8; BLAKE3_BLOCK_LEN],
-            block_len: 0,
-            blocks_compressed: 0,
-            flags,
-        }
-    }
-
-    fn len(&self) -> usize {
-        BLAKE3_BLOCK_LEN * usize::from(self.blocks_compressed) + usize::from(self.block_len)
-    }
-
-    fn start_flag(&self) -> u32 {
-        if self.blocks_compressed == 0 {
-            BLAKE3_CHUNK_START
-        } else {
-            0
-        }
-    }
-
-    fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            if usize::from(self.block_len) == BLAKE3_BLOCK_LEN {
-                let words = blake3_words_from_le_bytes(&self.block);
-                let out = blake3_compress(
-                    &self.cv,
-                    &words,
-                    self.chunk_counter,
-                    BLAKE3_BLOCK_LEN as u32,
-                    self.flags | self.start_flag(),
-                );
-                self.cv.copy_from_slice(&out[..8]);
-                self.blocks_compressed += 1;
-                self.block = [0u8; BLAKE3_BLOCK_LEN];
-                self.block_len = 0;
-            }
-            let want = BLAKE3_BLOCK_LEN - usize::from(self.block_len);
-            let take = want.min(input.len());
-            let start = usize::from(self.block_len);
-            self.block[start..start + take].copy_from_slice(&input[..take]);
-            self.block_len += take as u8;
-            input = &input[take..];
-        }
-    }
-
-    fn output(&self) -> Blake3Output {
-        Blake3Output {
-            input_cv: self.cv,
-            block_words: blake3_words_from_le_bytes(&self.block),
-            counter: self.chunk_counter,
-            block_len: u32::from(self.block_len),
-            flags: self.flags | self.start_flag() | BLAKE3_CHUNK_END,
-        }
-    }
-}
-
-fn blake3_parent_output(
-    left_cv: [u32; 8],
-    right_cv: [u32; 8],
-    key_words: [u32; 8],
-    flags: u32,
-) -> Blake3Output {
-    let mut block_words = [0u32; 16];
-    block_words[..8].copy_from_slice(&left_cv);
-    block_words[8..16].copy_from_slice(&right_cv);
-    Blake3Output {
-        input_cv: key_words,
-        block_words,
-        counter: 0,
-        block_len: BLAKE3_BLOCK_LEN as u32,
-        flags: BLAKE3_PARENT | flags,
-    }
-}
-
-/// Zero-dependency streaming BLAKE3 (256-bit) hasher.
+/// SIMD-accelerated streaming BLAKE3 (256-bit) hasher.
+///
+/// Uses runtime CPU feature detection (`AVX-512` / `AVX2` / `SSE4.1` / `SSE2` / scalar fallback)
+/// so it remains 100% Windows 7 SP1 compatible while delivering multi-GB/s throughput on modern
+/// CPUs.
 pub struct Blake3 {
-    chunk_state: Blake3ChunkState,
-    key_words: [u32; 8],
-    cv_stack: Vec<[u32; 8]>,
-    flags: u32,
+    inner: blake3::Hasher,
 }
 
 impl Default for Blake3 {
@@ -1047,76 +826,16 @@ impl Default for Blake3 {
 impl Blake3 {
     pub fn new() -> Self {
         Self {
-            chunk_state: Blake3ChunkState::new(BLAKE3_IV, 0, 0),
-            key_words: BLAKE3_IV,
-            cv_stack: Vec::with_capacity(54),
-            flags: 0,
+            inner: blake3::Hasher::new(),
         }
     }
 
-    fn add_chunk_cv(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
-        while (total_chunks & 1) == 0 {
-            if let Some(left_cv) = self.cv_stack.pop() {
-                new_cv = blake3_parent_output(left_cv, new_cv, self.key_words, self.flags)
-                    .chaining_value();
-            }
-            total_chunks >>= 1;
-        }
-        self.cv_stack.push(new_cv);
-    }
-
-    pub fn update(&mut self, mut input: &[u8]) {
-        // Fast path: when aligned on a 1024-byte chunk boundary and GPU/Hybrid compute is active,
-        // dispatch full 1024-byte chunks in parallel on the Direct3D 11 GPU compute shader.
-        if self.chunk_state.len() == 0 && input.len() >= 256 * 1024 {
-            // Keep at least 1 byte for the final chunk_state so finish() always has a valid tail.
-            let max_full_chunks = (input.len() - 1) / BLAKE3_CHUNK_LEN;
-            if max_full_chunks > 0 {
-                let batch_bytes = max_full_chunks * BLAKE3_CHUNK_LEN;
-                let start_counter = self.chunk_state.chunk_counter;
-                if let Some(cvs) = crate::platform::gpu_compute::try_blake3_compress_chunks(
-                    &input[..batch_bytes],
-                    start_counter,
-                    self.flags,
-                ) {
-                    let mut counter = start_counter;
-                    for cv in cvs {
-                        counter += 1;
-                        self.add_chunk_cv(cv, counter);
-                    }
-                    self.chunk_state =
-                        Blake3ChunkState::new(self.key_words, counter, self.flags);
-                    input = &input[batch_bytes..];
-                }
-            }
-        }
-        while !input.is_empty() {
-            if self.chunk_state.len() == BLAKE3_CHUNK_LEN {
-                let chunk_cv = self.chunk_state.output().chaining_value();
-                let total_chunks = self.chunk_state.chunk_counter + 1;
-                self.add_chunk_cv(chunk_cv, total_chunks);
-                self.chunk_state = Blake3ChunkState::new(self.key_words, total_chunks, self.flags);
-            }
-            let want = BLAKE3_CHUNK_LEN - self.chunk_state.len();
-            let take = want.min(input.len());
-            self.chunk_state.update(&input[..take]);
-            input = &input[take..];
-        }
+    pub fn update(&mut self, input: &[u8]) {
+        self.inner.update(input);
     }
 
     pub fn finish(self) -> [u8; BLAKE3_OUT_LEN] {
-        let mut output = self.chunk_state.output();
-        let mut idx = self.cv_stack.len();
-        while idx > 0 {
-            idx -= 1;
-            output = blake3_parent_output(
-                self.cv_stack[idx],
-                output.chaining_value(),
-                self.key_words,
-                self.flags,
-            );
-        }
-        output.root_bytes()
+        *self.inner.finalize().as_bytes()
     }
 }
 
@@ -1201,5 +920,35 @@ mod tests {
         }
         assert_eq!(HashAlgo::parse("b3"), HashAlgo::Blake3);
         assert_eq!(HashAlgo::parse("garbage"), HashAlgo::Xxh64);
+    }
+}
+
+
+/// A single ordered pass over a logical byte stream. Reject stale or reordered
+/// completions instead of publishing a digest of the wrong byte order.
+pub struct HashPipeline {
+    next: u64,
+    blake3: blake3::Hasher,
+    sha256: Sha256,
+}
+
+impl Default for HashPipeline {
+    fn default() -> Self {
+        Self { next: 0, blake3: blake3::Hasher::new(), sha256: Sha256::new() }
+    }
+}
+
+impl HashPipeline {
+    pub fn push(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        if offset != self.next { return Err("Non-contiguous hash input".into()); }
+        self.next = offset.checked_add(bytes.len() as u64).ok_or("Hash offset overflow")?;
+        self.blake3.update(bytes);
+        self.sha256.update(bytes);
+        Ok(())
+    }
+
+    pub fn finish(self, expected: u64) -> Result<(String, String), String> {
+        if self.next != expected { return Err("Hash input length changed".into()); }
+        Ok((self.blake3.finalize().to_hex().to_string(), to_hex(&self.sha256.finalize())))
     }
 }

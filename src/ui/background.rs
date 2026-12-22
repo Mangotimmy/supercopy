@@ -38,27 +38,37 @@ pub fn cover_rect(image_w: f32, image_h: f32, target_w: f32, target_h: f32) -> (
 }
 
 pub const PRESET_SUPERCOPY_GIRL: &str = "preset:supercopy_girl";
-const SUPERCOPY_GIRL_BYTES: &[u8] = include_bytes!("../../assets/supercopy_girl_bg.jpg");
+pub const PRESET_SUPERCOPY_GIRL_CYBER: &str = "preset:supercopy_girl_cyber";
+pub const PRESET_SUPERCOPY_GIRL_LIVE: &str = "preset:supercopy_girl_live";
 
-/// Resolves built-in preset identifiers (e.g. `"preset:supercopy_girl"`) to a cached local file path.
+const SUPERCOPY_GIRL_BYTES: &[u8] = include_bytes!("../../assets/supercopy_girl_bg.jpg");
+const SUPERCOPY_GIRL_CYBER_BYTES: &[u8] = include_bytes!("../../assets/supercopy_girl_cyber.jpg");
+
+/// Resolves built-in static wallpaper preset identifiers (`supercopy_girl`, `supercopy_girl_cyber`)
+/// to cached local files. Live2D-style animated puppets decode directly from memory in `ui::puppet`.
 pub fn resolve_preset_path(raw: &str) -> Option<PathBuf> {
-    if raw.trim().eq_ignore_ascii_case(PRESET_SUPERCOPY_GIRL) {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("SuperCopy")
-            .join("cache");
-        let dest = base.join("supercopy_girl_bg.jpg");
-        let need_write = std::fs::metadata(&dest)
-            .map(|m| m.len() != SUPERCOPY_GIRL_BYTES.len() as u64)
-            .unwrap_or(true);
-        if need_write {
-            let _ = std::fs::create_dir_all(&base);
-            let _ = std::fs::write(&dest, SUPERCOPY_GIRL_BYTES);
-        }
-        return Some(dest);
+    let trimmed = raw.trim();
+    let (filename, bytes): (&str, &[u8]) = if trimmed.eq_ignore_ascii_case(PRESET_SUPERCOPY_GIRL) {
+        ("supercopy_girl_bg.jpg", SUPERCOPY_GIRL_BYTES)
+    } else if trimmed.eq_ignore_ascii_case(PRESET_SUPERCOPY_GIRL_CYBER) {
+        ("supercopy_girl_cyber.jpg", SUPERCOPY_GIRL_CYBER_BYTES)
+    } else {
+        return None;
+    };
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SuperCopy")
+        .join("cache");
+    let dest = base.join(filename);
+    let need_write = std::fs::metadata(&dest)
+        .map(|m| m.len() != bytes.len() as u64)
+        .unwrap_or(true);
+    if need_write {
+        let _ = std::fs::create_dir_all(&base);
+        let _ = std::fs::write(&dest, bytes);
     }
-    None
+    Some(dest)
 }
 
 /// Returns true if `path` is an HTTP or HTTPS URL.

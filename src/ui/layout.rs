@@ -137,6 +137,16 @@ pub enum UiHit {
     EmptyShareCode,
     LanShareCode,
     LanEnterCode,
+    LanRecvSendBack,
+    LanDropSend,
+    LanShowShareCode,
+    LanRefreshPeers,
+    LanDirect,
+    LanHotspot,
+    LanMobileShare,
+    LanQuickSave,
+    LanMobileOpenFolder,
+    LanMobileDismissBanner,
     SidebarAddMount,
     SidebarManageSites,
     BrowserUp,
@@ -192,6 +202,7 @@ pub enum UiHit {
     SiteReuseTlsToggle,
     SiteCacheDirToggle,
     SitePassEye,
+    SiteEditField(u8),
     SiteNew,
     SiteDelete,
     SiteSave,
@@ -637,6 +648,9 @@ pub struct Layout {
     pub lan_drop_zone: D2D_RECT_F,
     pub lan_drop_add_files: D2D_RECT_F,
     pub lan_drop_add_folder: D2D_RECT_F,
+    pub lan_drop_send: D2D_RECT_F,
+    pub lan_drop_show_code: D2D_RECT_F,
+    pub lan_drop_list_area: D2D_RECT_F,
     pub lan_drop_disconnect: D2D_RECT_F,
     pub sites_list_card: D2D_RECT_F,
     pub sites_rows: [D2D_RECT_F; 16],
@@ -681,13 +695,20 @@ pub struct Layout {
     pub lan_status_banner: D2D_RECT_F,
     pub lan_btn_fix_firewall: D2D_RECT_F,
     pub lan_btn_refresh_network: D2D_RECT_F,
+    pub lan_btn_hotspot: D2D_RECT_F,
+    pub lan_btn_direct: D2D_RECT_F,
+    pub lan_btn_mobile_share: D2D_RECT_F,
+    pub lan_btn_quick_save: D2D_RECT_F,
+    pub lan_mobile_banner: D2D_RECT_F,
+    pub lan_mobile_banner_open: D2D_RECT_F,
+    pub lan_mobile_banner_dismiss: D2D_RECT_F,
+    pub lan_btn_refresh_peers: D2D_RECT_F,
     pub lan_offer_banner: D2D_RECT_F,
     pub lan_btn_offer_accept: D2D_RECT_F,
     pub lan_btn_offer_decline: D2D_RECT_F,
     pub lan_btn_offer_trust: D2D_RECT_F,
     pub lan_peers_card: D2D_RECT_F,
     pub lan_peer_rows: [D2D_RECT_F; 8],
-    pub lan_manual_ip_field: D2D_RECT_F,
     pub lan_send_card: D2D_RECT_F,
     pub lan_tab_strip: D2D_RECT_F,
     pub lan_tab_send: D2D_RECT_F,
@@ -699,7 +720,10 @@ pub struct Layout {
     pub lan_btn_clear_files: D2D_RECT_F,
     pub lan_btn_send: D2D_RECT_F,
     pub lan_btn_share_code: D2D_RECT_F,
+    pub lan_btn_show_code: D2D_RECT_F,
     pub lan_btn_enter_code: D2D_RECT_F,
+    pub lan_btn_recv_send_back: D2D_RECT_F,
+    pub lan_receive_list: D2D_RECT_F,
     pub lan_btn_pick_dest: D2D_RECT_F,
     pub lan_btn_open_dest: D2D_RECT_F,
     pub lan_btn_mode_toggle: D2D_RECT_F,
@@ -917,6 +941,9 @@ impl Default for Layout {
             lan_drop_zone: theme::EMPTY_RECT,
             lan_drop_add_files: theme::EMPTY_RECT,
             lan_drop_add_folder: theme::EMPTY_RECT,
+            lan_drop_send: theme::EMPTY_RECT,
+            lan_drop_show_code: theme::EMPTY_RECT,
+            lan_drop_list_area: theme::EMPTY_RECT,
             lan_drop_disconnect: theme::EMPTY_RECT,
             sites_list_card: theme::EMPTY_RECT,
             sites_rows: [theme::EMPTY_RECT; 16],
@@ -961,13 +988,20 @@ impl Default for Layout {
             lan_status_banner: theme::EMPTY_RECT,
             lan_btn_fix_firewall: theme::EMPTY_RECT,
     lan_btn_refresh_network: theme::EMPTY_RECT,
+            lan_btn_hotspot: theme::EMPTY_RECT,
+            lan_btn_direct: theme::EMPTY_RECT,
+            lan_btn_mobile_share: theme::EMPTY_RECT,
+            lan_btn_quick_save: theme::EMPTY_RECT,
+            lan_mobile_banner: theme::EMPTY_RECT,
+            lan_mobile_banner_open: theme::EMPTY_RECT,
+            lan_mobile_banner_dismiss: theme::EMPTY_RECT,
+            lan_btn_refresh_peers: theme::EMPTY_RECT,
             lan_offer_banner: theme::EMPTY_RECT,
             lan_btn_offer_accept: theme::EMPTY_RECT,
             lan_btn_offer_decline: theme::EMPTY_RECT,
             lan_btn_offer_trust: theme::EMPTY_RECT,
             lan_peers_card: theme::EMPTY_RECT,
             lan_peer_rows: [theme::EMPTY_RECT; 8],
-            lan_manual_ip_field: theme::EMPTY_RECT,
             lan_send_card: theme::EMPTY_RECT,
             lan_tab_strip: theme::EMPTY_RECT,
             lan_tab_send: theme::EMPTY_RECT,
@@ -979,7 +1013,10 @@ impl Default for Layout {
             lan_btn_clear_files: theme::EMPTY_RECT,
             lan_btn_send: theme::EMPTY_RECT,
             lan_btn_share_code: theme::EMPTY_RECT,
+            lan_btn_show_code: theme::EMPTY_RECT,
             lan_btn_enter_code: theme::EMPTY_RECT,
+            lan_btn_recv_send_back: theme::EMPTY_RECT,
+            lan_receive_list: theme::EMPTY_RECT,
             lan_btn_pick_dest: theme::EMPTY_RECT,
             lan_btn_open_dest: theme::EMPTY_RECT,
             lan_btn_mode_toggle: theme::EMPTY_RECT,
@@ -1082,23 +1119,52 @@ impl Layout {
                 content_r - 12.0,
                 header_top + 39.0,
             );
+            let show_w = 128.0f32;
+            self.lan_drop_show_code = theme::rect(
+                (self.lan_drop_disconnect.left - 8.0 - show_w).max(content_l + 120.0),
+                header_top + 9.0,
+                (self.lan_drop_disconnect.left - 8.0).max(content_l + 120.0),
+                header_top + 39.0,
+            );
             let zone_top = self.lan_status_banner.bottom + 14.0;
             let floor_y = (self.client.bottom - 52.0).max(zone_top + 220.0);
             let zone_bottom = floor_y;
             self.lan_drop_zone = theme::rect(content_l, zone_top, content_r, zone_bottom);
             let cx = (content_l + content_r) * 0.5;
-            let btn_w = 152.0f32.min(((content_r - content_l) * 0.42).max(110.0));
+            let avail_w = (content_r - content_l - 32.0).max(240.0);
+            let gap = 10.0f32;
+            let btn_w = 148.0f32.min(((avail_w - gap * 2.0) / 3.0).max(96.0));
             let btn_h = 36.0f32;
-            let gap = 12.0f32;
-            let btn_top = (zone_bottom - 58.0).max(zone_top + 120.0);
+            let btn_top = (zone_bottom - 54.0).max(zone_top + 120.0);
+            let total_w = btn_w * 3.0 + gap * 2.0;
+            let start_x = cx - total_w * 0.5;
             self.lan_drop_add_files =
-                theme::rect(cx - btn_w - gap * 0.5, btn_top, cx - gap * 0.5, btn_top + btn_h);
-            self.lan_drop_add_folder =
-                theme::rect(cx + gap * 0.5, btn_top, cx + btn_w + gap * 0.5, btn_top + btn_h);
+                theme::rect(start_x, btn_top, start_x + btn_w, btn_top + btn_h);
+            self.lan_drop_add_folder = theme::rect(
+                start_x + btn_w + gap,
+                btn_top,
+                start_x + btn_w * 2.0 + gap,
+                btn_top + btn_h,
+            );
+            self.lan_drop_send = theme::rect(
+                start_x + (btn_w + gap) * 2.0,
+                btn_top,
+                start_x + total_w,
+                btn_top + btn_h,
+            );
+            self.lan_drop_list_area = theme::rect(
+                content_l + 16.0,
+                zone_top + 14.0,
+                content_r - 16.0,
+                (btn_top - 14.0).max(zone_top + 60.0),
+            );
         } else {
             self.lan_drop_zone = theme::EMPTY_RECT;
             self.lan_drop_add_files = theme::EMPTY_RECT;
             self.lan_drop_add_folder = theme::EMPTY_RECT;
+            self.lan_drop_send = theme::EMPTY_RECT;
+            self.lan_drop_show_code = theme::EMPTY_RECT;
+            self.lan_drop_list_area = theme::EMPTY_RECT;
             self.lan_drop_disconnect = theme::EMPTY_RECT;
         }
     }
@@ -1944,7 +2010,7 @@ impl Layout {
         let panel_l = (search_center - panel_w * 0.5)
             .max(12.0)
             .min((width - 12.0 - panel_w).max(12.0));
-        let panel_t = layout.search_box.bottom + 4.0;
+        let panel_t = layout.title_bar.bottom.max(layout.search_box.bottom + 4.0);
         let row_h = 36.0f32;
         layout.search_panel = theme::rect(panel_l, panel_t, panel_l + panel_w, panel_t + 16.0 + row_h * 8.0);
         for i in 0..8 {
@@ -2660,15 +2726,19 @@ impl Layout {
         layout.site_unc_pass_eye =
             theme::rect(detail_inner_r - eye_w, unc_auth_y, detail_inner_r, unc_auth_y + 30.0);
 
-        // Sub-tab 1: Security & Advanced options
+        // Sub-tab 1: Security & Advanced options (full column widths prevent label truncation)
         layout.site_field_timeout =
-            theme::rect(detail_inner_l, form_top, detail_inner_l + 110.0, form_top + 30.0);
+            theme::rect(detail_inner_l, form_top, detail_inner_l + col1_w, form_top + 30.0);
         layout.site_btn_ip_ver =
             theme::rect(col2_l, form_top, detail_inner_r, form_top + 30.0);
+        // Give the keep-alive checkbox extra horizontal room (~60% split) so CJK labels
+        // ("定期傳送保持連接指令") never truncate with an ellipsis.
+        let ka_chk_w = ((detail_inner_r - detail_inner_l - 12.0) * 0.60).max(col1_w);
+        let ka_secs_l = (detail_inner_l + ka_chk_w + 12.0).min(detail_inner_r - 96.0);
         layout.site_chk_keepalive =
-            theme::rect(detail_inner_l, r2_y + 3.0, detail_inner_l + col1_w, r2_y + 27.0);
+            theme::rect(detail_inner_l, r2_y + 3.0, ka_secs_l - 8.0, r2_y + 27.0);
         layout.site_field_keepalive_secs =
-            theme::rect(col2_l, r2_y, (col2_l + 110.0).min(detail_inner_r), r2_y + 30.0);
+            theme::rect(ka_secs_l, r2_y, detail_inner_r, r2_y + 30.0);
         layout.site_btn_min_tls =
             theme::rect(detail_inner_l, r3_y, detail_inner_l + col1_w, r3_y + 30.0);
         layout.site_btn_max_tls =
@@ -2782,17 +2852,39 @@ impl Layout {
         let peers_w = (content_w * 0.36).clamp(210.0, 300.0);
         layout.lan_peers_card =
             theme::rect(content_l, lan_cols_top, content_l + peers_w, page_bottom);
-        layout.lan_manual_ip_field = theme::rect(
-            content_l + 12.0,
-            (page_bottom - 42.0).max(lan_cols_top + 60.0),
-            content_l + peers_w - 12.0,
-            (page_bottom - 12.0).max(lan_cols_top + 90.0),
+        layout.lan_btn_refresh_peers = theme::rect(
+            layout.lan_peers_card.right - 56.0,
+            layout.lan_peers_card.top + 11.0,
+            layout.lan_peers_card.right - 32.0,
+            layout.lan_peers_card.top + 35.0,
+        );
+        layout.lan_btn_direct = theme::rect(content_l + 10., page_bottom - 46.,
+            layout.lan_peers_card.right - 10., page_bottom - 10.);
+        layout.lan_btn_hotspot = theme::rect(content_l + 10., page_bottom - 84.,
+            layout.lan_peers_card.right - 10., page_bottom - 50.);
+        let mobile_row_top = page_bottom - 122.0;
+        let mobile_row_bot = page_bottom - 88.0;
+        let mobile_inner_w = (layout.lan_peers_card.right - 10.0) - (content_l + 10.0);
+        let qs_split = content_l + 10.0 + (mobile_inner_w * 0.56).max(96.0);
+        layout.lan_btn_mobile_share = theme::rect(
+            content_l + 10.0,
+            mobile_row_top,
+            (qs_split - 4.0).max(content_l + 50.0),
+            mobile_row_bot,
+        );
+        layout.lan_btn_quick_save = theme::rect(
+            qs_split + 2.0,
+            mobile_row_top,
+            layout.lan_peers_card.right - 10.0,
+            mobile_row_bot,
         );
         let peer_row_top = lan_cols_top + 38.0;
         let peer_row_h = 36.0f32;
+        let peer_row_bottom = layout.lan_btn_mobile_share.top
+            - if crate::p2p::wireless_available() { 6.0 } else { 44.0 };
         for (idx, slot) in layout.lan_peer_rows.iter_mut().enumerate() {
             let rt = peer_row_top + idx as f32 * (peer_row_h + 3.0);
-            if rt + peer_row_h <= layout.lan_manual_ip_field.top - 22.0 {
+            if rt + peer_row_h <= peer_row_bottom {
                 *slot =
                     theme::rect(content_l + 10.0, rt, content_l + peers_w - 10.0, rt + peer_row_h);
             }
@@ -2800,6 +2892,27 @@ impl Layout {
 
         let send_l = (layout.lan_peers_card.right + 14.0).min(content_r - 220.0);
         layout.lan_send_card = theme::rect(send_l, lan_cols_top, content_r, page_bottom);
+        let banner_h = 40.0f32;
+        let banner_r = (content_r - 12.0).max(send_l + 180.0);
+        let banner_l = (send_l + 12.0).min(banner_r - 160.0);
+        let banner_b = page_bottom - 10.0;
+        let banner_t = banner_b - banner_h;
+        layout.lan_mobile_banner = theme::rect(banner_l, banner_t, banner_r, banner_b);
+        layout.lan_mobile_banner_dismiss =
+            theme::rect(banner_r - 32.0, banner_t + 6.0, banner_r - 6.0, banner_b - 6.0);
+        let open_w = measure_text_width_at_px(
+            crate::ui::i18n::t("lan.mobile.open_folder"),
+            12.0,
+            18.0,
+            84.0,
+        )
+        .min(132.0);
+        layout.lan_mobile_banner_open = theme::rect(
+            (layout.lan_mobile_banner_dismiss.left - 6.0 - open_w).max(banner_l + 100.0),
+            banner_t + 6.0,
+            layout.lan_mobile_banner_dismiss.left - 6.0,
+            banner_b - 6.0,
+        );
         let send_in_l = send_l + 16.0;
         let send_in_r = (content_r - 16.0).max(send_in_l + 180.0);
         let send_w = (send_in_r - send_in_l).max(180.0);
@@ -2900,7 +3013,10 @@ impl Layout {
         let w_share = measure_text_width_at_px(t("lan.generate_share_code"), 13.0, 14.0, 132.0)
             .max(measure_text_width_at_px(t("lan.stop_share"), 13.0, 14.0, 112.0))
             .min(send_w);
+        let w_show = measure_text_width_at_px(t("lan.show_share_code"), 13.0, 14.0, 108.0)
+            .min(send_w);
         let cta_wraps = w_send + lgap + w_share > send_w;
+        let show_fits_same_row = !cta_wraps && (w_send + lgap + w_share + lgap + w_show <= send_w);
         let cta_block_h = if cta_wraps { cta_h * 2.0 + lgap } else { cta_h };
         let cta_top = (layout.lan_progress_bar.top - 30.0 - cta_block_h)
             .max(toolbar_bottom + 76.0);
@@ -2908,26 +3024,59 @@ impl Layout {
         if cta_wraps {
             let y2 = cta_top + cta_h + lgap;
             layout.lan_btn_share_code = theme::rect(send_in_l, y2, send_in_l + w_share, y2 + cta_h);
+            let show_x = layout.lan_btn_share_code.right + lgap;
+            layout.lan_btn_show_code = theme::rect(
+                show_x,
+                y2,
+                (show_x + w_show).min(send_in_r),
+                y2 + cta_h,
+            );
         } else {
             let sx = layout.lan_btn_send.right + lgap;
             layout.lan_btn_share_code = theme::rect(sx, cta_top, sx + w_share, cta_top + cta_h);
+            if show_fits_same_row {
+                let show_x = layout.lan_btn_share_code.right + lgap;
+                layout.lan_btn_show_code =
+                    theme::rect(show_x, cta_top, show_x + w_show, cta_top + cta_h);
+            } else {
+                // Compact right-aligned pill on the same row when tight: shrink share button slightly.
+                let stop_w = measure_text_width_at_px(t("lan.stop_share"), 13.0, 12.0, 96.0);
+                let show_x = (sx + stop_w + lgap).min((send_in_r - w_show).max(sx));
+                layout.lan_btn_show_code =
+                    theme::rect(show_x, cta_top, (show_x + w_show).min(send_in_r), cta_top + cta_h);
+            }
         }
 
         // 6. Central Dropzone / Queue Area (between top toolbar and primary action row).
         let drop_top = toolbar_bottom + 12.0;
-        let drop_bottom = (cta_top - 12.0).max(drop_top + 60.0);
+        let drop_bottom = (cta_top - 12.0).max(drop_top);
         layout.lan_drop_area = theme::rect(send_in_l, drop_top, send_in_r, drop_bottom);
 
-        // 7. Receive Tab Primary CTA (`Enter Share Code` / `Stop receiving`), centered in receive card.
-        let recv_area_top = layout.lan_tab_strip.bottom + 14.0;
-        let recv_area_bottom = (layout.lan_progress_bar.top - 30.0).max(recv_area_top + 96.0);
-        let w_enter = measure_text_width_at_px(tf("fluent.enter_share_code"), 13.0, 18.0, 142.0)
+        // Reserve a separate action strip under the receive viewport.
+        let recv_top = layout.lan_tab_strip.bottom + 14.0;
+        let recv_bottom = layout.lan_progress_bar.top - 30.0;
+        let width_needed = measure_text_width_at_px(tf("fluent.enter_share_code"), 13.0, 18.0, 142.0)
             .max(measure_text_width_at_px(t("share.stop_receive"), 13.0, 18.0, 142.0))
-            .min(send_w);
-        let enter_h = 36.0f32;
-        let enter_x = (send_in_l + (send_w - w_enter) * 0.5).max(send_in_l);
-        let enter_y = (recv_area_bottom - enter_h - 18.0).max(recv_area_top + 54.0);
-        layout.lan_btn_enter_code = theme::rect(enter_x, enter_y, enter_x + w_enter, enter_y + enter_h);
+            .max(measure_text_width_at_px(t("lan.recv.send_back"), 13.0, 18.0, 142.0));
+        let gap = 8.0;
+        let side_by_side = send_w >= (2.0 * width_needed + gap).min(230.0);
+        let button_h = if send_w >= 2.0 * width_needed + gap { 36.0 } else { 40.0 };
+        let bottom = recv_bottom;
+        let top = bottom - button_h;
+        if side_by_side {
+            let middle = (send_in_l + send_in_r) * 0.5;
+            layout.lan_btn_recv_send_back =
+                theme::rect(send_in_l, top, middle - gap * 0.5, bottom);
+            layout.lan_btn_enter_code =
+                theme::rect(middle + gap * 0.5, top, send_in_r, bottom);
+        } else {
+            layout.lan_btn_enter_code = theme::rect(send_in_l, top, send_in_r, bottom);
+            layout.lan_btn_recv_send_back =
+                theme::rect(send_in_l, top - gap - button_h, send_in_r, top - gap);
+        }
+        layout.lan_receive_list = theme::rect(
+            send_in_l, recv_top, send_in_r, layout.lan_btn_recv_send_back.top - gap,
+        );
 
         // Footer status strip (`footer_speed_pill` unified at 34px height to match `lan_btn_mode_toggle`).
         layout.footer_status = theme::rect(content_l, footer_top, content_r, height - 4.0);
@@ -3033,6 +3182,19 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lan_receive_list_and_actions_are_separate_at_compact_and_wide_sizes() {
+        for (width, height, dpi) in [(800.0, 540.0, 96), (980.0, 650.0, 144), (1280.0, 760.0, 192)] {
+            let layout = super::Layout::compute(width, height, dpi);
+            assert!(layout.lan_receive_list.top < layout.lan_receive_list.bottom);
+            let reply = layout.lan_btn_recv_send_back;
+            let stop = layout.lan_btn_enter_code;
+            assert!(layout.lan_receive_list.bottom <= reply.top.min(stop.top));
+            assert!(reply.right <= stop.left || reply.bottom <= stop.top);
+            assert!(stop.bottom < layout.lan_progress_bar.top);
+        }
+    }
+
     use super::*;
 
     /// Builds the `x,y,w,h` rectangle notation used by contract 4.2/4.5.

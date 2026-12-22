@@ -21,11 +21,18 @@ const UNINSTALL_APP_DIR: &str = "Programs\\SuperCopy";
 
 /// Reads a `REG_SZ` value; `None` when the key or value is missing.
 fn read_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    read_string_with_access(root, subkey, name, KEY_READ)
+}
+
+pub(crate) fn read_string_with_access(
+    root: HKEY, subkey: &str, name: &str,
+    access: windows::Win32::System::Registry::REG_SAM_FLAGS,
+) -> Option<String> {
     let sub = to_wide(subkey);
     let value_name = to_wide(name);
     let mut key = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(root, PCWSTR::from_raw(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
+        if RegOpenKeyExW(root, PCWSTR::from_raw(sub.as_ptr()), 0, access, &mut key).is_err() {
             return None;
         }
         let mut size = 0u32;

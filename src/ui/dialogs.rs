@@ -44,14 +44,24 @@ pub fn show_info(owner: HWND, message: &str) {
     let _ = crate::ui::fluent_dialog::show_message(owner, APP_TITLE, message);
 }
 
-/// Warning message box (no sound). The warning is conveyed by the text only.
+/// Warning message box with amber warning severity badge and scoped warning sound.
 pub fn show_warning(owner: HWND, message: &str) {
-    let _ = crate::ui::fluent_dialog::show_message(owner, APP_TITLE, message);
+    let _ = crate::ui::fluent_dialog::show_warning_message(owner, APP_TITLE, message);
 }
 
-/// Error message box (no sound).
+/// Error message box with crimson error severity badge and scoped error sound.
 pub fn show_error(owner: HWND, message: &str) {
-    let _ = crate::ui::fluent_dialog::show_message(owner, APP_TITLE, message);
+    let _ = crate::ui::fluent_dialog::show_error_message(owner, APP_TITLE, message);
+}
+
+/// Scrollable report viewer (for Pre-flight, Diff Preview, or long diagnostic logs).
+pub fn show_report(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    severity: crate::ui::fluent_dialog::DialogSeverity,
+) {
+    let _ = crate::ui::fluent_dialog::show_scrollable_report(owner, title, message, severity);
 }
 
 /// Yes/No confirmation; returns true for Yes.
@@ -59,29 +69,93 @@ pub fn confirm(owner: HWND, title: &str, message: &str) -> bool {
     crate::ui::fluent_dialog::confirm_message(owner, title, message)
 }
 
-/// Same-name conflict prompt for the `ConflictPolicy::Ask` path: shows the existing destination's
-/// size/date and offers Overwrite / Skip / Rename.
-///
-/// Not part of the v1 UI contract; the main window installs a `None` conflict callback like the
-/// C++ implementation. Kept for the engine's `Ask` policy and future work.
-pub fn ask_conflict(owner: HWND, item: &JobItem, existing_destination: &str) -> ConflictResolution {
-    let message = format!(
-        "A file with the same name already exists\n\nSource: {}\nDestination: {}\nNew size: {} bytes",
-        item.source, existing_destination, item.size
-    );
-    let spec = crate::ui::fluent_dialog::FluentDialogSpec::new(APP_TITLE, message)
-        .button("Overwrite", false)
-        .button("Rename", false)
-        .button("Skip", true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
-    match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, true, dpi) {
-        Some(result) => match result.button_index {
-            0 => ConflictResolution::Overwrite,
-            1 => ConflictResolution::Rename,
-            _ => ConflictResolution::Skip,
-        },
-        None => ConflictResolution::Skip,
+/// Destructive confirmation with warning badge, crimson action button, and safe Cancel default focus.
+pub fn confirm_danger(owner: HWND, title: &str, message: &str, confirm_label: &str) -> bool {
+    crate::ui::fluent_dialog::confirm_danger_message(owner, title, message, confirm_label)
+}
+
+/// Destructive confirmation with a checkbox (e.g. Recycle Bin vs permanent delete).
+/// Returns `Some(checkbox_checked)` if confirmed, or `None` if cancelled.
+pub fn confirm_danger_with_checkbox(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    checkbox_label: &str,
+    default_checked: bool,
+) -> Option<bool> {
+    crate::ui::fluent_dialog::confirm_danger_with_checkbox(
+        owner,
+        title,
+        message,
+        confirm_label,
+        checkbox_label,
+        default_checked,
+    )
+}
+
+fn format_file_summary(path: &str, fallback_size: Option<u64>) -> String {
+    let meta = std::fs::metadata(crate::core::path_utils::to_extended_path(path)).ok();
+    let size = meta.as_ref().map(|m| m.len()).or(fallback_size);
+    let modified = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| crate::core::browser::format_unix_local(d.as_secs() as i64))
+        .unwrap_or_default();
+    let size_txt = size
+        .map(|b| format!("{b} B"))
+        .unwrap_or_else(|| "?".to_string());
+    if modified.is_empty() {
+        size_txt
+    } else {
+        format!("{size_txt} · {modified}")
     }
+}
+
+/// Same-name conflict prompt for the `ConflictPolicy::Ask` path with "Apply to all" option.
+/// Returns `(resolution, apply_to_all)`.
+pub fn ask_conflict_with_apply_all(
+    owner: HWND,
+    item: &JobItem,
+    existing_destination: &str,
+) -> (ConflictResolution, bool) {
+    crate::ui::fluent_dialog::play_warning_sound();
+    let src_info = format_file_summary(&item.source, Some(item.size));
+    let dst_info = format_file_summary(existing_destination, None);
+    let message = fill_template(
+        t("dialog.conflict.body"),
+        &[&item.source, &src_info, existing_destination, &dst_info],
+    );
+    let spec = crate::ui::fluent_dialog::FluentDialogSpec::new(t("dialog.conflict.title"), message)
+        .severity(crate::ui::fluent_dialog::DialogSeverity::Warning)
+        .width_dip(540)
+        .checkbox(t("dialog.conflict.apply_all"), false)
+        .button(t("dialog.conflict.cancel"), false)
+        .button(t("dialog.conflict.skip"), false)
+        .button(t("dialog.conflict.rename"), false)
+        .danger_button(t("dialog.conflict.overwrite"))
+        .default_focus(1);
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let is_dark = crate::ui::fluent_dialog::current_ui_dark_mode();
+    match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, is_dark, dpi) {
+        Some(result) => {
+            let res = match result.button_index {
+                0 => ConflictResolution::Cancel,
+                1 => ConflictResolution::Skip,
+                2 => ConflictResolution::Rename,
+                3 => ConflictResolution::Overwrite,
+                _ => ConflictResolution::Skip,
+            };
+            (res, result.checked)
+        }
+        None => (ConflictResolution::Skip, false),
+    }
+}
+
+/// Same-name conflict prompt for the `ConflictPolicy::Ask` path: shows the existing destination's
+/// size/date and offers Overwrite / Skip / Rename / Cancel.
+pub fn ask_conflict(owner: HWND, item: &JobItem, existing_destination: &str) -> ConflictResolution {
+    ask_conflict_with_apply_all(owner, item, existing_destination).0
 }
 
 /// Close-while-running guard: Minimize / Cancel & exit / Abort.
@@ -92,14 +166,16 @@ pub fn show_close_while_running(owner: HWND, can_minimize: bool) -> CloseWhileRu
     crate::ui::fluent_dialog::play_warning_sound();
     let title = crate::ui::i18n::t("dialog.close_running.title");
     let message = crate::ui::i18n::t("dialog.close_running.body");
-    let mut spec = crate::ui::fluent_dialog::FluentDialogSpec::new(title, message);
+    let mut spec = crate::ui::fluent_dialog::FluentDialogSpec::new(title, message)
+        .severity(crate::ui::fluent_dialog::DialogSeverity::Warning);
     if can_minimize {
         spec = spec.button(crate::ui::i18n::t("dialog.close_running.tray"), false);
     }
     spec = spec
-        .button(crate::ui::i18n::t("dialog.close_running.cancel_exit"), false)
-        .button(crate::ui::i18n::t("dialog.close_running.keep"), true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+        .danger_button(crate::ui::i18n::t("dialog.close_running.cancel_exit"))
+        .button(crate::ui::i18n::t("dialog.close_running.keep"), true)
+        .default_focus(if can_minimize { 2 } else { 1 });
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
     let is_dark = crate::ui::fluent_dialog::current_ui_dark_mode();
     match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, is_dark, dpi) {
         Some(result) => {
@@ -169,17 +245,28 @@ pub fn host_key_prompt_content(prompt: &HostKeyPrompt) -> String {
 /// icon-less so it never plays a notification sound.
 pub fn show_host_key_prompt(owner: HWND, prompt: &HostKeyPrompt) -> HostKeyDecision {
     let instruction = if prompt.is_changed {
+        crate::ui::fluent_dialog::play_error_sound();
         t("ssh.hostkey.changed")
     } else {
+        crate::ui::fluent_dialog::play_warning_sound();
         t("ssh.hostkey.unknown")
+    };
+    let severity = if prompt.is_changed {
+        crate::ui::fluent_dialog::DialogSeverity::Error
+    } else {
+        crate::ui::fluent_dialog::DialogSeverity::Warning
     };
     let message = format!("{}\n\n{}", instruction, host_key_prompt_content(prompt));
     let spec = crate::ui::fluent_dialog::FluentDialogSpec::new(t("ssh.hostkey.title"), message)
+        .severity(severity)
+        .width_dip(540)
         .button(t("ssh.hostkey.trust_save"), false)
         .button(t("ssh.hostkey.trust_once"), false)
-        .button(t("ssh.hostkey.abort"), true);
-    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) };
-    match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, true, dpi) {
+        .button(t("ssh.hostkey.abort"), true)
+        .default_focus(2);
+    let dpi = crate::ui::main_window::query_window_dpi(owner);
+    let is_dark = crate::ui::fluent_dialog::current_ui_dark_mode();
+    match crate::ui::fluent_dialog::show_fluent_dialog(owner, &spec, is_dark, dpi) {
         Some(result) => match result.button_index {
             0 => HostKeyDecision::TrustAndSave,
             1 => HostKeyDecision::TrustOnce,

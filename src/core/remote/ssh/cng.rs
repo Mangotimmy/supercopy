@@ -263,6 +263,41 @@ pub fn hmac_sha256(mac_key: &[u8], parts: &[&[u8]]) -> Result<Vec<u8>, String> {
     hmac_parts(BCRYPT_SHA256_ALGORITHM, mac_key, parts)
 }
 
+/// RFC 5869 HKDF-SHA256 key derivation (`HKDF-Extract` + `HKDF-Expand`).
+/// Used by Android Quick Share UKEY2 (`UKEY2 v1 auth` and `UKEY2 v1 next`).
+pub fn hkdf_sha256(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, String> {
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    if out_len > 255 * 32 {
+        return Err("HKDF-SHA256 requested length exceeds RFC 5869 limit".to_owned());
+    }
+    let zero_salt = [0u8; 32];
+    let effective_salt = if salt.is_empty() { &zero_salt[..] } else { salt };
+    let prk = hmac_sha256(effective_salt, &[ikm])?;
+    let mut okm = Vec::with_capacity(out_len);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < out_len {
+        let ctr = [counter];
+        let block = if prev.is_empty() {
+            hmac_sha256(&prk, &[info, &ctr])?
+        } else {
+            hmac_sha256(&prk, &[&prev, info, &ctr])?
+        };
+        let need = (out_len - okm.len()).min(block.len());
+        okm.extend_from_slice(&block[..need]);
+        prev = block;
+        counter = counter.wrapping_add(1);
+    }
+    Ok(okm)
+}
+
 /// Fills `buf` with cryptographically secure random bytes (`BCryptGenRandom`).
 pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
     let status = unsafe { BCryptGenRandom(BCRYPT_ALG_HANDLE::default(), buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
@@ -579,6 +614,117 @@ impl Drop for AesCtr {
     }
 }
 
+/// AES-256-CBC with PKCS#7 padding via Windows CNG (`ChainingModeCBC` + `BCRYPT_BLOCK_PADDING`).
+/// Used by UKEY2 `D2DConnectionContextV1` (`SecureMessage`).
+pub struct Aes256Cbc {
+    _provider: AlgProvider,
+    key: usize,
+    _key_object: Vec<u8>,
+}
+
+impl Aes256Cbc {
+    pub fn new(encryption_key: &[u8; 32]) -> Result<Self, String> {
+        let provider = AlgProvider::open(BCRYPT_AES_ALGORITHM, 0)?;
+        provider.set_chain_mode("ChainingModeCBC")?;
+        let object_len = provider.property_u32(BCRYPT_OBJECT_LENGTH)? as usize;
+        let mut key_object = vec![0u8; object_len];
+        let mut key_handle = BCRYPT_KEY_HANDLE::default();
+        let status = unsafe {
+            BCryptGenerateSymmetricKey(
+                alg(provider.raw),
+                &mut key_handle,
+                Some(&mut key_object),
+                encryption_key,
+                0,
+            )
+        };
+        if !nt_ok(status) {
+            return Err(nt_err(
+                "無法建立 AES-256-CBC 金鑰 (cannot create AES-256-CBC key)",
+                status,
+            ));
+        }
+        Ok(Self {
+            _provider: provider,
+            key: key_handle.0 as usize,
+            _key_object: key_object,
+        })
+    }
+
+    pub fn encrypt(&self, iv: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut iv_buf = *iv;
+        let mut needed = 0u32;
+        let status = unsafe {
+            BCryptEncrypt(
+                key(self.key),
+                Some(plaintext),
+                None,
+                Some(&mut iv_buf),
+                None,
+                &mut needed,
+                BCRYPT_BLOCK_PADDING,
+            )
+        };
+        if !nt_ok(status) {
+            return Err(nt_err("AES-256-CBC size query failed", status));
+        }
+        let mut out = vec![0u8; needed as usize];
+        let mut iv_buf = *iv;
+        let mut written = 0u32;
+        let status = unsafe {
+            BCryptEncrypt(
+                key(self.key),
+                Some(plaintext),
+                None,
+                Some(&mut iv_buf),
+                Some(&mut out),
+                &mut written,
+                BCRYPT_BLOCK_PADDING,
+            )
+        };
+        if !nt_ok(status) {
+            return Err(nt_err("AES-256-CBC encrypt failed", status));
+        }
+        out.truncate(written as usize);
+        Ok(out)
+    }
+
+    pub fn decrypt(&self, iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+            return Err(
+                "AES-256-CBC ciphertext length must be a non-empty multiple of 16".to_owned(),
+            );
+        }
+        let mut out = vec![0u8; ciphertext.len()];
+        let mut iv_buf = *iv;
+        let mut written = 0u32;
+        let status = unsafe {
+            BCryptDecrypt(
+                key(self.key),
+                Some(ciphertext),
+                None,
+                Some(&mut iv_buf),
+                Some(&mut out),
+                &mut written,
+                BCRYPT_BLOCK_PADDING,
+            )
+        };
+        if !nt_ok(status) {
+            return Err(nt_err("AES-256-CBC decrypt failed", status));
+        }
+        out.truncate(written as usize);
+        Ok(out)
+    }
+}
+
+impl Drop for Aes256Cbc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptDestroyKey(key(self.key));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // ECDH (P-256 and Curve25519)
 // ---------------------------------------------------------------------------------------------
@@ -852,6 +998,79 @@ impl EcdhKey {
     pub fn shared_secret_ssh(&self, peer: &[u8]) -> Result<Vec<u8>, String> {
         let raw = self.shared_secret_raw(peer)?;
         Ok(normalize_shared_secret(self.curve, &raw))
+    }
+
+    /// Exports P-256 `(x, y)` coordinates as fixed 32-byte unsigned big-endian arrays.
+    pub fn p256_xy(&self) -> Result<([u8; 32], [u8; 32]), String> {
+        if self.curve != EcCurve::P256 {
+            return Err("p256_xy requires EcCurve::P256".to_owned());
+        }
+        let sec1 = self.public_ssh_bytes()?;
+        if sec1.len() != 65 || sec1[0] != 0x04 {
+            return Err("unexpected P-256 SEC1 public key length".to_owned());
+        }
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        x.copy_from_slice(&sec1[1..33]);
+        y.copy_from_slice(&sec1[33..65]);
+        Ok((x, y))
+    }
+
+    /// Computes P-256 ECDH shared secret from peer `(x, y)` coordinates encoded as unsigned or
+    /// Java-style signed two's-complement big-endian bytes (as carried by UKEY2 `EcP256PublicKey`),
+    /// returning the fixed 32-byte big-endian x-coordinate (preserving any leading zero bytes).
+    pub fn shared_secret_p256_be32(&self, peer_x: &[u8], peer_y: &[u8]) -> Result<[u8; 32], String> {
+        if self.curve != EcCurve::P256 {
+            return Err("shared_secret_p256_be32 requires EcCurve::P256".to_owned());
+        }
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        copy_be_coord_to_32(peer_x, &mut sec1[1..33])?;
+        copy_be_coord_to_32(peer_y, &mut sec1[33..65])?;
+        let raw = self.shared_secret_raw(&sec1)?;
+        if raw.len() != 32 {
+            return Err(format!("unexpected CNG P-256 shared secret length {}", raw.len()));
+        }
+        let mut be = [0u8; 32];
+        for (i, &b) in raw.iter().rev().enumerate() {
+            be[i] = b;
+        }
+        Ok(be)
+    }
+}
+
+/// Converts an unsigned or signed two's-complement big-endian P-256 coordinate (<=33 bytes)
+/// into a fixed 32-byte big-endian buffer.
+fn copy_be_coord_to_32(src: &[u8], dst: &mut [u8]) -> Result<(), String> {
+    if dst.len() != 32 {
+        return Err("destination buffer must be 32 bytes".to_owned());
+    }
+    let trimmed = if src.len() == 33 && src[0] == 0x00 {
+        &src[1..]
+    } else {
+        src
+    };
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(format!("invalid P-256 coordinate length {}", src.len()));
+    }
+    dst.fill(0);
+    let offset = 32 - trimmed.len();
+    dst[offset..].copy_from_slice(trimmed);
+    Ok(())
+}
+
+/// Encodes a 32-byte unsigned big-endian P-256 coordinate as a positive signed two's-complement
+/// byte vector matching Java `BigInteger.toByteArray()` / Google UKEY2 `EcP256PublicKey`.
+pub fn p256_coord_to_signed_be(be32: &[u8; 32]) -> Vec<u8> {
+    let first_nz = be32.iter().position(|&b| b != 0).unwrap_or(31);
+    let slice = &be32[first_nz..];
+    if slice[0] & 0x80 != 0 {
+        let mut out = Vec::with_capacity(slice.len() + 1);
+        out.push(0x00);
+        out.extend_from_slice(slice);
+        out
+    } else {
+        slice.to_vec()
     }
 }
 

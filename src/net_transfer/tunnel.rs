@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -289,7 +289,10 @@ async fn send_frame(stream: &mut TcpStream, message: &str) -> io::Result<()> {
 
 async fn read_frame(reader: &mut BufReader<TcpStream>) -> io::Result<Option<String>> {
     let mut buffer = Vec::new();
-    let read = reader.read_until(b'\0', &mut buffer).await?;
+    let read = reader
+        .take((MAX_FRAME + 1) as u64)
+        .read_until(b'\0', &mut buffer)
+        .await?;
     if read == 0 {
         return Ok(None);
     }
@@ -894,14 +897,21 @@ pub fn start_cloudflare_receiver_bridge(
         false,
     )?;
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port);
+    let mut ready = false;
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&SocketAddr::V4(addr), Duration::from_millis(120))
             .is_ok()
         {
+            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if !ready {
+        return Err(format!(
+            "cloudflared access bridge for {hostname} did not become ready within 6s"
+        ));
     }
     Ok((proc, addr))
 }

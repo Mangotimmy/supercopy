@@ -133,6 +133,23 @@ the receiver races all endpoints in parallel and keeps the connection until the 
   without opening secondary sockets, while older SuperCopy peers automatically fall back to legacy
   multi-stream TCP / `SCW2` or RUDP. See [p2p-streaming-protocol.md](p2p-streaming-protocol.md) for
   the complete wire specification.
+- **Mobile Hotspot Easy Password & Wi-Fi Join QR**: Windows Mobile Hotspot generates a typeable
+  8-character unambiguous lowercase alphanumeric password (excluding `0/O/1/l/I`, ~40 bits entropy)
+  or uses the user's custom 8–63 char ASCII passphrase (`hotspotCustomPassword`), displays a
+  standard `WIFI:T:WPA;S:<ssid>;P:<pass>;;` QR code for one-scan phone joining, and automatically
+  exposes Quick Share, LocalSend v2, and iPhone Web Drop on the hotspot subnet (`192.168.137.1`).
+- **Cross-Platform Mobile Sharing (Android Quick Share, LocalSend v2 & iPhone Share Sheet Bridge)**:
+  - **Android Quick Share (Bidirectional)**: Clean-room mDNS (`_FC9F5ED42C8A._tcp.local.`), Win10+
+    BLE `0xFE2C` fast-initiation wake, compact Protobuf framing, and UKEY2 P-256 ECDH + AES-256-GCM/CBC
+    + HMAC-SHA256 via Windows CNG with 4-digit PIN verification.
+  - **LocalSend v2 (Bidirectional — iPhone / iPad / Mac / Android / Linux)**: UDP multicast
+    (`224.0.0.167:53317`) + same-port auto-detected self-signed Schannel HTTPS / HTTP `/api/localsend/v2/*`.
+  - **Zero-Install iPhone / iPad Share Sheet Bridge**: Token-protected `/api/airdrop-bridge/upload`
+    and `/airdrop-setup` Apple Shortcuts guide for one-tap native iOS Share Sheet uploads.
+  - **Safe Receive Policy**: Defaults to a Fluent confirmation dialog (with optional "Remember this
+    device"), supports an opt-in **Quick Save** toggle (`mobileShareQuickSave`), and never overwrites
+    existing files (atomic `.sc_part` staging + unique auto-rename). Native Apple AWDL is intentionally
+    excluded because it requires hardware-specific UMDF/WinUSB Wi-Fi chipset drivers.
 
 ---
 
@@ -143,9 +160,17 @@ the receiver races all endpoints in parallel and keeps the connection until the 
 - **`[x] AltStream` (Alternate Data Streams)**:
   - Copies NTFS alternate data streams (e.g. `Zone.Identifier` download origins).
 - **Include Filter**:
-  - Wildcard / regex filter for matching files (e.g. `*.docx;*.xlsx;*.pdf`).
+  - Wildcard (`*.docx;*.xlsx;*.pdf`), regex (`re:<pattern>`), or category (`cat:images`, `cat:videos`, `cat:audio`, `cat:documents`, `cat:archives`, `cat:code`) filter for matching files.
 - **Exclude Filter**:
-  - Wildcard / regex filter to omit paths (e.g. `*.tmp;thumbs.db;.git\*`).
+  - Wildcard, regex (`re:<pattern>`), or category (`cat:<category>`) filter to omit paths (e.g. `*.tmp;thumbs.db;.git\*;re:_draft\.pdf$`).
+- **Sparse File Preservation & Advanced Copy Engines**:
+  - NTFS/ReFS sparse files preserve allocated extents (`FSCTL_QUERY_ALLOCATED_RANGES` + `FSCTL_SET_SPARSE`) without inflating holes.
+  - Engine options also support chunked AES-256-GCM destination encryption (`encrypt_passphrase`), rolling rsync-style delta block copy (`enable_delta_copy`), and time-of-day bandwidth schedules (`bandwidth_schedule`).
+- **Pre-Transfer Preflight & Destructive Safety**:
+  - Automatic post-scan preflight blocks FAT32 >4 GiB overflows, NT >32,767 UTF-16 paths, illegal Windows filenames, and case collisions, and warns before SMART-failing targets or OneDrive online-only file hydration.
+  - Interactive conflict resolution (`ConflictPolicy::Ask`) presents source vs. destination size and timestamp comparison with an "Apply to all remaining conflicts" option.
+  - Delete, Sync, and Move confirmations default keyboard focus to **Cancel**, display post-scan item counts and byte totals, offer a Windows **Recycle Bin** option for local deletions (enabled by default), and require explicit per-job `allow_sync_delete` opt-in for unattended scheduled Sync deletions.
+  - GUI transfers write a crash-safe resume journal (`active_resume.journal`), auto-pause/resume on UNC/remote network drop, offer UAC elevation on sharing/access-denied failures, and expose **Pack SFX**, **Pack ISO**, and **WebDAV Loopback Mount** under Tools.
 
 ---
 
@@ -198,9 +223,11 @@ fields remain editable without a licence); FTP/FTPS and NFSv3 are free.
   - Native WinHTTP client: PROPFIND listing plus GET/PUT/MKCOL/DELETE/MOVE; HTTP basic auth over TLS
     for WebDAVS.
 
-Notifications are **visual only**: there are no sound settings and the app never plays a tone
-(DESIGN.md PH2-2). Optional completion actions (notify / sleep / shutdown), the post-command hook and
-the WebHook URL cover automation.
+**Scoped Windows system sounds**: when the user enables `play_sounds` in Settings, SuperCopy plays
+standard Windows system tones (`MessageBeep` for warning, error, and transfer-completion notifications)
+on transfer notifications and Warning/Error/destructive confirmation dialogs; routine informational
+dialogs stay silent (`AGENTS.md` invariant #3). Optional completion actions (notify / sleep /
+shutdown), the post-command hook and the WebHook URL cover automation.
 
 ---
 

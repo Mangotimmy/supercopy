@@ -90,7 +90,7 @@ fn parse_hhmm(s: &str) -> (i32, i32) {
 
 unsafe fn make_font(dpi: u32, dip: i32, bold: bool) -> HFONT {
     let h = -((dip * dpi as i32) / 96);
-    let face = to_wide("Segoe UI");
+    let face = to_wide(crate::ui::theme::resolve_installed_ui_font());
     CreateFontW(
         h,
         0,

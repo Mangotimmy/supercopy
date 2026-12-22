@@ -281,10 +281,9 @@ fn inert_marks_match_the_unwired_settings() {
         marked,
         [
             "delete_dirs_with_filter",
-            "shell_hook_default_dd",
             "timeout"
         ],
-        "mark_inert_controls no longer matches the three unwired settings; if a mark was added, \
+        "mark_inert_controls no longer matches the two unwired settings; if a mark was added, \
          prove the setting is inert; if one was removed, wire it first"
     );
 
@@ -312,7 +311,6 @@ fn inert_marks_match_the_unwired_settings() {
         reasons,
         [
             "settings.inert.delete_dirs_filter",
-            "settings.inert.hook_default_dd",
             "settings.inert.network_timeout"
         ],
         "one reason key per marked control, and no stale `settings.inert.*` key"

@@ -199,7 +199,7 @@ pub struct Updater;
 impl Updater {
     /// Running version.
     pub fn get_current_version() -> &'static str {
-        CURRENT_VERSION
+        env!("SUPERCOPY_VERSION")
     }
 
     /// Strips a leading `v`/`V` (and any `refs/tags/` prefix) from a release tag.
@@ -228,7 +228,23 @@ impl Updater {
         let mut best_name = String::new();
         let mut best_url = String::new();
 
-        // Pass 1: look for an .exe containing "supercopy" (case-insensitive)
+        // Architecture-aware matching: prefer the exact SuperCopy main binary for this CPU arch
+        // and exclude installers, keygen, uninstaller, and CLI binaries.
+        let arch_tag = match std::env::consts::ARCH {
+            "x86" => "win-x86",
+            "aarch64" => "win-arm64",
+            _ => "win-x64",
+        };
+        let is_excluded = |lower: &str| {
+            lower.contains("keygen")
+                || lower.contains("setup")
+                || lower.contains("uninstaller")
+                || lower.contains("cli")
+                || lower.contains("innosetup")
+        };
+
+        let mut fallback_name = String::new();
+        let mut fallback_url = String::new();
         let mut pos = open_bracket + 1;
         while pos < json.len() {
             let Some(open_brace_rel) = json[pos..].find('{') else {
@@ -245,13 +261,23 @@ impl Updater {
                 find_json_string(obj, "browser_download_url", 0),
             ) {
                 let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".exe") && lower.contains("supercopy") {
-                    best_name = name;
-                    best_url = url;
-                    break;
+                if lower.ends_with(".exe") && lower.contains("supercopy") && !is_excluded(&lower) {
+                    if lower.contains(arch_tag) {
+                        best_name = name;
+                        best_url = url;
+                        break;
+                    }
+                    if fallback_url.is_empty() {
+                        fallback_name = name;
+                        fallback_url = url;
+                    }
                 }
             }
             pos = close_brace + 1;
+        }
+        if best_url.is_empty() && !fallback_url.is_empty() {
+            best_name = fallback_name;
+            best_url = fallback_url;
         }
 
         // Pass 2 (fallback): look for any .exe asset
@@ -606,17 +632,34 @@ impl Updater {
     /// deletes itself. Kept as a pure string builder so the quoting/wait loop is testable without
     /// replacing the test binary.
     pub fn build_self_replace_script(pid: u32, staged_path: &str, target_path: &str) -> String {
+        let sanitize = |p: &str| {
+            p.replace(['"', '\r', '\n'], "")
+                .replace('%', "%%")
+        };
+        let staged = sanitize(staged_path);
+        let target = sanitize(target_path);
         format!(
             "@echo off\r\n\
              setlocal\r\n\
+             set /a tries=0\r\n\
              :wait\r\n\
+             set /a tries+=1\r\n\
+             if %tries% gtr 60 goto domove\r\n\
              tasklist /FI \"PID eq {pid}\" /NH 2>nul | find \"{pid}\" >nul\r\n\
              if not errorlevel 1 (\r\n\
                ping -n 2 127.0.0.1 >nul\r\n\
                goto wait\r\n\
              )\r\n\
-             move /Y \"{staged}\" \"{target}\" >nul\r\n\
+             :domove\r\n\
+             set /a mv=0\r\n\
+             :retry_move\r\n\
+             set /a mv+=1\r\n\
+             move /Y \"{staged}\" \"{target}\" >nul 2>nul\r\n\
              if errorlevel 1 (\r\n\
+               if %mv% lss 10 (\r\n\
+                 ping -n 2 127.0.0.1 >nul\r\n\
+                 goto retry_move\r\n\
+               )\r\n\
                start \"\" \"{target}\"\r\n\
                del \"%~f0\"\r\n\
                exit /b 1\r\n\
@@ -624,8 +667,8 @@ impl Updater {
              start \"\" \"{target}\"\r\n\
              del \"%~f0\"\r\n",
             pid = pid,
-            staged = staged_path,
-            target = target_path
+            staged = staged,
+            target = target
         )
     }
 
@@ -657,7 +700,10 @@ impl Updater {
         );
         fs::write(&script_path, script.as_bytes())
             .map_err(|e| format!("updater: cannot write the self-replace script: {e}"))?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/C", &script_path.to_string_lossy()])
             .spawn()
             .map_err(|e| format!("updater: cannot start the self-replace script: {e}"))?;

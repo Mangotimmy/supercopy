@@ -7,12 +7,14 @@
 //! - RAII [`VssSnapshotGuard`] that creates a shadow copy via `Win32_ShadowCopy` CIM (requires
 //!   elevation) and automatically deletes the shadow copy on `Drop`.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
@@ -141,6 +143,103 @@ impl Drop for VssSnapshotGuard {
     }
 }
 
+/// Job-scoped Volume Shadow Copy cache that creates at most one snapshot per volume per run
+/// and caches negative results (unprivileged / unsupported volume) so subsequent locked files
+/// never re-spawn `powershell.exe`.
+///
+/// Calling [`Self::clear`] (or dropping the manager) releases all `Arc<VssSnapshotGuard>`
+/// handles, which automatically deletes every shadow copy created during the job.
+#[derive(Default)]
+pub struct VssSnapshotManager {
+    entries: Mutex<HashMap<String, Result<Arc<VssSnapshotGuard>, String>>>,
+}
+
+impl VssSnapshotManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolves `original_path` onto a cached (or newly created) job-scoped VSS shadow copy.
+    pub fn resolve_shadow_path(
+        &self,
+        original_path: &Path,
+    ) -> Result<(Arc<VssSnapshotGuard>, PathBuf), String> {
+        self.resolve_with_creator(original_path, VssSnapshotGuard::create_for_path)
+    }
+
+    /// Injectable variant of [`Self::resolve_shadow_path`] for deterministic testing.
+    pub fn resolve_with_creator<F>(
+        &self,
+        original_path: &Path,
+        creator: F,
+    ) -> Result<(Arc<VssSnapshotGuard>, PathBuf), String>
+    where
+        F: FnOnce(&Path) -> Result<VssSnapshotGuard, String>,
+    {
+        let volume_root = extract_drive_root(original_path).ok_or_else(|| {
+            format!(
+                "VSS requires a local drive path, got '{}'",
+                original_path.display()
+            )
+        })?;
+
+        // Fast path: already created or negatively cached for this volume.
+        {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(&volume_root) {
+                return match cached {
+                    Ok(snap) => {
+                        let mapped = snap.shadow_path(original_path)?;
+                        Ok((Arc::clone(snap), mapped))
+                    }
+                    Err(reason) => Err(reason.clone()),
+                };
+            }
+        }
+
+        // Slow path: serialize snapshot creation per volume under the manager lock so two
+        // concurrent workers hitting locked files on `C:\` never create duplicate snapshots.
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.get(&volume_root) {
+            return match cached {
+                Ok(snap) => {
+                    let mapped = snap.shadow_path(original_path)?;
+                    Ok((Arc::clone(snap), mapped))
+                }
+                Err(reason) => Err(reason.clone()),
+            };
+        }
+
+        match creator(original_path) {
+            Ok(snap) => {
+                let arc = Arc::new(snap);
+                let mapped = arc.shadow_path(original_path)?;
+                guard.insert(volume_root, Ok(Arc::clone(&arc)));
+                Ok((arc, mapped))
+            }
+            Err(err) => {
+                guard.insert(volume_root, Err(err.clone()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Releases all cached shadow copies and negative-cache entries (typically at job end/reset).
+    pub fn clear(&self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+    }
+}
+
 /// A readable file handle backed either by direct shared access, `FILE_FLAG_BACKUP_SEMANTICS`,
 /// or an active RAII [`VssSnapshotGuard`] shadow copy for exclusively locked files.
 pub struct LockedFileReader {
@@ -245,5 +344,65 @@ mod tests {
             mapped,
             PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy5\Games\save.db")
         );
+    }
+
+    #[test]
+    fn vss_manager_reuses_snapshot_per_volume_and_caches_negative_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mgr = VssSnapshotManager::new();
+        let create_calls = AtomicUsize::new(0);
+
+        // First locked file on C:\ creates one snapshot; second reuses it.
+        let (g1, p1) = mgr
+            .resolve_with_creator(Path::new(r"C:\app\db1.sqlite"), |_| {
+                create_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(VssSnapshotGuard {
+                    // Non-GUID mock ID so Drop does not invoke PowerShell.
+                    shadow_id: "mock-snapshot-no-ps".to_string(),
+                    device_object: r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99".to_string(),
+                    volume_root: r"C:\".to_string(),
+                })
+            })
+            .expect("first resolve");
+        let (g2, p2) = mgr
+            .resolve_with_creator(Path::new(r"c:\app\db2.sqlite"), |_| {
+                create_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("second file on same volume must reuse cached snapshot")
+            })
+            .expect("second resolve");
+
+        assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&g1, &g2));
+        assert_eq!(
+            p1,
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99\app\db1.sqlite")
+        );
+        assert_eq!(
+            p2,
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy99\app\db2.sqlite")
+        );
+
+        // Negative caching on D:\ prevents repeated failed creation attempts.
+        let neg_calls = AtomicUsize::new(0);
+        for name in ["a.lock", "b.lock", "c.lock"] {
+            let err = mgr
+                .resolve_with_creator(&PathBuf::from(format!(r"D:\{name}")), |_| {
+                    neg_calls.fetch_add(1, Ordering::SeqCst);
+                    Err("administrator privileges required".to_string())
+                })
+                .unwrap_err();
+            assert!(err.contains("administrator"));
+        }
+        assert_eq!(neg_calls.load(Ordering::SeqCst), 1);
+
+        // clear() drops cached entries cleanly.
+        mgr.clear();
+        let after_clear = AtomicUsize::new(0);
+        let _ = mgr.resolve_with_creator(Path::new(r"D:\d.lock"), |_| {
+            after_clear.fetch_add(1, Ordering::SeqCst);
+            Err("still unprivileged".to_string())
+        });
+        assert_eq!(after_clear.load(Ordering::SeqCst), 1);
     }
 }

@@ -169,6 +169,7 @@ pub enum AgentCommand {
         out_exe: String,
         skip_build_caches: bool,
     },
+    ExtractArchive { archive: String, dest: String },
     ExtractSfx {
         sfx_exe: String,
         dest: String,
@@ -294,6 +295,20 @@ pub fn execute_command(
             out_exe,
             skip_build_caches,
         } => exec_pack_sfx(sources, out_exe, skip_build_caches, policy, started),
+        AgentCommand::ExtractArchive { archive, dest } => {
+            let result = (|| -> Result<usize, String> {
+                if archive.is_empty() || dest.is_empty() { return Err("extract needs --archive and --dest".into()); }
+                let src = policy.validate_path(Path::new(&archive))?;
+                let dst = policy.validate_path(Path::new(&dest))?;
+                if policy.dry_run { return Ok(0); }
+                crate::core::transfer_source::extract_archive(&src, &dst, Default::default()).map(|v| v.len())
+            })();
+            match result {
+                Ok(n) => AgentOutcome::ok("extract", policy.dry_run, JsonVal::obj(vec![
+                    ("entries", JsonVal::UInt(n as u64))]), format!("Extracted {n} entries"), started),
+                Err(e) => AgentOutcome::err("extract", HeadlessExitCode::RuntimeError, e, started),
+            }
+        }
         AgentCommand::ExtractSfx { sfx_exe, dest } => exec_extract_sfx(sfx_exe, dest, policy, started),
         AgentCommand::PackIso {
             sources,
@@ -441,17 +456,46 @@ fn exec_copy_like(
     }
 
     let kind = if is_move { JobKind::Move } else { JobKind::Copy };
-    let items = build_job_items(&src_strs, &dst_str, kind);
-    if items.is_empty() {
-        return AgentOutcome::err(
-            cmd_name,
-            HeadlessExitCode::PreflightFailed,
-            "No files matched in --sources",
-            started,
-        );
-    }
-
-    let (final_state, final_progress) = run_copy_engine_blocking(&items, &copy_opts, on_event);
+    let (final_state, final_progress) = if !is_move && mode_str.eq_ignore_ascii_case("stream") {
+        let mut engine = CopyEngine::new();
+        let Some(mut producer) = engine.start_streaming(&copy_opts, 32 * 1024 * 1024) else {
+            return AgentOutcome::err(cmd_name, HeadlessExitCode::PreflightFailed,
+                "Streaming is unavailable for this operation", started);
+        };
+        let mut roots = std::collections::HashSet::new();
+        let mut failure = None;
+        for src in &src_strs {
+            let Some(name) = Path::new(src).file_name() else {
+                failure = Some(format!("Missing source name: {src}")); break;
+            };
+            let target = dst.join(name).to_string_lossy().into_owned();
+            if !roots.insert(target.to_uppercase()) {
+                failure = Some(format!("Duplicate target: {target}")); break;
+            }
+            if let Err(reason) = producer.scan(src, &target) {
+                failure = Some(reason); break;
+            }
+            on_event(&format_progress_event(&producer.progress()));
+        }
+        if let Some(reason) = failure {
+            producer.fail(&reason);
+            engine.wait();
+            return AgentOutcome::err(cmd_name, HeadlessExitCode::PreflightFailed,
+                format!("{reason}. {} completed entries retained", engine.progress().completed_files), started);
+        }
+        producer.finish();
+        engine.wait();
+        let progress = engine.progress();
+        on_event(&format_progress_event(&progress));
+        (engine.state(), progress)
+    } else {
+        let items = build_job_items(&src_strs, &dst_str, kind);
+        if items.is_empty() {
+            return AgentOutcome::err(cmd_name, HeadlessExitCode::PreflightFailed,
+                "No files matched in --sources", started);
+        }
+        run_copy_engine_blocking(&items, &copy_opts, on_event)
+    };
     let code = HeadlessExitCode::from_engine_state(final_state, final_progress.failed_files);
     let data = JsonVal::obj(vec![
         ("state", JsonVal::str_val(format!("{final_state:?}"))),

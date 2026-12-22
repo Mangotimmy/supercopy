@@ -43,6 +43,15 @@ use supercopy::ui::theme::draw_fluent_button;
 
 /// Localized installer strings for all 6 supported languages following Windows UI language.
 fn tr(lang: Language, key: &str) -> &'static str {
+    if key == "opt_explorer" {
+        return match lang {
+            Language::TraditionalChineseTw | Language::TraditionalChineseHk => "整合檔案總管右鍵選單",
+            Language::SimplifiedChinese => "集成资源管理器右键菜单",
+            Language::Japanese => "エクスプローラーの右クリックメニューに統合",
+            Language::German => "In Explorer-Kontextmenü integrieren",
+            _ => "Integrate Explorer Context Menu",
+        };
+    }
     match (lang, key) {
         (Language::TraditionalChineseTw, "win_title") => "SuperCopy 安裝程式",
         (Language::TraditionalChineseHk, "win_title") => "SuperCopy 安裝程式",
@@ -99,13 +108,6 @@ fn tr(lang: Language, key: &str) -> &'static str {
         (Language::Japanese, "opt_startmenu") => "スタートメニューにショートカットを作成",
         (Language::German, "opt_startmenu") => "Startmenü-Verknüpfung erstellen",
         (_, "opt_startmenu") => "Create Start Menu Shortcut",
-
-        (Language::TraditionalChineseTw, "opt_explorer") => "整合檔案總管右鍵選單 (Explorer Context Menu)",
-        (Language::TraditionalChineseHk, "opt_explorer") => "整合檔案總管右鍵選單 (Explorer Context Menu)",
-        (Language::SimplifiedChinese, "opt_explorer") => "集成资源管理器右键菜单 (Explorer Context Menu)",
-        (Language::Japanese, "opt_explorer") => "エクスプローラーの右クリックメニューに統合",
-        (Language::German, "opt_explorer") => "In Explorer-Kontextmenü integrieren",
-        (_, "opt_explorer") => "Integrate Explorer Context Menu",
 
         (Language::TraditionalChineseTw, "opt_launch") => "完成後立即啟動 SuperCopy",
         (Language::TraditionalChineseHk, "opt_launch") => "完成後立即啟動 SuperCopy",
@@ -201,7 +203,29 @@ const PAYLOAD_EXE: &[u8] = include_bytes!(env!("SUPERCOPY_PAYLOAD_PATH"));
 /// Empty only when the file was missing during `cargo check`; the installer then falls back to
 /// copying itself (the historical 4 MB behaviour).
 const UNINSTALLER_EXE: &[u8] = include_bytes!(env!("SUPERCOPY_UNINSTALLER_PATH"));
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SHELL_DLL: &[u8] = include_bytes!(env!("SUPERCOPY_SHELL_PATH"));
+// A native ARM64 Explorer cannot load an x64 DLL, even if this installer runs under emulation.
+fn has_shell_payload() -> bool {
+    if SHELL_DLL.is_empty() {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe {
+        use windows::Win32::Foundation::{BOOL, HANDLE};
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let Ok(kernel) = GetModuleHandleW(windows::core::w!("kernel32.dll")) else { return false };
+        let Some(probe) = GetProcAddress(kernel, windows::core::s!("IsWow64Process2")) else {
+            return true; // Older x64 Windows does not have ARM64 x64 emulation.
+        };
+        let probe: unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL =
+            std::mem::transmute(probe);
+        let (mut process, mut native) = (0, 0);
+        probe(GetCurrentProcess(), &mut process, &mut native).as_bool() && native == 0x8664
+    })
+}
+
+const APP_VERSION: &str = env!("SUPERCOPY_VERSION");
 const BUILD_DATE: &str = match option_env!("SUPERCOPY_BUILD_DATE") {
     Some(d) => d,
     None => "2026-01-01",
@@ -215,6 +239,7 @@ const ID_BTN_BROWSE: i32 = 3002;
 const ID_CHK_DESKTOP: i32 = 3003;
 const ID_CHK_STARTMENU: i32 = 3004;
 const ID_CHK_EXPLORER: i32 = 3005;
+const ID_CHK_SHELL: i32 = 3007;
 const ID_CHK_LAUNCH: i32 = 3006;
 const ID_BTN_INSTALL: i32 = 3010;
 const ID_BTN_CANCEL: i32 = 3011;
@@ -240,6 +265,7 @@ struct SetupState {
     chk_desktop: HWND,
     chk_startmenu: HWND,
     chk_explorer: HWND,
+    chk_shell: HWND,
     chk_launch: HWND,
     status_lbl: HWND,
     btn_install: HWND,
@@ -247,6 +273,7 @@ struct SetupState {
     opt_desktop: bool,
     opt_startmenu: bool,
     opt_explorer: bool,
+    opt_shell: bool,
     opt_launch: bool,
     installed_ok: bool,
     installed_exe: Option<PathBuf>,
@@ -419,7 +446,7 @@ fn run_uninstall(silent: bool) {
         }
     }
 
-    let report = supercopy::platform::uninstall::perform();
+    let report = supercopy::platform::uninstall::perform_registered_from_setup();
 
     if silent {
         if report.succeeded() {
@@ -628,8 +655,10 @@ fn normalize_install_dir_owner(install_dir: &Path, log: &mut String) {
 /// falsely fail as a folder permission error.
 fn safe_write_exe(target_exe: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     let parent = target_exe.parent().unwrap_or(Path::new("."));
-    let tmp = parent.join(format!("SuperCopy.exe.tmp.{}", std::process::id()));
-    let old = parent.join("SuperCopy.exe.old");
+    let name = target_exe.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid payload name"))?;
+    let tmp = parent.join(format!("{name}.tmp.{}", std::process::id()));
+    let old = parent.join(format!("{name}.old"));
     let _ = std::fs::remove_file(&old);
 
     std::fs::write(&tmp, bytes)?;
@@ -670,6 +699,7 @@ fn perform_install(
     make_desktop: bool,
     make_start_menu: bool,
     install_explorer: bool,
+    install_shell: bool,
     register_uninstall: bool,
     launch_after: bool,
     owner: HWND,
@@ -687,6 +717,7 @@ fn perform_install(
         make_desktop,
         make_start_menu,
         install_explorer,
+        install_shell,
         register_uninstall,
         launch_after,
         owner,
@@ -704,6 +735,7 @@ fn perform_install_logged(
     make_desktop: bool,
     make_start_menu: bool,
     install_explorer: bool,
+    install_shell: bool,
     register_uninstall: bool,
     launch_after: bool,
     owner: HWND,
@@ -827,6 +859,17 @@ fn perform_install_logged(
         // Register Explorer context menu pointing to the installed SuperCopy.exe (HKCU, no admin required).
         let _ = ShellIntegration::install_for_executable(&target_exe.to_string_lossy());
     }
+    if install_shell && has_shell_payload() {
+        let dll = install_dir.join(supercopy::platform::shell::DRAG_DROP_DLL);
+        safe_write_exe(&dll, SHELL_DLL).map_err(|error| {
+            InstallError::Other(format!("SuperCopyShell.dll: {error}"))
+        })?;
+        supercopy::platform::shell::register_drag_drop(&dll).map_err(InstallError::Other)?;
+        let _ = writeln!(log, "explorer_right_drag=installed");
+    } else if has_shell_payload() {
+        supercopy::platform::uninstall::unregister_owned_drag_drop(install_dir)
+            .map_err(InstallError::Other)?;
+    }
 
     // When this install ran elevated, grant the machine-wide port range once. Later standard-user
     // launches (and portable copies at any path) then never need another UAC prompt.
@@ -878,7 +921,7 @@ unsafe fn get_edit_text(hwnd: HWND) -> String {
 
 unsafe fn create_font(dpi: u32, pt: i32, bold: bool) -> HFONT {
     let h = -((pt * dpi as i32) / 72);
-    let face = to_wide("Segoe UI");
+    let face = to_wide(supercopy::ui::theme::resolve_installed_ui_font());
     CreateFontW(
         h,
         0,
@@ -1082,7 +1125,8 @@ unsafe fn relayout_controls(st: &SetupState) {
     place(st.chk_desktop, 36, 170, 508, 26, st.font);
     place(st.chk_startmenu, 36, 200, 508, 26, st.font);
     place(st.chk_explorer, 36, 230, 508, 26, st.font);
-    place(st.chk_launch, 36, 260, 508, 26, st.font);
+    place(st.chk_shell, 36, 258, 508, 26, st.font);
+    place(st.chk_launch, 36, if has_shell_payload() { 286 } else { 260 }, 508, 26, st.font);
 
     place(st.status_lbl, 24, 326, 316, 56, st.font);
     place(st.btn_install, 352, 336, 112, 38, st.bold_font);
@@ -1174,7 +1218,7 @@ unsafe fn setup_wnd_proc_inner(
                     px(20),
                     px(84),
                     rc.right - px(20),
-                    px(306),
+                    px(if has_shell_payload() { 318 } else { 306 }),
                     px(10),
                     px(10),
                 );
@@ -1232,6 +1276,7 @@ unsafe fn setup_wnd_proc_inner(
                 if id == ID_LBL_DIR
                     || id == ID_CHK_DESKTOP
                     || id == ID_CHK_STARTMENU
+                    || id == ID_CHK_SHELL
                     || id == ID_CHK_EXPLORER
                     || id == ID_CHK_LAUNCH
                 {
@@ -1284,6 +1329,10 @@ unsafe fn setup_wnd_proc_inner(
                             st.font,
                             st.card_brush,
                         );
+                        return LRESULT(1);
+                    }
+                    ID_CHK_SHELL => {
+                        draw_fluent_checkbox(dis.hDC, &dis.rcItem, supercopy::ui::i18n::t("settings.shell.install_dll"), st.opt_shell, st.dpi, st.font, st.card_brush);
                         return LRESULT(1);
                     }
                     ID_CHK_EXPLORER => {
@@ -1375,6 +1424,10 @@ unsafe fn setup_wnd_proc_inner(
                     st.opt_startmenu = !st.opt_startmenu;
                     let _ = InvalidateRect(st.chk_startmenu, None, BOOL(1));
                 }
+                ID_CHK_SHELL => {
+                    st.opt_shell = !st.opt_shell;
+                    let _ = InvalidateRect(st.chk_shell, None, BOOL(1));
+                }
                 ID_CHK_EXPLORER => {
                     st.opt_explorer = !st.opt_explorer;
                     let _ = InvalidateRect(st.chk_explorer, None, BOOL(1));
@@ -1424,6 +1477,7 @@ unsafe fn setup_wnd_proc_inner(
                         st.opt_desktop,
                         st.opt_startmenu,
                         st.opt_explorer,
+                        st.opt_shell,
                         true,
                         false,
                         hwnd,
@@ -1444,6 +1498,7 @@ unsafe fn setup_wnd_proc_inner(
                                 st.chk_desktop,
                                 st.chk_startmenu,
                                 st.chk_explorer,
+                                st.chk_shell,
                                 st.btn_cancel,
                             ] {
                                 let _ = ShowWindow(h, SW_HIDE);
@@ -1616,7 +1671,8 @@ fn main() {
                --silent                Install without the window (use with --install-dir)\n\
                --no-desktop            With --silent: skip the desktop shortcut\n\
                --no-start-menu         With --silent: skip the Start Menu shortcut\n\
-               --no-explorer           With --silent: skip the Explorer context menu\n\
+               --no-shell-dll          With --silent: skip the Explorer right-drag extension\n\
+               --no-explorer           With --silent: skip both Explorer integrations\n\
                --no-register           With --silent: skip the per-user uninstall entry\n\
                --uninstall             Uninstall SuperCopy from this PC\n"
         );
@@ -1666,6 +1722,7 @@ fn main() {
             !no_desktop,
             !no_start_menu,
             !no_explorer,
+            !no_explorer && !args.iter().any(|a| a.eq_ignore_ascii_case("--no-shell-dll")),
             !no_register,
             false,
             HWND::default(),
@@ -1797,6 +1854,7 @@ fn main() {
             chk_desktop: HWND::default(),
             chk_startmenu: HWND::default(),
             chk_explorer: HWND::default(),
+            chk_shell: HWND::default(),
             chk_launch: HWND::default(),
             status_lbl: HWND::default(),
             btn_install: HWND::default(),
@@ -1804,6 +1862,7 @@ fn main() {
             opt_desktop: true,
             opt_startmenu: true,
             opt_explorer: true,
+            opt_shell: has_shell_payload(),
             opt_launch: true,
             installed_ok: false,
             installed_exe: None,
@@ -1916,6 +1975,9 @@ fn main() {
         state.chk_desktop = mk("BUTTON", "", chk_style, ID_CHK_DESKTOP);
         state.chk_startmenu = mk("BUTTON", "", chk_style, ID_CHK_STARTMENU);
         state.chk_explorer = mk("BUTTON", "", chk_style, ID_CHK_EXPLORER);
+        if has_shell_payload() {
+            state.chk_shell = mk("BUTTON", supercopy::ui::i18n::t("settings.shell.install_dll"), chk_style, ID_CHK_SHELL);
+        }
         state.chk_launch = mk("BUTTON", "", chk_style, ID_CHK_LAUNCH);
 
         let initial_status = match &install_status {

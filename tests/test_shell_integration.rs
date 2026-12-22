@@ -317,6 +317,38 @@ fn hook_default_dnd_is_reported_as_unavailable_not_faked() {
 }
 
 #[test]
+fn set_default_drop_handler_registers_and_removes_only_supercopy_clsid() {
+    use supercopy::platform::shell::RegistryStore;
+    let mut store = MemoryRegistry::new();
+    supercopy::platform::shell::set_default_drop_handler_with_store(&mut store, true)
+        .expect("register DropHandler");
+    assert_eq!(
+        store.value(r"Directory\shellex\DropHandler", ""),
+        Some("{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}")
+    );
+
+    // Disabling removes SuperCopy's own CLSID cleanly.
+    supercopy::platform::shell::set_default_drop_handler_with_store(&mut store, false)
+        .expect("unregister DropHandler");
+    assert!(!store.key_exists(r"Directory\shellex\DropHandler"));
+
+    // Disabling must NOT remove a third-party DropHandler.
+    store
+        .set_string(
+            r"Directory\shellex\DropHandler",
+            "",
+            "{11111111-2222-3333-4444-555555555555}",
+        )
+        .unwrap();
+    supercopy::platform::shell::set_default_drop_handler_with_store(&mut store, false)
+        .expect("leave third-party DropHandler intact");
+    assert_eq!(
+        store.value(r"Directory\shellex\DropHandler", ""),
+        Some("{11111111-2222-3333-4444-555555555555}")
+    );
+}
+
+#[test]
 fn the_master_switch_registers_nothing_and_explains_why() {
     let mut settings = enabled_settings();
     settings.shell_enabled = false;

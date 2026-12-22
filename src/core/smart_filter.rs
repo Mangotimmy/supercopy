@@ -77,6 +77,7 @@ enum Quantifier {
     ZeroOrMore,
     OneOrMore,
     ZeroOrOne,
+    Repeat(usize, Option<usize>),
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +273,14 @@ fn parse_branch(branch: &str, case_insensitive: bool) -> Result<Vec<Atom>, Strin
                     i += 1;
                     Quantifier::ZeroOrOne
                 }
+                '{' => {
+                    if let Some((q, next_i)) = parse_repeat_quantifier(&chars, i) {
+                        i = next_i;
+                        q
+                    } else {
+                        Quantifier::One
+                    }
+                }
                 _ => Quantifier::One,
             }
         } else {
@@ -281,6 +290,45 @@ fn parse_branch(branch: &str, case_insensitive: bool) -> Result<Vec<Atom>, Strin
         atoms.push(Atom { matcher, quant });
     }
     Ok(atoms)
+}
+
+fn parse_repeat_quantifier(chars: &[char], start: usize) -> Option<(Quantifier, usize)> {
+    if start >= chars.len() || chars[start] != '{' {
+        return None;
+    }
+    let mut j = start + 1;
+    let min_start = j;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == min_start || j >= chars.len() {
+        return None;
+    }
+    let min_str: String = chars[min_start..j].iter().collect();
+    let min = min_str.parse::<usize>().ok()?;
+    if chars[j] == '}' {
+        return Some((Quantifier::Repeat(min, Some(min)), j + 1));
+    }
+    if chars[j] != ',' {
+        return None;
+    }
+    j += 1;
+    if j < chars.len() && chars[j] == '}' {
+        return Some((Quantifier::Repeat(min, None), j + 1));
+    }
+    let max_start = j;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == max_start || j >= chars.len() || chars[j] != '}' {
+        return None;
+    }
+    let max_str: String = chars[max_start..j].iter().collect();
+    let max = max_str.parse::<usize>().ok()?;
+    if max < min {
+        return None;
+    }
+    Some((Quantifier::Repeat(min, Some(max)), j + 1))
 }
 
 fn fold_char(c: char, case_insensitive: bool) -> char {
@@ -375,6 +423,19 @@ fn collect_branch_ends(
                     collect_branch_ends(atoms, ai + 1, text, end, out);
                 }
             }
+            Quantifier::Repeat(min, max) => {
+                let cap = max.map(|m| ti.saturating_add(m).min(text.len())).unwrap_or(text.len());
+                let mut max_end = ti;
+                while max_end < cap && char_matches(&atom.matcher, text[max_end]) {
+                    max_end += 1;
+                }
+                let min_end = ti.saturating_add(min);
+                if max_end >= min_end {
+                    for end in (min_end..=max_end).rev() {
+                        collect_branch_ends(atoms, ai + 1, text, end, out);
+                    }
+                }
+            }
         },
     }
 }
@@ -417,6 +478,35 @@ fn match_atoms(atoms: &[Atom], ai: usize, text: &[char], ti: usize) -> bool {
                                 || match_atoms(atoms, ai, text, end))
                     });
                 }
+                Quantifier::Repeat(min, max) => {
+                    let mut frontier = vec![ti];
+                    let limit = max.unwrap_or(text.len().saturating_sub(ti) + 1);
+                    for count in 0..=limit {
+                        if count >= min
+                            && frontier
+                                .iter()
+                                .any(|&pos| match_atoms(atoms, ai + 1, text, pos))
+                        {
+                            return true;
+                        }
+                        if count == limit {
+                            break;
+                        }
+                        let mut next = Vec::new();
+                        for &pos in &frontier {
+                            for end in match_group_once(sub, text, pos) {
+                                if end > pos && !next.contains(&end) {
+                                    next.push(end);
+                                }
+                            }
+                        }
+                        if next.is_empty() {
+                            break;
+                        }
+                        frontier = next;
+                    }
+                    return false;
+                }
             }
         }
         _ => {}
@@ -455,6 +545,23 @@ fn match_atoms(atoms: &[Atom], ai: usize, text: &[char], ti: usize) -> bool {
                 return false;
             }
             for end in (ti + 1..=max_end).rev() {
+                if match_atoms(atoms, ai + 1, text, end) {
+                    return true;
+                }
+            }
+            false
+        }
+        Quantifier::Repeat(min, max) => {
+            let cap = max.map(|m| ti.saturating_add(m).min(text.len())).unwrap_or(text.len());
+            let mut max_end = ti;
+            while max_end < cap && char_matches(&atom.matcher, text[max_end]) {
+                max_end += 1;
+            }
+            let min_end = ti.saturating_add(min);
+            if max_end < min_end {
+                return false;
+            }
+            for end in (min_end..=max_end).rev() {
                 if match_atoms(atoms, ai + 1, text, end) {
                     return true;
                 }

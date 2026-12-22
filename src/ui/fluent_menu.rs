@@ -561,7 +561,7 @@ fn measure_menu_texts(entries: &[MenuEntry], dpi: u32) -> (i32, i32) {
     unsafe {
         let screen_dc = GetDC(HWND::default());
         if !screen_dc.is_invalid() {
-            let face = to_wide("Segoe UI");
+            let face = to_wide(crate::ui::theme::resolve_installed_ui_font());
             let font = CreateFontW(
                 font_h,
                 0,
@@ -1020,7 +1020,7 @@ unsafe fn paint_fluent_menu_d2d(
                     bottom: top + row_h,
                 };
                 d2d_draw_text_family(
-                    rt, wf, label, label_rc, font_px, "Segoe UI", false, false, text_col,
+                    rt, wf, label, label_rc, font_px, crate::ui::theme::resolve_installed_ui_font(), false, false, text_col,
                 );
 
                 if !shortcut.is_empty() {
@@ -1036,7 +1036,7 @@ unsafe fn paint_fluent_menu_d2d(
                         c.text_disabled
                     };
                     d2d_draw_text_family(
-                        rt, wf, shortcut, sc_rc, shortcut_px, "Segoe UI", false, false, sc_col,
+                        rt, wf, shortcut, sc_rc, shortcut_px, crate::ui::theme::resolve_installed_ui_font(), false, false, sc_col,
                     );
                 }
             }
@@ -1255,7 +1255,7 @@ unsafe fn paint_fluent_menu_gdi(hdc: HDC, rc: &RECT, state: &MenuPopupState) {
     FillRect(hdc, rc, bg_br);
     let _ = DeleteObject(HGDIOBJ(bg_br.0));
 
-    let face = to_wide("Segoe UI");
+    let face = to_wide(crate::ui::theme::resolve_installed_ui_font());
     let font = CreateFontW(
         -((13.5 * scale).round() as i32),
         0,

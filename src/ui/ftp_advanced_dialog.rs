@@ -145,7 +145,7 @@ fn to_color_ref(color: theme::Color) -> COLORREF {
 
 fn create_font(dpi: u32, size_dip: i32, weight: i32) -> HFONT {
     let height = -(size_dip * dpi as i32 / 96);
-    let name = to_wide("Segoe UI");
+    let name = to_wide(crate::ui::theme::resolve_installed_ui_font());
     unsafe {
         CreateFontW(
             height,

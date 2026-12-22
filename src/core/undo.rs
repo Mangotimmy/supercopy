@@ -225,11 +225,18 @@ pub fn rollback_transaction(log_path: impl AsRef<Path>, dry_run: bool) -> Result
                 match fs::rename(&to_ext, &from_ext) {
                     Ok(()) => report.reverted += 1,
                     Err(_) => {
-                        // Cross-volume fallback: copy back then remove `to`.
+                        // Cross-volume fallback: copy back then remove `to` (clearing read-only first).
                         match fs::copy(&to_ext, &from_ext) {
                             Ok(_) => {
-                                let _ = fs::remove_file(&to_ext);
-                                report.reverted += 1;
+                                let _ = crate::core::metadata::clear_read_only(&to);
+                                if let Err(e) = fs::remove_file(&to_ext) {
+                                    report.errors.push(format!(
+                                        "restored '{}' but could not remove '{}': {e}",
+                                        from, to
+                                    ));
+                                } else {
+                                    report.reverted += 1;
+                                }
                             }
                             Err(e) => report
                                 .errors

@@ -125,13 +125,13 @@ pub fn canonicalize_best_effort(path: &Path) -> Result<PathBuf, String> {
             .map(strip_verbatim_prefix)
             .map_err(|e| format!("Failed resolving path '{}': {e}", path.display()));
     }
-    let abs = if path.is_absolute() {
+    let abs = normalize_lexical(&if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(|e| format!("Failed getting current dir: {e}"))?
             .join(path)
-    };
+    });
 
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = abs.as_path();
@@ -150,7 +150,7 @@ pub fn canonicalize_best_effort(path: &Path) -> Result<PathBuf, String> {
     let mut base = if probe.exists() {
         std::fs::canonicalize(probe)
             .map(strip_verbatim_prefix)
-            .unwrap_or_else(|_| probe.to_path_buf())
+            .map_err(|e| format!("Failed resolving ancestor '{}': {e}", probe.display()))?
     } else {
         probe.to_path_buf()
     };

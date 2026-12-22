@@ -52,19 +52,21 @@ pub fn format_progress_event(p: &CopyProgress) -> String {
     let pct = if p.total_bytes > 0 {
         ((p.completed_bytes.min(p.total_bytes) as f64 / p.total_bytes as f64) * 100.0).min(100.0)
     } else if p.total_files > 0 {
-        ((p.completed_files.min(p.total_files) as f64 / p.total_files as f64) * 100.0).min(100.0)
+        ((p.completed_files.saturating_add(p.skipped_files).min(p.total_files) as f64 / p.total_files as f64) * 100.0).min(100.0)
     } else {
         0.0
     };
     format!(
-        "{{\"event\":\"progress\",\"completed_files\":{},\"total_files\":{},\"failed_files\":{},\"skipped_files\":{},\"completed_bytes\":{},\"total_bytes\":{},\"percent\":{:.2},\"bytes_per_sec\":{:.1},\"current_file\":\"{}\"}}",
+        "{{\"event\":\"progress\",\"completed_files\":{},\"total_files\":{},\"failed_files\":{},\"skipped_files\":{},\"completed_bytes\":{},\"total_bytes\":{},\"percent\":{},\"scan_complete\":{},\"files_per_sec\":{:.1},\"bytes_per_sec\":{:.1},\"current_file\":\"{}\"}}",
         p.completed_files,
         p.total_files,
         p.failed_files,
         p.skipped_files,
         p.completed_bytes,
         p.total_bytes,
-        pct,
+        if p.scan_complete { format!("{pct:.2}") } else { "null".into() },
+        p.scan_complete,
+        p.current_files_per_sec,
         p.current_speed_bps,
         json_escape(&mask_url_password(&p.current_file_name))
     )

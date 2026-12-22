@@ -167,6 +167,7 @@ fn job_paths_round_trip_through_jobs_json_without_escape_mangling() {
         preserve_acl: false,
         preserve_timestamps: true,
         schedule: "Daily 02:00".to_owned(),
+        allow_sync_delete: false,
     }];
     let json = supercopy::platform::jobs::serialize_jobs(&jobs);
     let parsed = supercopy::platform::jobs::parse_jobs(&json);
@@ -210,6 +211,7 @@ fn a_job_is_applied_with_its_sources_mode_filters_verify_and_preserve_flags() {
         preserve_acl: true,
         preserve_timestamps: false,
         schedule: String::new(),
+        allow_sync_delete: false,
     };
     let mut window = MainWindow::new();
     window.set_unattended_mode(true);
@@ -250,6 +252,7 @@ fn an_unusable_job_is_rejected_with_an_honest_error() {
         preserve_acl: false,
         preserve_timestamps: true,
         schedule: String::new(),
+        allow_sync_delete: false,
     };
     let error = window.apply_job_definition(&job).unwrap_err();
     assert!(error.contains("no source"), "{error}");

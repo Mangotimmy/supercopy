@@ -62,6 +62,52 @@ struct WizardState {
     btn_skip: HWND,
     btn_back: HWND,
     btn_next: HWND,
+    lang_fonts: [windows::Win32::Graphics::Gdi::HFONT; 6],
+    lang_bold_fonts: [windows::Win32::Graphics::Gdi::HFONT; 6],
+    active_font: windows::Win32::Graphics::Gdi::HFONT,
+    active_bold_font: windows::Win32::Graphics::Gdi::HFONT,
+}
+
+impl Drop for WizardState {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+        for f in self.lang_fonts.iter().chain(self.lang_bold_fonts.iter()) {
+            if !f.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(f.0));
+                }
+            }
+        }
+    }
+}
+
+fn create_wizard_lang_font(lang: Language, dpi: u32, bold: bool) -> windows::Win32::Graphics::Gdi::HFONT {
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+        FF_SWISS, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS,
+    };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let family = crate::ui::theme::resolve_installed_ui_font_for_language(lang);
+    let fam = to_wide(family);
+    let h = -(13 * dpi as i32 / 72);
+    unsafe {
+        CreateFontW(
+            h,
+            0,
+            0,
+            0,
+            if bold { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR::from_raw(fam.as_ptr()),
+        )
+    }
 }
 
 fn to_wide(text: &str) -> Vec<u16> {
@@ -131,7 +177,17 @@ pub fn show_welcome_wizard(
         btn_skip: HWND::default(),
         btn_back: HWND::default(),
         btn_next: HWND::default(),
+        lang_fonts: std::array::from_fn(|i| create_wizard_lang_font(Language::ALL[i], dpi, false)),
+        lang_bold_fonts: std::array::from_fn(|i| create_wizard_lang_font(Language::ALL[i], dpi, true)),
+        active_font: windows::Win32::Graphics::Gdi::HFONT::default(),
+        active_bold_font: windows::Win32::Graphics::Gdi::HFONT::default(),
     };
+    let init_idx = Language::ALL
+        .iter()
+        .position(|&l| l == initial_language)
+        .unwrap_or(0);
+    state.active_font = state.lang_fonts[init_idx];
+    state.active_bold_font = state.lang_bold_fonts[init_idx];
 
     let state_ptr: *mut WizardState = &mut state;
 
@@ -151,12 +207,16 @@ pub fn show_welcome_wizard(
         },
     );
 
+    if !state.completed {
+        crate::ui::i18n::set_current_language(initial_language);
+    }
+
     WelcomeWizardResult {
         completed: state.completed,
-        language: state.language,
-        device_name: state.device_name,
-        receive_dir: state.receive_dir,
-        receive_confirm: state.receive_confirm,
+        language: if state.completed { state.language } else { initial_language },
+        device_name: state.device_name.clone(),
+        receive_dir: state.receive_dir.clone(),
+        receive_confirm: state.receive_confirm.clone(),
     }
 }
 
@@ -369,6 +429,13 @@ unsafe fn handle_wizard_msg(
                 let idx = (id - ID_LANG_BASE) as usize;
                 let lang = Language::ALL[idx];
                 let selected = state.language == lang;
+                // Render each language card with its own script-matched installed CJK/Latin font
+                // so Chinese/Japanese cards never render as `口` tofu boxes on English Windows.
+                let card_font = if selected {
+                    state.lang_bold_fonts[idx]
+                } else {
+                    state.lang_fonts[idx]
+                };
                 draw_fluent_button(
                     dis.hDC,
                     &dis.rcItem,
@@ -377,7 +444,13 @@ unsafe fn handle_wizard_msg(
                     pressed,
                     disabled,
                     theme.is_dark,
-                    if selected { theme.bold_font } else { theme.font },
+                    if !card_font.is_invalid() {
+                        card_font
+                    } else if selected {
+                        theme.bold_font
+                    } else {
+                        theme.font
+                    },
                 );
                 return Some(LRESULT(1));
             }
@@ -397,6 +470,17 @@ unsafe fn handle_wizard_msg(
                 }
                 _ => return None,
             };
+            let btn_font = if primary {
+                if !state.active_bold_font.is_invalid() {
+                    state.active_bold_font
+                } else {
+                    theme.bold_font
+                }
+            } else if !state.active_font.is_invalid() {
+                state.active_font
+            } else {
+                theme.font
+            };
             draw_fluent_button(
                 dis.hDC,
                 &dis.rcItem,
@@ -405,7 +489,7 @@ unsafe fn handle_wizard_msg(
                 pressed,
                 disabled,
                 theme.is_dark,
-                if primary { theme.bold_font } else { theme.font },
+                btn_font,
             );
             Some(LRESULT(1))
         }
@@ -414,7 +498,36 @@ unsafe fn handle_wizard_msg(
             if (ID_LANG_BASE..ID_LANG_BASE + 6).contains(&id) {
                 let idx = (id - ID_LANG_BASE) as usize;
                 state.language = Language::ALL[idx];
+                state.active_font = state.lang_fonts[idx];
+                state.active_bold_font = state.lang_bold_fonts[idx];
                 crate::ui::i18n::set_current_language(state.language);
+                // Rebind GDI STATIC/EDIT controls to the newly selected language's installed font
+                // immediately so switching English -> CJK never leaves labels showing `口`.
+                if !state.active_bold_font.is_invalid() && !state.title_lbl.is_invalid() {
+                    let _ = SendMessageW(
+                        state.title_lbl,
+                        WM_SETFONT,
+                        WPARAM(state.active_bold_font.0 as usize),
+                        LPARAM(1),
+                    );
+                }
+                if !state.active_font.is_invalid() {
+                    for ctrl in [
+                        state.subtitle_lbl,
+                        state.indicator_lbl,
+                        state.device_edit,
+                        state.folder_edit,
+                    ] {
+                        if !ctrl.is_invalid() {
+                            let _ = SendMessageW(
+                                ctrl,
+                                WM_SETFONT,
+                                WPARAM(state.active_font.0 as usize),
+                                LPARAM(1),
+                            );
+                        }
+                    }
+                }
                 let title_w = to_wide(t("welcome.language_title"));
                 let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title_w.as_ptr()));
                 sync_wizard_step(state, hwnd);

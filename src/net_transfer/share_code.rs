@@ -75,6 +75,7 @@ pub enum ShareFailureKind {
     Rejected,
     InvalidCode,
     NoEndpoints,
+    CloudflaredMissing,
     Other,
 }
 
@@ -83,6 +84,7 @@ pub enum ShareFailureKind {
 /// The UI maps these to translated text; the core never builds user-facing sentences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareCodeEvent {
+    DuplexProgress(crate::net_transfer::duplex_session::DuplexProgress),
     /// A receiving attempt is starting.
     Connecting { attempt: u32, endpoints: usize },
     /// The peer handshake succeeded and the sender has no files queued yet.
@@ -164,6 +166,10 @@ pub enum ShareCodeEvent {
     },
     /// A clipboard item was sent to the peer over the encrypted v3 session.
     ClipboardSent { is_image: bool, bytes: usize },
+    /// Live preview of files the remote peer has staged in its send queue.
+    PeerStagedFiles {
+        files: Vec<crate::net_transfer::duplex_session::StagedFileEntry>,
+    },
     /// Reports which WAN relay mode was requested vs. actually active (and any fallback reason,
     /// e.g. Cloudflare Tunnel selected while `cloudflared.exe` is not installed).
     RelayStatus {
@@ -198,6 +204,9 @@ impl ShareCodeEvent {
 /// Classifies a transport error into a [`ShareFailureKind`] for translated status text.
 pub fn classify_failure(message: &str) -> ShareFailureKind {
     let lower = message.to_ascii_lowercase();
+    if lower.contains("cloudflared") && (lower.contains("not found") || lower.contains("missing")) {
+        return ShareFailureKind::CloudflaredMissing;
+    }
     if lower.contains("rejected")
         || lower.contains("invalid session")
         || lower.contains("locked to another")
@@ -226,7 +235,10 @@ pub fn classify_failure(message: &str) -> ShareFailureKind {
 
 /// `true` when retrying the same share code cannot possibly succeed.
 pub(crate) fn failure_is_terminal(kind: ShareFailureKind, message: &str) -> bool {
-    if kind == ShareFailureKind::InvalidCode {
+    if matches!(
+        kind,
+        ShareFailureKind::InvalidCode | ShareFailureKind::CloudflaredMissing
+    ) {
         return true;
     }
     let lower = message.to_ascii_lowercase();
@@ -686,6 +698,12 @@ pub fn deserialize_share_payload(bytes: &[u8]) -> Result<ShareCodePayload, Strin
             let slug = std::str::from_utf8(slug_bytes)
                 .map_err(|_| "Invalid UTF-8 in v3 tunnel slug".to_owned())?
                 .to_owned();
+            if !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err("Invalid characters in v3 tunnel slug".to_owned());
+            }
             Some(slug)
         } else {
             None
@@ -2061,7 +2079,7 @@ fn receive_via_share_code_inner(
             return Err(e);
         }
     };
-    if payload.endpoints.is_empty() {
+    if payload.endpoints.is_empty() && payload.tunnel_slug.is_none() {
         on_status(ShareCodeEvent::Failed {
             kind: ShareFailureKind::NoEndpoints,
             detail: "Share code contains no endpoint".to_string(),
@@ -2098,6 +2116,14 @@ fn receive_via_share_code_inner(
                 on_status,
             ),
             ShareTransportMode::CloudflareTcp => {
+                if crate::net_transfer::tunnel::find_cloudflared_binary().is_none() {
+                    let detail = "cloudflared.exe not found on this PC (required for Cloudflare Tunnel share codes)".to_owned();
+                    on_status(ShareCodeEvent::Failed {
+                        kind: ShareFailureKind::CloudflaredMissing,
+                        detail: detail.clone(),
+                    });
+                    return Err(detail);
+                }
                 if let Some(ref slug) = payload.tunnel_slug {
                     match crate::net_transfer::tunnel::start_cloudflare_receiver_bridge(slug) {
                         Ok((_bridge_guard, local_ep)) => {
@@ -2674,6 +2700,10 @@ pub struct WanShareSenderHandle {
     clipboard_tx: mpsc::Sender<crate::net_transfer::clipboard_portal::ClipboardPayload>,
     /// Folder where files pushed by the connected peer (Peer → Host, full-duplex) are stored.
     receive_dir: Arc<Mutex<PathBuf>>,
+    /// Live deduplicated list of all paths shared in this session for immediate HTTP fallback refresh.
+    shared_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// Live registry of browser visitors & P2P peers connected to this Share session.
+    visitors: Arc<crate::net_transfer::http_fallback::ShareVisitorRegistry>,
 }
 
 /// Default folder for files a full-duplex peer pushes back to the host.
@@ -2735,6 +2765,25 @@ impl WanShareSenderHandle {
             .unwrap_or_else(|_| default_share_receive_dir())
     }
 
+    /// Snapshot of connected browsers & P2P peers for the Desktop `ShareCodeShow` modal.
+    pub fn connected_visitors(&self) -> Vec<crate::net_transfer::http_fallback::ShareVisitorInfo> {
+        self.visitors.snapshot()
+    }
+
+    /// Kicks an active browser download or disconnects a P2P peer by IP.
+    pub fn kick_visitor(&self, ip: &str) {
+        self.visitors.kick(ip);
+        self.peer_reset.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks or unblocks a visitor IP from this Share session.
+    pub fn set_visitor_blocked(&self, ip: &str, blocked: bool) {
+        self.visitors.set_blocked(ip, blocked);
+        if blocked {
+            self.peer_reset.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Chooses a **browser-reachable** URL for the same-port HTTP download fallback.
     ///
     /// A raw `http://<wan_ip>:<port>/` guess is never advertised: it is unreachable behind
@@ -2793,9 +2842,32 @@ impl WanShareSenderHandle {
     }
 
     pub fn enqueue_batch(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if let Ok(mut shared) = self.shared_paths.lock() {
+            for p in &paths {
+                if !shared.contains(p) {
+                    shared.push(p.clone());
+                }
+            }
+        }
         self.batch_tx
             .send(paths)
             .map_err(|_| "Share session has closed".to_string())
+    }
+
+    /// Snapshot of all paths currently shared in this session (also served by HTTP fallback).
+    pub fn shared_paths_snapshot(&self) -> Vec<PathBuf> {
+        self.shared_paths
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replaces the live browser-downloadable path list (synced whenever the user stages/removes
+    /// files in the P2P queue so phone browsers scanning the QR code immediately see them).
+    pub fn set_shared_paths(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut shared) = self.shared_paths.lock() {
+            *shared = paths;
+        }
     }
 
     pub fn current_state(&self) -> ShareSessionState {
@@ -2899,6 +2971,7 @@ fn start_persistent_share_sender_inner(
     let (batch_tx, batch_rx) = mpsc::channel::<Vec<PathBuf>>();
     let (clipboard_tx, clipboard_rx) =
         mpsc::channel::<crate::net_transfer::clipboard_portal::ClipboardPayload>();
+    let shared_paths = Arc::new(Mutex::new(initial_paths.clone()));
     if !initial_paths.is_empty() {
         let _ = batch_tx.send(initial_paths);
     }
@@ -3088,6 +3161,26 @@ fn start_persistent_share_sender_inner(
                                 drop(proc);
                                 return;
                             }
+                            // Wait briefly for Cloudflare's public DNS record (`<slug>.trycloudflare.com`)
+                            // to propagate before exposing the QR/link so browsers do not cache NXDOMAIN.
+                            let dns_target = format!("{slug}.trycloudflare.com:443");
+                            let dns_deadline = Instant::now() + Duration::from_secs(12);
+                            while Instant::now() < dns_deadline {
+                                if cancel_browser.load(Ordering::SeqCst) {
+                                    drop(proc);
+                                    return;
+                                }
+                                if std::net::ToSocketAddrs::to_socket_addrs(&dns_target.as_str())
+                                    .is_ok_and(|mut it| it.next().is_some())
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(400));
+                            }
+                            if cancel_browser.load(Ordering::SeqCst) {
+                                drop(proc);
+                                return;
+                            }
                             if let Ok(mut slot) = browser_proc_bg.lock() {
                                 *slot = Some(proc);
                             }
@@ -3133,7 +3226,11 @@ fn start_persistent_share_sender_inner(
             let skip_cache_worker = Arc::clone(&skip_build_caches);
             let wave_max_worker = Arc::clone(&wave_max_files);
             let receive_dir_worker = Arc::clone(&receive_dir);
+            let shared_paths_worker = Arc::clone(&shared_paths);
+            let visitors = Arc::new(crate::net_transfer::http_fallback::ShareVisitorRegistry::default());
+            let visitors_worker = Arc::clone(&visitors);
             let mode_worker = local_transport_mode.clone();
+            let sha256_worker = lan_cfg.sha256_verify;
             std::thread::spawn(move || {
                 run_persistent_tcp_worker(
                     listener,
@@ -3153,6 +3250,9 @@ fn start_persistent_share_sender_inner(
                     on_status_bg,
                     receive_dir_worker,
                     mode_worker,
+                    sha256_worker,
+                    shared_paths_worker,
+                    visitors_worker,
                 );
             });
             Ok(WanShareSenderHandle {
@@ -3179,6 +3279,8 @@ fn start_persistent_share_sender_inner(
                 wave_max_files,
                 clipboard_tx,
                 receive_dir: Arc::clone(&receive_dir),
+                shared_paths,
+                visitors,
             })
         }
         ShareTransportMode::Udp => {
@@ -3269,6 +3371,8 @@ fn start_persistent_share_sender_inner(
                 wave_max_files,
                 clipboard_tx,
                 receive_dir: Arc::clone(&receive_dir),
+                shared_paths: Arc::new(Mutex::new(Vec::new())),
+                visitors: Arc::new(crate::net_transfer::http_fallback::ShareVisitorRegistry::default()),
             })
         }
     }
@@ -3470,6 +3574,9 @@ fn run_persistent_tcp_worker(
     on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync>,
     receive_dir: Arc<Mutex<PathBuf>>,
     local_mode: String,
+    sha256_verify: bool,
+    shared_paths: Arc<Mutex<Vec<PathBuf>>>,
+    visitors: Arc<crate::net_transfer::http_fallback::ShareVisitorRegistry>,
 ) {
     let _ = listener.set_nonblocking(true);
     // Shared queue for the next batch. The UI appends through `batch_rx`; the accept loop moves
@@ -3477,8 +3584,6 @@ fn run_persistent_tcp_worker(
     // queued while a batch is streaming therefore stays queued for the next session instead of
     // being lost with the finishing session's private channel.
     let pending_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    // Everything ever queued in this session, kept solely for the browser HTTP fallback index.
-    let shared_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let mut waiting_announced = false;
     // Stage-1 (180s unconnected) & Stage-2 (600s connected idle) two-stage auto-close watchdog.
     let watchdog = Arc::new(AutoCloseWatchdog::default());
@@ -3500,7 +3605,12 @@ fn run_persistent_tcp_worker(
     let active_v3_batch_tx: Arc<Mutex<Option<mpsc::Sender<Vec<PathBuf>>>>> =
         Arc::new(Mutex::new(None));
     let duplex_live = Arc::new(AtomicBool::new(false));
-    let local_duplex = local_mode == "duplex";
+    // Always negotiate Single Full-Duplex on encrypted WAN Share Code v3 sessions when both peers
+    // support it (transparently falls back to legacy 1-way only for older SuperCopy builds).
+    let local_duplex = true;
+    // Cap concurrent HTTP fallback worker threads to prevent unbounded thread spawning.
+    let active_http_workers = Arc::new(AtomicUsize::new(0));
+    const MAX_HTTP_FALLBACK_WORKERS: usize = 32;
 
     loop {
         let wd_status = watchdog.evaluate();
@@ -3532,7 +3642,11 @@ fn run_persistent_tcp_worker(
                     queue.extend(paths.clone());
                 }
                 if let Ok(mut all) = shared_paths.lock() {
-                    all.extend(paths);
+                    for p in paths {
+                        if !all.contains(&p) {
+                            all.push(p);
+                        }
+                    }
                 }
             }
         }
@@ -3565,8 +3679,13 @@ fn run_persistent_tcp_worker(
         }
         match listener.accept() {
             Ok((mut stream, peer)) => {
-                // Silent drop for banned IPs before reading or writing any bytes.
-                if ip_bans.is_banned(peer.ip()) {
+                // Silent drop for banned or host-blocked non-loopback IPs. Loopback sockets
+                // (Cloudflare Quick Tunnel / Bore relay) pass through so `http_fallback` can
+                // extract `CF-Connecting-IP` and return a clean 403 Forbidden HTML page.
+                let peer_ip_str = peer.ip().to_string();
+                if ip_bans.is_banned(peer.ip())
+                    || (!peer.ip().is_loopback() && visitors.is_blocked(&peer_ip_str))
+                {
                     drop(stream);
                     continue;
                 }
@@ -3578,7 +3697,30 @@ fn run_persistent_tcp_worker(
                     let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
                     let mut prefix = [0u8; 4];
-                    let n = stream.peek(&mut prefix).unwrap_or(0);
+                    // Retry briefly if a proxy (e.g. cloudflared) delivers the first TCP segment
+                    // with fewer than 4 bytes so HTTP/1.1 browser requests never get dropped.
+                    let mut n = 0usize;
+                    let peek_deadline = Instant::now() + Duration::from_millis(600);
+                    while Instant::now() < peek_deadline {
+                        match stream.peek(&mut prefix) {
+                            Ok(got) if got >= 4 => {
+                                n = 4;
+                                break;
+                            }
+                            Ok(0) => break,
+                            Ok(got) => {
+                                n = got;
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     if n == 4
                         && crate::net_transfer::http_fallback::is_http_request_prefix(&prefix)
                     {
@@ -3590,16 +3732,34 @@ fn run_persistent_tcp_worker(
                             .ok()
                             .map(|(pairs, _)| pairs)
                             .unwrap_or_default();
+                        let visitors_bg = Arc::clone(&visitors);
+                        let ip_bg = peer_ip_str.clone();
+                        let cancel_http = Arc::clone(&cancel);
+                        let workers_bg = Arc::clone(&active_http_workers);
+                        if workers_bg.fetch_add(1, Ordering::SeqCst) >= MAX_HTTP_FALLBACK_WORKERS {
+                            workers_bg.fetch_sub(1, Ordering::SeqCst);
+                            drop(stream);
+                            continue;
+                        }
                         let _ = std::thread::spawn(move || {
-                            let _ = crate::net_transfer::http_fallback::serve_http_fallback_request(
+                            let _ = crate::net_transfer::http_fallback::serve_http_fallback_request_full(
                                 &mut stream,
                                 &shared_files,
+                                Some(&ip_bg),
+                                Some(&visitors_bg),
+                                Some(&cancel_http),
                             );
                             let _ = stream.shutdown(Shutdown::Both);
+                            workers_bg.fetch_sub(1, Ordering::SeqCst);
                         });
                         continue;
                     }
                     if n == 4 && &prefix == crate::net_transfer::v3_session::DATA_STREAM_MAGIC {
+                        visitors.record(
+                            &peer_ip_str,
+                            "",
+                            crate::net_transfer::http_fallback::ShareVisitorState::P2pPeer,
+                        );
                         let tx_opt = active_v3_data_tx.lock().ok().and_then(|s| s.clone());
                         if let Some(data_tx) = tx_opt {
                             let bans_bg = Arc::clone(&ip_bans);
@@ -3716,6 +3876,7 @@ fn run_persistent_tcp_worker(
                                         &data_rx,
                                         sclip_rx,
                                         true,
+                                        sha256_verify,
                                         &mode_s,
                                         recv_dir,
                                         dbatch_rx,
@@ -3773,6 +3934,7 @@ fn run_persistent_tcp_worker(
                     &cloudflare_proc,
                     &watchdog,
                     &ip_bans,
+                    &visitors,
                 );
             }
             Err(e)
@@ -3812,6 +3974,7 @@ fn serve_persistent_tcp_peer(
     cloudflare_proc: &Arc<Mutex<Option<crate::net_transfer::tunnel::CloudflaredProcess>>>,
     watchdog: &AutoCloseWatchdog,
     ip_bans: &IpBanTracker,
+    visitors: &crate::net_transfer::http_fallback::ShareVisitorRegistry,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(DEFAULT_SERVER_HANDSHAKE_TIMEOUT));
@@ -3831,9 +3994,12 @@ fn serve_persistent_tcp_peer(
             .ok()
             .map(|(pairs, _)| pairs)
             .unwrap_or_default();
-        let _ = crate::net_transfer::http_fallback::serve_http_fallback_request(
+        let peer_ip_s = peer_ip.to_string();
+        let _ = crate::net_transfer::http_fallback::serve_http_fallback_request_with_registry(
             stream,
             &shared_files,
+            Some(&peer_ip_s),
+            Some(visitors),
         );
         let _ = stream.shutdown(Shutdown::Both);
         return;
@@ -3856,6 +4022,11 @@ fn serve_persistent_tcp_peer(
         return;
     }
     ip_bans.record_success(peer_ip);
+    visitors.record(
+        &peer_ip.to_string(),
+        "",
+        crate::net_transfer::http_fallback::ShareVisitorState::P2pPeer,
+    );
     let mut reject = |reason: &str| {
         let rejected = ShareHandshakePayload {
             session_id,
@@ -4381,6 +4552,7 @@ fn receive_tcp_attempt_duplex(
     dest_dir: &Path,
     cancel: &Arc<AtomicBool>,
     parallel_streams: usize,
+    sha256_verify: bool,
     local_mode: &str,
     shared_batch: Option<&Arc<Mutex<mpsc::Receiver<Vec<PathBuf>>>>>,
     shared_clip: Option<
@@ -4412,6 +4584,7 @@ fn receive_tcp_attempt_duplex(
         parallel_streams,
         dest_dir,
         true,
+        sha256_verify,
         local_mode,
         cancel,
         DEFAULT_PERSISTENT_IDLE_HOLD,
@@ -4438,9 +4611,6 @@ pub fn receive_via_share_code_persistent_full(
     on_status: impl Fn(ShareCodeEvent) + Send + Sync + 'static,
 ) -> Result<(), String> {
     let on_status: Arc<dyn Fn(ShareCodeEvent) + Send + Sync> = Arc::new(on_status);
-    let duplex_local = lan_cfg.transport_mode == "duplex";
-    let shared_batch = outbound_batch_rx.map(|rx| Arc::new(Mutex::new(rx)));
-    let shared_clip = outbound_clipboard_rx.map(|rx| Arc::new(Mutex::new(rx)));
     let payload = match decode_share_code(share_code) {
         Ok(payload) => payload,
         Err(e) => {
@@ -4451,7 +4621,19 @@ pub fn receive_via_share_code_persistent_full(
             return Err(e);
         }
     };
-    if payload.endpoints.is_empty() {
+    // Always negotiate full-duplex on encrypted v3 WAN Share Code sessions regardless of the
+    // local LAN TCP/UDP dropdown; drop `outbound_batch_rx` immediately on non-v3/UDP codes so the
+    // UI never silently queues files into an unread channel.
+    let duplex_local = payload.session_secret.is_some()
+        && !matches!(payload.mode, ShareTransportMode::Udp);
+    let shared_batch = if duplex_local {
+        outbound_batch_rx.map(|rx| Arc::new(Mutex::new(rx)))
+    } else {
+        drop(outbound_batch_rx);
+        None
+    };
+    let shared_clip = outbound_clipboard_rx.map(|rx| Arc::new(Mutex::new(rx)));
+    if payload.endpoints.is_empty() && payload.tunnel_slug.is_none() {
         let message = "Share code contains no endpoint".to_string();
         on_status(ShareCodeEvent::Failed {
             kind: ShareFailureKind::NoEndpoints,
@@ -4471,6 +4653,7 @@ pub fn receive_via_share_code_persistent_full(
                 dest_dir,
                 &cancel,
                 streams,
+                lan_cfg.sha256_verify,
                 &lan_cfg.transport_mode,
                 shared_batch.as_ref(),
                 shared_clip.as_ref(),
@@ -4502,6 +4685,14 @@ pub fn receive_via_share_code_persistent_full(
         let result = match payload.mode {
             ShareTransportMode::Tcp => tcp_attempt(&payload, attempt),
             ShareTransportMode::CloudflareTcp => {
+                if crate::net_transfer::tunnel::find_cloudflared_binary().is_none() {
+                    let detail = "cloudflared.exe not found on this PC (required for Cloudflare Tunnel share codes)".to_owned();
+                    on_status(ShareCodeEvent::Failed {
+                        kind: ShareFailureKind::CloudflaredMissing,
+                        detail: detail.clone(),
+                    });
+                    return Err(detail);
+                }
                 if let Some(ref slug) = payload.tunnel_slug {
                     match crate::net_transfer::tunnel::start_cloudflare_receiver_bridge(slug) {
                         Ok((_bridge_guard, local_ep)) => {
@@ -4735,5 +4926,140 @@ mod tunnel_code_tests {
 
         // 6. Nothing reachable -> no QR at all (honest UI).
         assert!(choose_browser_url(None, None, None, 53315, false, false, None, 53315, &[]).is_none());
+    }
+
+    #[test]
+    fn wan_share_code_v3_duplex_send_back_reuses_single_stream() {
+        let base = std::env::temp_dir().join(format!(
+            "supercopy_wan_duplex_sendback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_src_dir = base.join("host_src");
+        let host_recv_dir = base.join("host_recv");
+        let peer_src_dir = base.join("peer_src");
+        let peer_recv_dir = base.join("peer_recv");
+        for d in [&host_src_dir, &host_recv_dir, &peer_src_dir, &peer_recv_dir] {
+            std::fs::create_dir_all(d).expect("create temp dirs");
+        }
+
+        let file_a = host_src_dir.join("from_host.bin");
+        let payload_a: Vec<u8> = (0..16_384).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        std::fs::write(&file_a, &payload_a).expect("write file_a");
+
+        let file_b = peer_src_dir.join("sent_back_from_peer.bin");
+        let payload_b: Vec<u8> = (0..24_576).map(|i| ((i * 17 + 9) & 0xFF) as u8).collect();
+        std::fs::write(&file_b, &payload_b).expect("write file_b");
+
+        let host_duplex_seen = Arc::new(AtomicBool::new(false));
+        let host_recv_done = Arc::new(AtomicBool::new(false));
+        let host_duplex_bg = Arc::clone(&host_duplex_seen);
+        let host_recv_bg = Arc::clone(&host_recv_done);
+
+        // Deliberately configure host with "tcp" to prove WAN v3 ALWAYS negotiates full-duplex!
+        let mut host_cfg = LanTransferConfig::from_settings(&crate::platform::settings::Settings::defaults());
+        host_cfg.transport_mode = "tcp".to_string();
+
+        let host = start_persistent_share_sender_inner(
+            PersistentSenderOptions {
+                mode: ShareTransportMode::Tcp,
+                advertise_ips: vec![Ipv4Addr::LOCALHOST],
+                use_firewall_port_range: false,
+                enable_nat: false,
+                fixed_port: None,
+            },
+            None,
+            vec![file_a.clone()],
+            host_cfg,
+            true,
+            Arc::new(move |ev| match ev {
+                ShareCodeEvent::SenderPeerConnected { peer_mode, .. } => {
+                    if peer_mode == "duplex" {
+                        host_duplex_bg.store(true, Ordering::SeqCst);
+                    }
+                }
+                ShareCodeEvent::BatchDone { bytes } if bytes > 0 => {
+                    host_recv_bg.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }),
+        )
+        .expect("start host share sender");
+        host.set_receive_dir(host_recv_dir.clone());
+        let code = host.share_code();
+
+        let peer_duplex_seen = Arc::new(AtomicBool::new(false));
+        let peer_recv_done = Arc::new(AtomicBool::new(false));
+        let peer_sendback_done = Arc::new(AtomicBool::new(false));
+        let peer_duplex_bg = Arc::clone(&peer_duplex_seen);
+        let peer_recv_bg = Arc::clone(&peer_recv_done);
+        let peer_sb_bg = Arc::clone(&peer_sendback_done);
+
+        let (peer_out_tx, peer_out_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let peer_cancel = Arc::new(AtomicBool::new(false));
+        let peer_cancel_bg = Arc::clone(&peer_cancel);
+        let peer_recv_dir_bg = peer_recv_dir.clone();
+        // Deliberately configure peer with legacy "auto" to prove WAN v3 ALWAYS negotiates duplex!
+        let mut peer_cfg = LanTransferConfig::from_settings(&crate::platform::settings::Settings::defaults());
+        peer_cfg.transport_mode = "auto".to_string();
+
+        let peer_thread = std::thread::spawn(move || {
+            let _ = receive_via_share_code_persistent_full(
+                &code,
+                &peer_recv_dir_bg,
+                peer_cfg,
+                peer_cancel_bg,
+                None,
+                Some(peer_out_rx),
+                move |ev| match ev {
+                    ShareCodeEvent::ConnectedWaitingForFiles { active_mode, .. } => {
+                        if active_mode == "duplex" {
+                            peer_duplex_bg.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    ShareCodeEvent::BatchDone { bytes } if bytes > 0 => {
+                        peer_recv_bg.store(true, Ordering::SeqCst);
+                    }
+                    ShareCodeEvent::SenderBatchDone { bytes } if bytes > 0 => {
+                        peer_sb_bg.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                },
+            );
+        });
+
+        // 1. Wait for Host -> Peer delivery over the negotiated duplex stream
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !peer_recv_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(peer_duplex_seen.load(Ordering::Acquire), "Peer did not negotiate WAN v3 duplex");
+        assert!(host_duplex_seen.load(Ordering::Acquire), "Host did not negotiate WAN v3 duplex");
+        assert!(peer_recv_done.load(Ordering::Acquire), "Peer did not receive Host batch");
+        assert_eq!(
+            std::fs::read(peer_recv_dir.join("from_host.bin")).expect("read received file_a"),
+            payload_a
+        );
+
+        // 2. Peer sends File B BACK to Host on the EXACT SAME live socket (no new share code!)
+        peer_out_tx.send(vec![file_b.clone()]).expect("enqueue send-back batch");
+        let sb_deadline = Instant::now() + Duration::from_secs(12);
+        while (!host_recv_done.load(Ordering::Acquire) || !peer_sendback_done.load(Ordering::Acquire))
+            && Instant::now() < sb_deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(peer_sendback_done.load(Ordering::Acquire), "Peer send-back did not finish");
+        assert!(host_recv_done.load(Ordering::Acquire), "Host did not receive send-back file");
+        assert_eq!(
+            std::fs::read(host_recv_dir.join("sent_back_from_peer.bin"))
+                .expect("read host received send-back file_b"),
+            payload_b
+        );
+
+        peer_cancel.store(true, Ordering::SeqCst);
+        host.stop();
+        let _ = peer_thread.join();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

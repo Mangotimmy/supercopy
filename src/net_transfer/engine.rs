@@ -90,6 +90,8 @@ pub struct TransferSummary {
 /// Events emitted by [`LanTransferService`] to the UI thread via `mpsc` + `PostMessageW`.
 #[derive(Debug, Clone)]
 pub enum LanEvent {
+    Direct(u32, crate::p2p::State),
+    DuplexProgress(crate::net_transfer::duplex_session::DuplexProgress),
     NetworkStatus {
         local_ips: Vec<Ipv4Addr>,
         active_port: u16,
@@ -145,6 +147,14 @@ pub enum LanEvent {
         sha256_verified: bool,
         message: String,
     },
+    /// Emitted whenever a single file finishes receiving into `receive_dir` over LAN P2P.
+    FileReceived {
+        relative_path: String,
+    },
+    /// Live preview of files the connected LAN duplex peer has staged in its send queue.
+    PeerStagedFiles {
+        files: Vec<crate::net_transfer::duplex_session::StagedFileEntry>,
+    },
     /// Authoritative completion with counts/duration/average speed, emitted after the final
     /// acknowledgement (or a terminal failure). The UI uses this for the Completed card.
     TransferCompleted {
@@ -171,6 +181,10 @@ pub enum LanEvent {
     DuplexSessionDisconnected {
         reason: String,
     },
+    /// Reports the actual transport mode active on a connected LAN transfer (`"duplex"`, `"udp"`, `"tcp"`).
+    SessionModeActive {
+        mode: String,
+    },
 }
 
 /// Direction of a share-code session reported through [`LanEvent::ShareCodeEvent`].
@@ -191,6 +205,10 @@ pub struct UiEventSink {
 }
 
 impl UiEventSink {
+    pub(crate) fn direct(&self, id: u32, state: crate::p2p::State) {
+        send_ui_event(&self.tx, self.hwnd_raw, self.msg, LanEvent::Direct(id, state));
+    }
+
     /// Posts one share-code event and wakes the window so the status line repaints.
     pub fn share_code_event(
         &self,
@@ -299,24 +317,13 @@ pub fn finalize_scpart_file_with_backoff(
 ) -> Result<(), String> {
     // Extended backoff (~2.9s total) to tolerate Windows Defender real-time scanning on .exe/.dll/.bin/.rar
     const BACKOFF_MS: [u64; 8] = [25, 50, 100, 200, 350, 500, 750, 1000];
-    if final_path.exists() {
-        if let Ok(meta) = fs::metadata(final_path) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(final_path, perms);
-            }
-        }
-        let _ = fs::remove_file(final_path);
-    }
+    // Same-directory rename replaces atomically on Windows. A failed commit must
+    // leave the previous destination and the resumable sibling intact.
     let mut last_err = String::new();
     let mut renamed = false;
     for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
         if attempt > 0 {
             thread::sleep(Duration::from_millis(delay_ms));
-            if final_path.exists() {
-                let _ = fs::remove_file(final_path);
-            }
         }
         match fs::rename(scpart_path, final_path) {
             Ok(()) => {
@@ -329,12 +336,7 @@ pub fn finalize_scpart_file_with_backoff(
         }
     }
     if !renamed {
-        // Fallback: copy + remove when rename is transiently blocked by AV/filter driver
-        if fs::copy(scpart_path, final_path).is_ok() {
-            let _ = fs::remove_file(scpart_path);
-        } else {
-            return Err(last_err);
-        }
+        return Err(last_err);
     }
 
     if last_write_time_100ns > 0 {
@@ -560,6 +562,7 @@ struct ActiveIncomingSession {
 /// Background P2P LAN service managing UDP discovery, dynamic TCP listener, and outgoing transfers.
 pub struct LanTransferService {
     stop: Arc<AtomicBool>,
+    refresh_discovery: Arc<AtomicBool>,
     notify_hwnd_raw: isize,
     notify_msg: u32,
     tx: mpsc::Sender<LanEvent>,
@@ -611,6 +614,7 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let refresh_discovery = Arc::new(AtomicBool::new(false));
         let local_ips = Arc::new(Mutex::new(Vec::new()));
         let receive_dir = Arc::new(Mutex::new(default_lan_receive_dir()));
         let config = Arc::new(Mutex::new(initial_cfg.clone()));
@@ -651,6 +655,7 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
                 );
                 return Self {
                     stop,
+                    refresh_discovery,
                     notify_hwnd_raw,
                     notify_msg,
                     tx,
@@ -704,6 +709,7 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
         // 2. UDP Multicast Discovery Beacon & Listener thread
         {
             let stop_udp = Arc::clone(&stop);
+            let refresh_udp = Arc::clone(&refresh_discovery);
             let tx_udp = tx.clone();
             let ips_udp = Arc::clone(&local_ips);
             let cfg_udp = Arc::clone(&config);
@@ -728,7 +734,8 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
                             )
                         })
                         .unwrap_or_else(|_| (true, 2, "auto".to_string(), true));
-                    if last_beacon.elapsed() >= Duration::from_secs(beacon_sec) {
+                    let refresh = refresh_udp.swap(false, Ordering::AcqRel);
+                    if refresh || last_beacon.elapsed() >= Duration::from_secs(beacon_sec) {
                         last_beacon = Instant::now();
                         let hostname = local_hostname();
                         let fresh_ifaces = Self::lan_candidate_interfaces(filter_virtual);
@@ -880,6 +887,7 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
 
         Self {
             stop,
+            refresh_discovery,
             notify_hwnd_raw,
             notify_msg,
             tx,
@@ -954,7 +962,12 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
 
     /// Re-enumerates local IPv4 addresses and firewall status on a background thread and notifies
     /// the UI so clicking "Refresh IP" never blocks `WndProc`.
+    pub fn refresh_peers(&self) {
+        self.refresh_discovery.store(true, Ordering::Release);
+    }
+
     pub fn refresh_network(&self) {
+        self.refresh_peers();
         let tx = self.tx.clone();
         let ips_arc = Arc::clone(&self.local_ips);
         let hwnd_raw = self.notify_hwnd_raw;
@@ -1018,6 +1031,14 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when a persistent LAN Single Full-Duplex stream is connected for `peer_ip`.
+    pub fn has_active_duplex_session_for(&self, peer_ip: Ipv4Addr) -> bool {
+        self.active_duplex_sessions
+            .lock()
+            .map(|g| g.contains_key(&peer_ip))
+            .unwrap_or(false)
+    }
+
     /// Pushes a batch of paths into the live LAN Single Full-Duplex stream for `peer_ip`.
     pub fn enqueue_duplex_batch_for(&self, peer_ip: Ipv4Addr, paths: Vec<PathBuf>) -> Result<(), String> {
         let tx = self
@@ -1056,10 +1077,9 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
     pub fn send_files_to_peer(&self, target: SocketAddrV4, paths: Vec<PathBuf>) -> u64 {
         let transfer_id = next_transfer_id();
         let cfg = self.config();
-        // Only reuse a live duplex session if it belongs to this exact target peer IPv4!
-        if cfg.transport_mode == "duplex"
-            && self.enqueue_duplex_batch_for(*target.ip(), paths.clone()).is_ok()
-        {
+        // Always reuse a live full-duplex stream for this exact target peer IPv4 (including
+        // inbound duplex streams opened by the remote peer, regardless of local mode dropdown).
+        if self.enqueue_duplex_batch_for(*target.ip(), paths.clone()).is_ok() {
             return transfer_id;
         }
 
@@ -1083,7 +1103,7 @@ fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
             } else {
                 None
             };
-            if cfg.transport_mode == "duplex" {
+            if matches!(cfg.transport_mode.as_str(), "duplex" | "auto") {
                 match try_open_lan_duplex_session(
                     target,
                     paths.clone(),
@@ -1222,6 +1242,10 @@ fn send_ui_event(
                 &format!("Transfer #{transfer_id} ({direction:?}) completed: {summary:?}"),
             );
         }
+        LanEvent::ShareCodeEvent {
+            event: crate::net_transfer::share_code::ShareCodeEvent::DuplexProgress(_)
+                | crate::net_transfer::share_code::ShareCodeEvent::FileDone { .. }, ..
+        } => {}
         LanEvent::ShareCodeEvent { role, event } => {
             crate::platform::console::log_event(
                 "SHARE",
@@ -1425,6 +1449,19 @@ fn handle_incoming_tcp_stream(
                 return;
             }
 
+            let incoming_mode = if offer.transport_mode.eq_ignore_ascii_case("udp") {
+                "udp"
+            } else {
+                "tcp"
+            };
+            send_ui_event(
+                &tx,
+                notify_hwnd_raw,
+                notify_msg,
+                LanEvent::SessionModeActive {
+                    mode: incoming_mode.to_string(),
+                },
+            );
             send_ui_event(
                 &tx,
                 notify_hwnd_raw,
@@ -1461,11 +1498,13 @@ fn handle_incoming_tcp_stream(
                     // Keep the sender's control connection alive and confirm only after every
                     // worker has finalized its files. The sender waits on this connection.
                     let ack_session = Arc::clone(&session);
+                    let ack_stop = Arc::clone(&stop);
+                    let ack_sessions = Arc::clone(&active_sessions);
+                    let ack_tok = offer.session_token.clone();
                     let mut ack_stream = stream;
                     let _ = thread::spawn(move || {
-                        let deadline = Instant::now() + Duration::from_secs(300);
                         while !ack_session.finished.load(Ordering::Acquire)
-                            && Instant::now() < deadline
+                            && !ack_stop.load(Ordering::Relaxed)
                         {
                             thread::sleep(Duration::from_millis(20));
                         }
@@ -1476,6 +1515,9 @@ fn handle_incoming_tcp_stream(
                             let ack = PacketHeader::new(MsgType::TransferCompleteAck, 0, 0);
                             let _ = ack.write_to(&mut ack_stream);
                             let _ = ack_stream.flush();
+                        }
+                        if let Ok(mut map) = ack_sessions.lock() {
+                            map.remove(&ack_tok);
                         }
                     });
 
@@ -1626,7 +1668,7 @@ fn try_open_lan_duplex_session(
     >,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(target), Duration::from_secs(3))
+    let mut stream = crate::net_transfer::duplex_session::connect_on_interface(target, None, Duration::from_secs(3))
         .map_err(|e| {
             format!("無法連線至 {target}：請確認對方已啟動 SuperCopy 並已放行防火牆 ({e})")
         })?;
@@ -1838,6 +1880,9 @@ fn run_lan_duplex_session(
 
     let tx_ev = tx.clone();
     let event_cb: Arc<dyn Fn(DuplexEvent) + Send + Sync> = Arc::new(move |ev: DuplexEvent| match ev {
+        DuplexEvent::DuplexProgress(snapshot) => {
+            send_ui_event(&tx_ev, notify_hwnd_raw, notify_msg, LanEvent::DuplexProgress(snapshot));
+        }
         DuplexEvent::BatchStarted {
             title,
             total_bytes,
@@ -1877,9 +1922,7 @@ fn run_lan_duplex_session(
             );
         }
         DuplexEvent::BatchDone {
-            sending,
-            bytes,
-            first_item,
+            sending, bytes, first_item, files, elapsed_ms, all_verified,
         } => {
             let tid = next_transfer_id();
             let dir = if sending {
@@ -1896,13 +1939,13 @@ fn run_lan_duplex_session(
                     direction: dir,
                     summary: TransferSummary {
                         success: true,
-                        files_total: 1,
-                        files_ok: 1,
+                        files_total: files,
+                        files_ok: files,
                         files_failed: 0,
                         bytes,
-                        duration_ms: 1,
-                        avg_bps: bytes as f64,
-                        sha256_verified: sha256_verify,
+                        duration_ms: elapsed_ms,
+                        avg_bps: bytes as f64 * 1000.0 / elapsed_ms.max(1) as f64,
+                        sha256_verified: all_verified,
                     },
                 },
             );
@@ -1913,7 +1956,7 @@ fn run_lan_duplex_session(
                 LanEvent::TransferFinished {
                     transfer_id: tid,
                     success: true,
-                    sha256_verified: sha256_verify,
+                    sha256_verified: all_verified,
                     message: if first_item.is_empty() {
                         format!("{} B", bytes)
                     } else {
@@ -1936,8 +1979,27 @@ fn run_lan_duplex_session(
                 },
             );
         }
-        DuplexEvent::FileDone { .. }
-        | DuplexEvent::ClipboardReceived { .. }
+        DuplexEvent::FileDone { sending, name, .. } => {
+            if !sending && !name.is_empty() {
+                send_ui_event(
+                    &tx_ev,
+                    notify_hwnd_raw,
+                    notify_msg,
+                    LanEvent::FileReceived {
+                        relative_path: name,
+                    },
+                );
+            }
+        }
+        DuplexEvent::PeerStagedFiles { files } => {
+            send_ui_event(
+                &tx_ev,
+                notify_hwnd_raw,
+                notify_msg,
+                LanEvent::PeerStagedFiles { files },
+            );
+        }
+        DuplexEvent::ClipboardReceived { .. }
         | DuplexEvent::ClipboardSent { .. }
         | DuplexEvent::Disconnected { .. } => {}
     });
@@ -2016,15 +2078,27 @@ fn receive_worker_loop(
                 let Some(entry) = session.files_by_id.get(&hdr.file_id).cloned() else {
                     break;
                 };
-                let Ok(rel) = sanitize_relative_path(&entry.relative_path) else {
+                if start_offset > entry.size {
+                    break;
+                }
+                let Ok(final_path) =
+                    crate::net_transfer::protocol::resolve_safe_destination_path(
+                        &session.dest_dir,
+                        &entry.relative_path,
+                    )
+                else {
                     break;
                 };
-                let final_path = session.dest_dir.join(&rel);
                 if let Some(parent) = final_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let scpart_path =
-                    session.dest_dir.join(format!("{}.scpart", rel.display()));
+                let scpart_path = PathBuf::from(format!("{}.scpart", final_path.display()));
+                if start_offset > 0 {
+                    let existing_len = fs::metadata(&scpart_path).map(|m| m.len()).unwrap_or(0);
+                    if start_offset > existing_len {
+                        break;
+                    }
+                }
 
                 let Ok(mut hasher) = CngSha256::new() else {
                     break;
@@ -2398,7 +2472,20 @@ fn run_outgoing_transfer(
         }
     }
 
-    // Peer accepted (manually or via Trusted auto-accept): replace the Waiting-for-PIN banner.
+    // Peer accepted (manually or via Trusted auto-accept): report actual transport mode & replace banner.
+    let initial_mode = if cfg.transport_mode.eq_ignore_ascii_case("udp") {
+        "udp"
+    } else {
+        "tcp"
+    };
+    send_ui_event(
+        tx,
+        notify_hwnd_raw,
+        notify_msg,
+        LanEvent::SessionModeActive {
+            mode: initial_mode.to_string(),
+        },
+    );
     send_ui_event(
         tx,
         notify_hwnd_raw,
@@ -2654,6 +2741,7 @@ fn send_single_file_over_stream(
                                 {
                                     let fname = format!("{} [RUDP]", entry.relative_path);
                                     let mut last_rudp_emit = Instant::now() - Duration::from_millis(100);
+                                    let mut rudp_bytes_added = 0u64;
                                     if send_reader_over_rudp(
                                         &udp_sock,
                                         udp_target,
@@ -2664,6 +2752,7 @@ fn send_single_file_over_stream(
                                         cfg,
                                         stop,
                                         |chunk_len| {
+                                            rudp_bytes_added += chunk_len;
                                             let done = bytes_sent
                                                 .fetch_add(chunk_len, Ordering::Relaxed)
                                                 + chunk_len;
@@ -2698,6 +2787,28 @@ fn send_single_file_over_stream(
                                     {
                                         sent_via_udp = true;
                                         remaining = 0;
+                                    } else {
+                                        // RUDP aborted mid-file: rewind reader, rebuild SHA-256 over
+                                        // 0..start_offset, and roll back progress so TCP fallback
+                                        // streams the exact bytes from start_offset cleanly.
+                                        if rudp_bytes_added > 0 {
+                                            bytes_sent.fetch_sub(rudp_bytes_added, Ordering::Relaxed);
+                                        }
+                                        file = crate::net_transfer::mmap_cache::OutgoingFileReader::open(
+                                            full_path,
+                                            entry.size,
+                                        )?;
+                                        hasher = CngSha256::new()?;
+                                        if start_offset > 0 {
+                                            let mut rem = start_offset;
+                                            while rem > 0 {
+                                                let n = (rem.min(STREAM_CHUNK_SIZE as u64)) as usize;
+                                                file.read_exact(&mut buf[..n])
+                                                    .map_err(|e| format!("讀取續傳前綴失敗: {e}"))?;
+                                                hasher.update(&buf[..n])?;
+                                                rem -= n as u64;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2709,6 +2820,16 @@ fn send_single_file_over_stream(
 
         if !sent_via_udp && !cfg.udp_fallback_tcp && cfg.transport_mode == "udp" {
             return Err("UDP (RUDP) 通道無法連通，且已停用自動降級回 TCP".to_string());
+        }
+        if !sent_via_udp {
+            send_ui_event(
+                tx,
+                notify_hwnd_raw,
+                notify_msg,
+                LanEvent::SessionModeActive {
+                    mode: "tcp".to_string(),
+                },
+            );
         }
     }
 

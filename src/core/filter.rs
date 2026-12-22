@@ -170,9 +170,9 @@ impl FileFilter {
             }
         }
 
-        // Check file exclusions
+        // Check file exclusions (supports glob, `re:<regex>`, `cat:<category>`)
         for pattern in &self.exclude_files {
-            if wildcard_match(pattern, &filename) {
+            if pattern_matches_filename(pattern, &filename) {
                 return false;
             }
         }
@@ -183,7 +183,7 @@ impl FileFilter {
         }
 
         for pattern in &self.include_files {
-            if wildcard_match(pattern, &filename) {
+            if pattern_matches_filename(pattern, &filename) {
                 return true;
             }
         }
@@ -192,7 +192,45 @@ impl FileFilter {
     }
 }
 
-/// Splits semicolon/comma-delimited pattern strings into clean non-empty items.
+/// Matches a single filename against either a glob wildcard, a `re:<pattern>` regex, or a
+/// `cat:<images|videos|audio|documents|archives|code>` category via [`crate::core::smart_filter`].
+fn pattern_matches_filename(pattern: &str, filename: &str) -> bool {
+    let trimmed = pattern.trim();
+    if let Some(re_pat) = trimmed
+        .strip_prefix("re:")
+        .or_else(|| trimmed.strip_prefix("RE:"))
+    {
+        if let Ok(re) = crate::core::smart_filter::SimpleRegex::compile(re_pat, true) {
+            return re.is_match(filename);
+        }
+        return false;
+    }
+    if let Some(cat_name) = trimmed
+        .strip_prefix("cat:")
+        .or_else(|| trimmed.strip_prefix("CAT:"))
+    {
+        let cat = match cat_name.trim().to_ascii_lowercase().as_str() {
+            "image" | "images" => Some(crate::core::smart_filter::FileCategory::Images),
+            "video" | "videos" => Some(crate::core::smart_filter::FileCategory::Videos),
+            "audio" | "music" => Some(crate::core::smart_filter::FileCategory::Audio),
+            "doc" | "docs" | "document" | "documents" => {
+                Some(crate::core::smart_filter::FileCategory::Documents)
+            }
+            "archive" | "archives" => Some(crate::core::smart_filter::FileCategory::Archives),
+            "code" | "src" | "source" => Some(crate::core::smart_filter::FileCategory::Code),
+            _ => None,
+        };
+        if let Some(c) = cat {
+            let ext = std::path::Path::new(filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            return c.matches_extension(ext);
+        }
+        return false;
+    }
+    wildcard_match(trimmed, filename)
+}
 fn parse_patterns(input: &str) -> Vec<String> {
     input
         .split(&[';', ','][..])
@@ -446,5 +484,31 @@ mod tests {
             verified: false,
         };
         assert!(!filter.should_include(&big));
+    }
+
+    #[test]
+    fn test_file_filter_supports_regex_and_category_patterns() {
+        let mut filter = FileFilter::default();
+        filter.include_files = parse_patterns("re:^report_\\d{4}\\.pdf$;cat:images");
+        filter.exclude_files = parse_patterns("re:_draft\\.pdf$");
+
+        let make_item = |name: &str| JobItem {
+            id: 1,
+            source: format!("C:\\test\\{name}"),
+            destination: format!("D:\\out\\{name}"),
+            size: 128,
+            kind: JobKind::Copy,
+            state: ItemState::Queued,
+            bytes_transferred: 0,
+            error_code: 0,
+            error_message: String::new(),
+            is_directory: false,
+            verified: false,
+        };
+
+        assert!(filter.should_include(&make_item("report_2026.pdf")));
+        assert!(filter.should_include(&make_item("photo.PNG")));
+        assert!(!filter.should_include(&make_item("report_2026_draft.pdf")));
+        assert!(!filter.should_include(&make_item("notes.txt")));
     }
 }

@@ -293,7 +293,7 @@ pub fn rename_local_entry(old_path: &str, new_name: &str) -> Result<String, Stri
     Ok(new_path)
 }
 
-/// Deletes a local file or directory (recursively for directories).
+/// Deletes a local file or directory permanently (recursively for directories).
 pub fn delete_local_entry(path: &str, is_dir: bool) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || parent_dir(trimmed).is_none() {
@@ -307,6 +307,59 @@ pub fn delete_local_entry(path: &str, is_dir: bool) -> Result<(), String> {
         std::fs::remove_file(trimmed)
             .map_err(|e| format!("Failed to delete file '{}': {}", trimmed, e))
     }
+}
+
+/// Moves a local file or directory to the Windows Recycle Bin (`SHFileOperationW` with
+/// `FOF_ALLOWUNDO`). Compatible with Windows 7 SP1 through Windows 11.
+///
+/// Refuses root paths and UNC network shares (which Windows Recycle Bin cannot recover).
+pub fn recycle_local_entry(path: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    let clean = crate::core::path_utils::strip_extended_prefix(path.trim()).replace('/', "\\");
+    let trimmed = clean.trim_end_matches('\\');
+    if trimmed.is_empty() || parent_dir(trimmed).is_none() {
+        return Err("Root paths cannot be moved to the Recycle Bin.".to_string());
+    }
+    if trimmed.starts_with("\\\\") {
+        return Err(
+            "Network/UNC paths do not support the Windows Recycle Bin; uncheck Recycle Bin for permanent deletion."
+                .to_string(),
+        );
+    }
+
+    // SHFileOperationW requires a double-NUL-terminated UTF-16 path list.
+    let mut wide: Vec<u16> = trimmed.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: windows::Win32::Foundation::HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR::from_raw(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: windows::Win32::Foundation::BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    // SAFETY: `wide` is valid and double-NUL terminated for the full duration of SHFileOperationW.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(format!(
+            "Failed to move '{}' to Recycle Bin (shell error 0x{:X})",
+            trimmed, rc
+        ));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err(format!("Recycle Bin operation aborted for '{}'", trimmed));
+    }
+    Ok(())
 }
 
 /// Splits `current_path` into clickable `(display_label, navigation_path)` breadcrumb segments.
@@ -543,5 +596,14 @@ mod tests {
         assert!(hidden.is_hidden);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recycle_local_entry_rejects_drive_roots_and_unc_paths() {
+        assert!(recycle_local_entry("C:\\").is_err());
+        assert!(recycle_local_entry("D:/").is_err());
+        assert!(recycle_local_entry("").is_err());
+        let unc_err = recycle_local_entry("\\\\server\\share\\file.txt").unwrap_err();
+        assert!(unc_err.to_ascii_lowercase().contains("unc") || unc_err.to_ascii_lowercase().contains("network"));
     }
 }

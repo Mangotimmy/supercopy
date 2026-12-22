@@ -730,7 +730,8 @@ pub unsafe fn d2d_draw_text_family(
         }
         let mut family: Vec<u16> = family_key.encode_utf16().collect();
         family.push(0);
-        let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
+        let bcp = crate::ui::theme::bcp47_locale_for_language(crate::ui::i18n::current_language());
+        let locale: Vec<u16> = bcp.encode_utf16().chain(std::iter::once(0)).collect();
         let weight = if bold {
             DWRITE_FONT_WEIGHT_SEMI_BOLD
         } else {
@@ -788,7 +789,17 @@ pub unsafe fn d2d_draw_text(
     center: bool,
     color: COLORREF,
 ) {
-    d2d_draw_text_family(rt, wf, text, rect, font_px, "Segoe UI", bold, center, color);
+    d2d_draw_text_family(
+        rt,
+        wf,
+        text,
+        rect,
+        font_px,
+        crate::ui::theme::resolve_installed_ui_font(),
+        bold,
+        center,
+        color,
+    );
 }
 
 /// Draws ClearType DirectWrite text matching the pixel height & family of a DPI-scaled `HFONT`.

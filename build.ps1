@@ -3,11 +3,13 @@
 
   Usage:
     .\build.ps1                      # Release build (x64) + tests + package (dist\)
-    .\build.ps1 -SkipTests           # Release build (x64) only
+    .\build.ps1 -SkipTests           # Release build (x64, Windows 7 target)
+    .\build.ps1 -ModernX64 -NoPackage # Host toolchain for local development
     .\build.ps1 -Arch arm64          # Build Windows ARM64 (aarch64-pc-windows-msvc / gnullvm) -> dist\SuperCopy-arm64.exe
     .\build.ps1 -Arch all -SkipTests # Build both x64 (dist\SuperCopy.exe) and ARM64 (dist\SuperCopy-arm64.exe)
     .\build.ps1 -Sign                # Release build + tests + sign, then VERIFY the signature
     .\build.ps1 -SkipTests -Sign     # Fast build, sign and verify
+.\build.ps1 -NoBump -SkipTests # Rebuild the current version and its bundled x64 Explorer extension
     .\build.ps1 -BuildDir out        # Put ALL compile output in .\out instead of .\target
 
   Why -BuildDir exists: `cargo clean` (and clean.ps1) wipes `target\`, which also wipes the packaged
@@ -22,6 +24,8 @@ param(
   [switch]$NoActivation,
   [string]$BuildDir,
   [switch]$NoPackage,
+  [switch]$ShellExtension,
+  [switch]$ModernX64,
   [ValidateSet('x64', 'arm64', 'all')]
   [string]$Arch = 'x64'
 )
@@ -29,20 +33,26 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
 
-# Auto-increment patch version in Cargo.toml & installer/SuperCopy.iss on every build (unless -NoBump)
+# Auto-increment the patch version unless the caller pins an existing release.
 if (-not $NoBump) {
   $cargoPath = Join-Path $PSScriptRoot 'Cargo.toml'
   $cargoRaw = Get-Content $cargoPath -Raw -Encoding UTF8
   if ($cargoRaw -match '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
     $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3] + 1
     $newVer = "$maj.$min.$pat"
-    $cargoUpdated = [regex]::Replace($cargoRaw, '(?m)^version\s*=\s*"\d+\.\d+\.\d+"', "version = `"$newVer`"", 1)
+    $packageVersion = [regex]::new('(?m)^version\s*=\s*"\d+\.\d+\.\d+"')
+    $cargoUpdated = $packageVersion.Replace($cargoRaw, "version = `"$newVer`"", 1)
     [System.IO.File]::WriteAllText($cargoPath, $cargoUpdated, [System.Text.UTF8Encoding]::new($false))
+    $lockPath = Join-Path $PSScriptRoot 'Cargo.lock'
+    $lockText = Get-Content -LiteralPath $lockPath -Raw
+    $lockVersion = [regex]::new('(?m)(^name = "supercopy"\r?\nversion = ")[0-9]+\.[0-9]+\.[0-9]+(")')
+    Set-Content -LiteralPath $lockPath -Value ($lockVersion.Replace($lockText, '${1}' + $newVer + '${2}', 1)) -NoNewline
     Write-Host "== Version bumped to v$newVer ==" -ForegroundColor Magenta
     $issPath = Join-Path $PSScriptRoot 'installer\SuperCopy.iss'
     if (Test-Path $issPath) {
       $issRaw = Get-Content $issPath -Raw -Encoding UTF8
-      $issUpdated = [regex]::Replace($issRaw, '(?m)^#define\s+MyAppVersion\s+"[^"]+"', "#define MyAppVersion `"$newVer`"", 1)
+      $innoVersion = [regex]::new('(?m)^([ \t]*#define[ \t]+MyAppVersion[ \t]+)"[^"]+"')
+      $issUpdated = $innoVersion.Replace($issRaw, '${1}"' + $newVer + '"', 1)
       [System.IO.File]::WriteAllText($issPath, $issUpdated, [System.Text.UTF8Encoding]::new($false))
     }
   }
@@ -53,7 +63,30 @@ if (-not $NoBump) {
 # is shipped.
 $targetDir = if ($BuildDir) { $BuildDir } elseif ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 $env:CARGO_TARGET_DIR = $targetDir
-$releaseDir = Join-Path $targetDir 'release'
+$x64Toolchain = 'nightly-2026-10-13-x86_64-pc-windows-msvc'
+$x64Target = 'x86_64-win7-windows-msvc'
+$releaseDir = if ($ModernX64) { Join-Path $targetDir 'release' } else {
+  Join-Path (Join-Path $targetDir $x64Target) 'release'
+}
+
+function Invoke-SuperCopyX64ReleaseBuild {
+  param([Parameter(Mandatory)][string[]] $BuildArguments)
+  if ($ModernX64) {
+    cargo build --locked --release @BuildArguments
+  } else {
+    cargo "+$x64Toolchain" build -Z build-std=std,panic_unwind --locked --target $x64Target --release @BuildArguments
+  }
+  if ($LASTEXITCODE -ne 0) { throw "Cargo x64 build failed ($LASTEXITCODE)." }
+}
+
+if ($Arch -ne 'arm64' -and -not $ModernX64) {
+  $components = rustup component list --toolchain $x64Toolchain --installed
+  if ($LASTEXITCODE -ne 0 -or $components -notcontains 'rust-src') {
+    rustup toolchain install $x64Toolchain --profile minimal --component rust-src
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to install the pinned Win7 compiler and rust-src.' }
+  }
+}
+
 Write-Host "== Build directory: $targetDir ==" -ForegroundColor DarkGray
 
 if (-not (Test-Path (Join-Path $targetDir '.'))) {
@@ -71,17 +104,34 @@ $buildArm64 = ($Arch -eq 'arm64' -or $Arch -eq 'all')
 
 if ($buildX64) {
   if ($NoActivation) {
+    if ($ShellExtension) { throw 'Use a standard build with -ShellExtension.' }
     Write-Host '== Building Release (x64 No-Activation Edition: supercopy-nokey) ==' -ForegroundColor Cyan
-    cargo build --release --features no-activation --bin supercopy
-    if ($LASTEXITCODE -ne 0) { throw 'Cargo x64 no-activation build failed.' }
+    Invoke-SuperCopyX64ReleaseBuild -BuildArguments @('--features', 'no-activation', '--bin', 'supercopy')
+    if (-not $ModernX64) {
+      & (Join-Path $PSScriptRoot 'tools/verify-win7-imports.ps1') -Files (Join-Path $releaseDir 'supercopy.exe')
+    }
+    if ($NoPackage) {
+      Write-Host "OK: $(Join-Path $releaseDir 'supercopy.exe')" -ForegroundColor Green
+      return
+    }
     New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
     Copy-Item (Join-Path $releaseDir 'supercopy.exe') 'dist\SuperCopy-NoKey.exe' -Force
     Write-Host 'OK: dist\SuperCopy-NoKey.exe' -ForegroundColor Green
     exit 0
   }
   Write-Host '== Building Release (x64: supercopy + supercopy-cli + keygen + uninstaller) ==' -ForegroundColor Cyan
-  cargo build --release --bin supercopy --bin supercopy-cli --bin keygen --bin uninstaller
-  if ($LASTEXITCODE -ne 0) { throw 'Cargo x64 build failed.' }
+  Invoke-SuperCopyX64ReleaseBuild -BuildArguments @('--bin', 'supercopy', '--bin', 'supercopy-cli', '--bin', 'keygen', '--bin', 'uninstaller')
+}
+
+$shellDll = $null
+if ($ShellExtension -and -not $buildX64) { throw '-ShellExtension currently targets x64 Explorer.' }
+if ($buildX64) {
+  Invoke-SuperCopyX64ReleaseBuild -BuildArguments @('-p', 'supercopy-shell')
+  $shellDll = Join-Path $releaseDir 'supercopy_shell.dll'
+  if (-not $ModernX64) {
+    & (Join-Path $PSScriptRoot 'tools/verify-win7-imports.ps1') -Files $shellDll
+  }
+  Write-Host "OK: $shellDll (optional Explorer right-drag menu)" -ForegroundColor Green
 }
 
 $arm64Exe = $null
@@ -104,14 +154,44 @@ if ($buildArm64) {
 $exe = Join-Path $releaseDir 'supercopy.exe'
 if ($buildX64 -and -not (Test-Path $exe)) { throw "cargo finished but '$exe' is missing." }
 
+if ($buildX64 -and -not $ModernX64) {
+  $portableBins = @('supercopy.exe', 'supercopy-cli.exe', 'keygen.exe', 'uninstaller.exe') |
+    ForEach-Object { Join-Path $releaseDir $_ }
+  & (Join-Path $PSScriptRoot 'tools/verify-win7-imports.ps1') -Files $portableBins
+}
+
+function Build-SuperCopyInstaller {
+  param([string]$App, [string]$Uninstaller, [string]$Shell)
+  $previousPayload = $env:SUPERCOPY_BUILD_PAYLOAD
+  $previousUninstaller = $env:SUPERCOPY_BUILD_UNINSTALLER
+  $previousShell = $env:SUPERCOPY_BUILD_SHELL
+  try {
+    $env:SUPERCOPY_BUILD_PAYLOAD = (Resolve-Path -LiteralPath $App).Path
+    $env:SUPERCOPY_BUILD_UNINSTALLER = (Resolve-Path -LiteralPath $Uninstaller).Path
+    $env:SUPERCOPY_BUILD_SHELL = if ($Shell) { (Resolve-Path -LiteralPath $Shell).Path } else { $null }
+    Invoke-SuperCopyX64ReleaseBuild -BuildArguments @('--bin', 'setup')
+    if (-not $ModernX64) {
+      & (Join-Path $PSScriptRoot 'tools/verify-win7-imports.ps1') -Files (Join-Path $releaseDir 'setup.exe')
+    }
+  } finally {
+    $env:SUPERCOPY_BUILD_PAYLOAD = $previousPayload
+    $env:SUPERCOPY_BUILD_UNINSTALLER = $previousUninstaller
+    $env:SUPERCOPY_BUILD_SHELL = $previousShell
+  }
+}
+
 if ($NoPackage) {
-  if ($buildX64) { Write-Host "OK: $exe" -ForegroundColor Green }
+  if ($buildX64) {
+    Build-SuperCopyInstaller -App $exe -Uninstaller (Join-Path $releaseDir 'uninstaller.exe') -Shell $shellDll
+    Write-Host "OK: $exe" -ForegroundColor Green
+  }
   if ($arm64Exe) { Write-Host "OK: $arm64Exe" -ForegroundColor Green }
   return
 }
 
 Write-Host '== Packaging dist\ ==' -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path dist | Out-Null
+if ($shellDll) { Copy-Item $shellDll 'dist\SuperCopyShell.dll' -Force }
 if ($buildX64) {
   Copy-Item $exe 'dist\SuperCopy.exe' -Force
   $cliExe = Join-Path $releaseDir 'supercopy-cli.exe'
@@ -130,12 +210,19 @@ if ($buildX64) {
     throw "cargo finished but '$uninstaller' is missing."
   }
   Write-Host '== Building Native Windows Installer (dist\SuperCopySetup.exe) ==' -ForegroundColor Cyan
-  cargo build --release --bin setup
-  if ($LASTEXITCODE -ne 0) { throw 'Cargo setup installer build failed.' }
+  Build-SuperCopyInstaller -App 'dist/SuperCopy.exe' -Uninstaller 'dist/SuperCopyUninstall.exe' -Shell 'dist/SuperCopyShell.dll'
   $setupExe = Join-Path $releaseDir 'setup.exe'
   if (Test-Path $setupExe) {
     Copy-Item $setupExe 'dist\SuperCopySetup.exe' -Force
   }
+  Write-Host '== Building Unlocked Edition (dist\SuperCopy-Unlocked.exe) ==' -ForegroundColor Cyan
+  Invoke-SuperCopyX64ReleaseBuild -BuildArguments @('--features', 'no-activation', '--bin', 'supercopy')
+  if (-not $ModernX64) {
+    & (Join-Path $PSScriptRoot 'tools/verify-win7-imports.ps1') -Files (Join-Path $releaseDir 'supercopy.exe')
+  }
+  Copy-Item (Join-Path $releaseDir 'supercopy.exe') 'dist\SuperCopy-Unlocked.exe' -Force
+  # Restore standard activation-aware binary in target\release for consistency
+  Copy-Item 'dist\SuperCopy.exe' (Join-Path $releaseDir 'supercopy.exe') -Force
 }
 if ($arm64Exe) {
   Copy-Item $arm64Exe 'dist\SuperCopy-arm64.exe' -Force
@@ -145,7 +232,7 @@ if ($arm64Exe) {
 # that label — a low-integrity process cannot write %LOCALAPPDATA% or read firewall rules at run
 # time. Re-label the deliverables as medium integrity (the default) so `dist\` binaries behave like
 # a normal build. This needs ownership of the files, not elevation.
-foreach ($name in @('SuperCopy.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
+foreach ($name in @('SuperCopy.exe', 'SuperCopy-Unlocked.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe', 'SuperCopyShell.dll')) {
   $distPath = Join-Path 'dist' $name
   if (Test-Path $distPath) {
     & icacls $distPath /setintegritylevel M *> $null
@@ -154,7 +241,7 @@ foreach ($name in @('SuperCopy.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', '
 
 function Write-Checksums {
   $lines = @()
-  foreach ($name in @('SuperCopy.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
+  foreach ($name in @('SuperCopy.exe', 'SuperCopy-Unlocked.exe', 'SuperCopyCLI.exe', 'SuperCopySetup.exe', 'SuperCopyUninstall.exe', 'SuperCopy-arm64.exe', 'SuperCopyKeyGen.exe')) {
     $path = Join-Path 'dist' $name
     if (Test-Path $path) {
       $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLower()
@@ -199,12 +286,12 @@ if ($Sign) {
   Write-Host '== Signing payload binaries (before packaging the installer) ==' -ForegroundColor Cyan
   $payloadFiles = @('dist\SuperCopy.exe', 'dist\SuperCopyUninstall.exe', 'dist\SuperCopyKeyGen.exe')
   if (Test-Path 'dist\SuperCopy-arm64.exe') { $payloadFiles += 'dist\SuperCopy-arm64.exe' }
+  if ($shellDll) { $payloadFiles += 'dist\SuperCopyShell.dll' }
   & (Join-Path $PSScriptRoot 'sign.ps1') -Files $payloadFiles
   if ($LASTEXITCODE -ne 0) { throw "sign.ps1 failed with exit code $LASTEXITCODE." }
 
   Write-Host '== Rebuilding installer with the signed payload ==' -ForegroundColor Cyan
-  cargo build --release --bin setup
-  if ($LASTEXITCODE -ne 0) { throw 'Cargo setup rebuild failed.' }
+  Build-SuperCopyInstaller -App 'dist/SuperCopy.exe' -Uninstaller 'dist/SuperCopyUninstall.exe' -Shell 'dist/SuperCopyShell.dll'
   $setupExe = Join-Path $releaseDir 'setup.exe'
   if (-not (Test-Path $setupExe)) { throw "cargo finished but '$setupExe' is missing." }
   Copy-Item $setupExe 'dist\SuperCopySetup.exe' -Force

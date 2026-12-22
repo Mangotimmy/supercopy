@@ -491,6 +491,7 @@ pub struct CopyOptions {
     pub log_ads_errors: bool,
     /// Use `FIND_FIRST_EX_LARGE_FETCH` when listing directories.
     pub large_fetch: bool,
+    pub enhanced_media: bool,
     /// Pre-scan the source tree before the run to produce accurate file/byte totals.
     pub estimate_mode: bool,
     /// Master switch for the per-file transfer log (`file_log_path` must also be set).
@@ -515,6 +516,49 @@ pub struct CopyOptions {
     /// Optional filter propagated to Sync orphan pruning so excluded destination files are never
     /// deleted as orphans.
     pub sync_filter: Option<crate::core::filter::FileFilter>,
+    /// Policy for Windows cloud-storage online-only placeholders (OneDrive/iCloud/Dropbox
+    /// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `FILE_ATTRIBUTE_RECALL_ON_OPEN`).
+    pub cloud_placeholder_policy: CloudPlaceholderPolicy,
+    /// When `true`, `DeleteAll` moves local files to the Windows Recycle Bin instead of deleting permanently.
+    pub use_recycle_bin: bool,
+    /// Preserve NTFS/ReFS sparse file allocated ranges so sparse VM images do not expand to full size.
+    pub preserve_sparse: bool,
+    /// Use rsync-style rolling delta block copy when overwriting large existing local files.
+    pub enable_delta_copy: bool,
+    /// Optional passphrase for `SCENC1` AES-256-GCM destination encryption.
+    pub encrypt_passphrase: Option<String>,
+    /// Optional time-of-day bandwidth schedule evaluated dynamically during transfers.
+    pub bandwidth_schedule: Option<crate::core::bandwidth_schedule::BandwidthSchedule>,
+}
+
+/// How the engine handles cloud-storage online-only placeholder files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudPlaceholderPolicy {
+    /// Open normally (lets the cloud provider hydrate/download on demand).
+    #[default]
+    Hydrate,
+    /// Skip online-only placeholders without triggering cloud downloads.
+    Skip,
+    /// Fail the item immediately without triggering cloud downloads.
+    Fail,
+}
+
+impl CloudPlaceholderPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hydrate => "hydrate",
+            Self::Skip => "skip",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "skip" => Self::Skip,
+            "fail" => Self::Fail,
+            _ => Self::Hydrate,
+        }
+    }
 }
 
 /// Logical-CPU pinning mode (FastCopy "CPU Settings").
@@ -659,6 +703,7 @@ impl Default for CopyOptions {
             log_acl_errors: false,
             log_ads_errors: false,
             large_fetch: true,
+            enhanced_media: false,
             estimate_mode: false,
             file_log_enabled: false,
             log_verbosity: 1,
@@ -668,6 +713,12 @@ impl Default for CopyOptions {
             disk_aware_queue: true,
             scan_had_issues: false,
             sync_filter: None,
+            cloud_placeholder_policy: CloudPlaceholderPolicy::Hydrate,
+            use_recycle_bin: false,
+            preserve_sparse: true,
+            enable_delta_copy: false,
+            encrypt_passphrase: None,
+            bandwidth_schedule: None,
         }
     }
 }
@@ -708,8 +759,12 @@ impl CopyOptions {
 }
 
 /// Aggregate progress snapshot handed to `ProgressCallback` (port of `struct CopyProgress`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CopyProgress {
+    /// False while a streaming producer is still discovering items.
+    pub scan_complete: bool,
+    /// File-rate EMA including tiny and zero-length files.
+    pub current_files_per_sec: f64,
     /// Total files in the current run.
     pub total_files: u64,
     /// Files finished successfully.
@@ -734,6 +789,27 @@ pub struct CopyProgress {
     pub current_file_bytes: u64,
     /// Size of the current file.
     pub current_file_size: u64,
+}
+
+impl Default for CopyProgress {
+    fn default() -> Self {
+        Self {
+            scan_complete: true,
+            current_files_per_sec: 0.0,
+            total_files: 0,
+            completed_files: 0,
+            failed_files: 0,
+            skipped_files: 0,
+            total_bytes: 0,
+            completed_bytes: 0,
+            current_speed_bps: 0.0,
+            eta_seconds: 0.0,
+            current_file_id: 0,
+            current_file_name: String::new(),
+            current_file_bytes: 0,
+            current_file_size: 0,
+        }
+    }
 }
 
 /// Throttled aggregate progress callback (invoked on worker threads; <= 20 Hz by contract).

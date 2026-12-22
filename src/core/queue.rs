@@ -23,6 +23,7 @@ struct QueueState {
 pub struct JobQueue {
     state: Mutex<QueueState>,
     available: Condvar,
+    producer_space: Condvar,
 }
 
 impl JobQueue {
@@ -47,6 +48,24 @@ impl JobQueue {
         state.items.push_back(item);
         drop(state);
         self.available.notify_one();
+    }
+
+    /// Move a scheduled window into the queue without cloning paths.
+    pub fn push_owned(&self, items: impl IntoIterator<Item = JobItem>) {
+        let mut state = self.lock();
+        state.items.extend(items);
+        drop(state);
+        self.available.notify_all();
+    }
+
+    /// A streaming producer is unique. Once space is granted only consumers can
+    /// reduce occupancy before push_owned, except during terminal reconciliation.
+    pub(crate) fn reserve_window(&self, size: usize, limit: usize) -> bool {
+        let mut state = self.lock();
+        while !state.shutdown && !state.sealed && state.items.len() + size > limit {
+            state = self.producer_space.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        !state.shutdown && !state.sealed
     }
 
     /// Appends a batch and wakes every waiting worker.
@@ -131,6 +150,8 @@ impl JobQueue {
                 break;
             }
         }
+        drop(state);
+        self.producer_space.notify_one();
         !out.is_empty()
     }
 
@@ -169,6 +190,7 @@ impl JobQueue {
     pub fn shutdown(&self) {
         let mut state = self.lock();
         state.shutdown = true;
+        self.producer_space.notify_all();
         drop(state);
         self.available.notify_all();
     }

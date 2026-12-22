@@ -201,6 +201,11 @@ impl MaintenanceReport {
 pub trait RegistryStore {
     /// Creates the key when needed and stores a `REG_SZ` value (empty `value_name` = default value).
     fn set_string(&mut self, sub_key: &str, value_name: &str, value: &str) -> Result<(), String>;
+    /// Reads a `REG_SZ` value (empty `value_name` = default value), if present.
+    fn get_string(&self, sub_key: &str, value_name: &str) -> Option<String> {
+        let _ = (sub_key, value_name);
+        None
+    }
     /// Removes the key and every descendant. A missing key is not an error.
     fn delete_tree(&mut self, sub_key: &str) -> Result<(), String>;
     /// True when the key itself exists.
@@ -244,6 +249,15 @@ impl HiveRegistry {
 impl RegistryStore for HiveRegistry {
     fn set_string(&mut self, sub_key: &str, value_name: &str, value: &str) -> Result<(), String> {
         write_registry_string(self.root, &self.full_path(sub_key), value_name, value)
+    }
+
+    fn get_string(&self, sub_key: &str, value_name: &str) -> Option<String> {
+        crate::platform::self_check::read_string_with_access(
+            self.root,
+            &self.full_path(sub_key),
+            value_name,
+            KEY_READ,
+        )
     }
 
     fn delete_tree(&mut self, sub_key: &str) -> Result<(), String> {
@@ -341,6 +355,10 @@ impl RegistryStore for MemoryRegistry {
             .or_default()
             .insert(value_name.to_owned(), value.to_owned());
         Ok(())
+    }
+
+    fn get_string(&self, sub_key: &str, value_name: &str) -> Option<String> {
+        self.value(sub_key, value_name).map(str::to_owned)
     }
 
     fn delete_tree(&mut self, sub_key: &str) -> Result<(), String> {
@@ -667,7 +685,7 @@ impl ShellIntegration {
         // integration cannot take over Windows' drop handling. Say so instead of faking it.
         if settings.shell_hook_default_dd {
             menu.notes.push(
-                "Hook default D&D (shellHookDefaultDd) could not be applied: taking over Explorer's default drag & drop needs the SuperCopy shell-extension DLL, which this build does not ship. Windows' default drop handling was left unchanged."
+                "Hook default D&D (shellHookDefaultDd) requires the optional shell-extension DLL (SuperCopyShell.dll) to be installed."
                     .to_owned(),
             );
         }
@@ -964,7 +982,7 @@ impl ShellIntegration {
     ) -> Result<Vec<String>, String> {
         let exe_path = get_executable_path()?;
         let sc_path = Self::send_to_shortcut_path();
-        Self::install_with_settings_store(
+        let notes = Self::install_with_settings_store(
             &mut HiveRegistry::live(),
             &exe_path,
             settings,
@@ -973,7 +991,12 @@ impl ShellIntegration {
             } else {
                 Some(sc_path.as_str())
             },
-        )
+        )?;
+        if right_drag_installed() {
+            let enable_dd = settings.shell_enabled && settings.shell_hook_default_dd;
+            let _ = set_default_drop_handler(enable_dd);
+        }
+        Ok(notes)
     }
 
     /// Testable form of [`Self::install_with_settings`]: the registry store is injected so the
@@ -1026,6 +1049,7 @@ impl ShellIntegration {
     /// Port of `ShellIntegration::Uninstall`.
     pub fn uninstall() -> Result<(), String> {
         let sc_path = Self::send_to_shortcut_path();
+        let _ = set_default_drop_handler(false);
         Self::uninstall_with_options(
             &mut HiveRegistry::live(),
             if sc_path.is_empty() {
@@ -1552,6 +1576,92 @@ fn delete_registry_tree(root: HKEY, sub_key: &str) -> bool {
     status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
 }
 
+pub const DRAG_DROP_DLL: &str = "SuperCopyShell.dll";
+pub(crate) const DRAG_DROP_CLASS: &str = r"CLSID\{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}";
+pub(crate) const DRAG_DROP_SERVER: &str = r"Software\Classes\CLSID\{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}\InprocServer32";
+const DRAG_DROP_HANDLER: &str = r"Directory\shellex\DragDropHandlers\SuperCopy";
+const DEFAULT_DROP_HANDLER: &str = r"Directory\shellex\DropHandler";
+
+const RIGHT_DRAG_CLSID: &str = "{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}";
+
+fn valid_right_drag_registration(handler: Option<&str>, server: Option<&std::path::Path>) -> bool {
+    handler.is_some_and(|id| id.eq_ignore_ascii_case(RIGHT_DRAG_CLSID))
+        && server.is_some_and(|dll| {
+            dll.is_absolute()
+                && dll.file_name().is_some_and(|name| name.eq_ignore_ascii_case(DRAG_DROP_DLL))
+                && dll.is_file()
+        })
+}
+
+/// Read the native Explorer registration even when Settings is a 32-bit process.
+pub fn right_drag_installed() -> bool {
+    use crate::platform::self_check::read_string_with_access;
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, KEY_READ, KEY_WOW64_64KEY};
+    // Avoid registry and filesystem I/O on every Settings animation frame.
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    CACHE.with(|cache| {
+        if let Some((checked, installed)) = cache.get() {
+            if checked.elapsed() < std::time::Duration::from_secs(5) {
+                return installed;
+            }
+        }
+        let read = |key: &str| read_string_with_access(HKEY_CLASSES_ROOT, key, "", KEY_READ | KEY_WOW64_64KEY);
+        let handler = read(DRAG_DROP_HANDLER);
+        let server = read(&format!(r"{DRAG_DROP_CLASS}\InprocServer32"));
+        let installed = valid_right_drag_registration(handler.as_deref(), server.as_deref().map(std::path::Path::new));
+        cache.set(Some((std::time::Instant::now(), installed)));
+        installed
+    })
+}
+
+pub fn register_drag_drop(dll: &std::path::Path) -> Result<(), String> {
+    let dll = dll.to_str().filter(|_| dll.is_absolute() && dll.is_file())
+        .ok_or("Invalid SuperCopy Explorer extension path")?;
+    let mut registry = HiveRegistry::live();
+    let server = format!("{DRAG_DROP_CLASS}\\InprocServer32");
+    registry.set_string(&server, "ThreadingModel", "Apartment")?;
+    registry.set_string(&server, "", dll)?;
+    registry.set_string(DRAG_DROP_HANDLER, "", RIGHT_DRAG_CLSID)?;
+    notify_shell_association_changed();
+    Ok(())
+}
+
+pub fn set_default_drop_handler(enabled: bool) -> Result<(), String> {
+    if enabled && !right_drag_installed() {
+        return Err("SuperCopyShell.dll is not installed.".to_owned());
+    }
+    let mut registry = HiveRegistry::live();
+    set_default_drop_handler_with_store(&mut registry, enabled)?;
+    notify_shell_association_changed();
+    Ok(())
+}
+
+pub fn set_default_drop_handler_with_store(
+    store: &mut dyn RegistryStore,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled {
+        store.set_string(DEFAULT_DROP_HANDLER, "", RIGHT_DRAG_CLSID)?;
+    } else if store
+        .get_string(DEFAULT_DROP_HANDLER, "")
+        .is_some_and(|val| val.eq_ignore_ascii_case(RIGHT_DRAG_CLSID))
+    {
+        store.delete_tree(DEFAULT_DROP_HANDLER)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unregister_drag_drop() -> Result<(), String> {
+    let mut registry = HiveRegistry::live();
+    let _ = set_default_drop_handler_with_store(&mut registry, false);
+    registry.delete_tree(DRAG_DROP_HANDLER)?;
+    registry.delete_tree(DRAG_DROP_CLASS)?;
+    notify_shell_association_changed();
+    Ok(())
+}
+
 fn notify_shell_association_changed() {
     // SAFETY: no preconditions; the notification only tells the shell to refresh its menu cache.
     unsafe {
@@ -1663,6 +1773,23 @@ fn create_send_to_shortcut(exe_path: &str, shortcut_path: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_drag_status_requires_matching_handler_and_existing_extension() {
+        let dir = std::env::temp_dir().join(format!("sc-right-drag-test-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let dll = dir.join(DRAG_DROP_DLL);
+        assert!(!valid_right_drag_registration(Some(RIGHT_DRAG_CLSID), Some(&dll)));
+        std::fs::write(&dll, b"test fixture").unwrap();
+        assert!(valid_right_drag_registration(Some(RIGHT_DRAG_CLSID), Some(&dll)));
+        assert!(!valid_right_drag_registration(Some("other-handler"), Some(&dll)));
+        assert!(!valid_right_drag_registration(None, Some(&dll)));
+        assert!(!valid_right_drag_registration(Some(RIGHT_DRAG_CLSID), None));
+        std::fs::remove_file(dll).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     use crate::platform::Settings;
 
     fn enabled_settings() -> Settings {

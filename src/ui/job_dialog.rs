@@ -33,6 +33,7 @@ const ID_JOB_SOURCE: i32 = 2003;
 const ID_JOB_DEST: i32 = 2004;
 const ID_JOB_MODE: i32 = 2005;
 const ID_JOB_TIME: i32 = 2006;
+const ID_JOB_ALLOW_SYNC_DELETE: i32 = 2007;
 const ID_BTN_SAVE: i32 = 2010;
 const ID_BTN_LOAD: i32 = 2011;
 const ID_BTN_DELETE: i32 = 2012;
@@ -102,6 +103,7 @@ struct JobDialogState {
     mode_combo: HWND,
     time_edit: HWND,
     time_hint_label: HWND,
+    allow_sync_delete_chk: HWND,
     status_label: HWND,
     /// Windows Task Scheduler task names (`SuperCopy_*`) currently registered.
     scheduled_tasks: Vec<String>,
@@ -127,6 +129,35 @@ struct JobDialogState {
     text_primary: COLORREF,
     text_secondary: COLORREF,
     accent_color: COLORREF,
+}
+
+impl Drop for JobDialogState {
+    fn drop(&mut self) {
+        self.sched_alive.store(false, Ordering::Release);
+        unsafe {
+            if !self.canvas_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.canvas_brush.0));
+            }
+            if !self.surface_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.surface_brush.0));
+            }
+            if !self.sunken_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.sunken_brush.0));
+            }
+            if !self.border_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.border_brush.0));
+            }
+            if !self.accent_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.accent_brush.0));
+            }
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            if !self.bold_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bold_font.0));
+            }
+        }
+    }
 }
 
 pub struct JobDialogResult {
@@ -196,6 +227,7 @@ pub fn show_job_dialog(
         mode_combo: HWND::default(),
         time_edit: HWND::default(),
         time_hint_label: HWND::default(),
+        allow_sync_delete_chk: HWND::default(),
         status_label: HWND::default(),
         scheduled_tasks: Vec::new(),
         scheduler_error: None,
@@ -246,7 +278,7 @@ pub fn show_job_dialog(
     );
 
     JobDialogResult {
-        loaded_job: state.loaded_job,
+        loaded_job: state.loaded_job.clone(),
     }
 }
 
@@ -379,17 +411,36 @@ unsafe fn init_controls(
     );
     create_ctrl("BUTTON", "−", WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 440, 180, 28, 28, ID_BTN_TIME_DOWN);
     create_ctrl("BUTTON", "+", WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 472, 180, 28, 28, ID_BTN_TIME_UP);
-    state.time_hint_label = create_ctrl("STATIC", t("job.time_hint"), 0, 330, 212, 300, 20, 0);
+    state.time_hint_label = create_ctrl("STATIC", t("job.time_hint"), 0, 330, 212, 300, 18, 0);
     crate::ui::accessibility::label_control(state.time_edit, t("job.time"), t("job.time_hint"));
 
+    state.allow_sync_delete_chk = create_ctrl(
+        "BUTTON",
+        t("job.allow_sync_delete"),
+        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0,
+        240,
+        234,
+        390,
+        24,
+        ID_JOB_ALLOW_SYNC_DELETE,
+    );
+    if state.is_dark && !state.allow_sync_delete_chk.is_invalid() {
+        crate::ui::dark_controls::disable_theming(state.allow_sync_delete_chk);
+    }
+    crate::ui::accessibility::label_control(
+        state.allow_sync_delete_chk,
+        t("job.allow_sync_delete"),
+        "",
+    );
+
     // Action buttons (2x2 grid, width 185 DIP each — eliminating clipping)
-    create_ctrl("BUTTON", t("job.save"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 240, 240, 185, 34, ID_BTN_SAVE);
-    create_ctrl("BUTTON", t("job.load"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 445, 240, 185, 34, ID_BTN_LOAD);
-    create_ctrl("BUTTON", t("job.delete"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 240, 282, 185, 34, ID_BTN_DELETE);
-    create_ctrl("BUTTON", t("job.schedule"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 445, 282, 185, 34, ID_BTN_SCHED);
+    create_ctrl("BUTTON", t("job.save"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 240, 264, 185, 32, ID_BTN_SAVE);
+    create_ctrl("BUTTON", t("job.load"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 445, 264, 185, 32, ID_BTN_LOAD);
+    create_ctrl("BUTTON", t("job.delete"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 240, 304, 185, 32, ID_BTN_DELETE);
+    create_ctrl("BUTTON", t("job.schedule"), WS_TABSTOP.0 | (BS_OWNERDRAW as u32), 445, 304, 185, 32, ID_BTN_SCHED);
 
     // Status label
-    state.status_label = create_ctrl("STATIC", "", 0, 240, 326, 390, 56, 0);
+    state.status_label = create_ctrl("STATIC", "", 0, 240, 344, 390, 48, 0);
     crate::ui::accessibility::label_control(state.status_label, t("job.title"), "");
 
     // Close button
@@ -615,6 +666,14 @@ unsafe fn select_job(state: &mut JobDialogState, index: usize) {
     }
     if !job.schedule.trim().is_empty() {
         set_time_value(state.time_edit, &job.schedule);
+    }
+    if !state.allow_sync_delete_chk.is_invalid() {
+        let _ = SendMessageW(
+            state.allow_sync_delete_chk,
+            BM_SETCHECK,
+            WPARAM(if job.allow_sync_delete { 1 } else { 0 }),
+            LPARAM(0),
+        );
     }
     set_text(state.status_label, &format!("Selected job '{}'", job.name));
     update_schedule_hint(state);
@@ -1062,9 +1121,13 @@ unsafe fn handle_job_dlg_msg(
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 let dc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let child = HWND(lparam.0 as *mut core::ffi::c_void);
                 SetBkMode(dc, TRANSPARENT);
-                SetBkColor(dc, state.canvas_color);
                 SetTextColor(dc, state.text_primary);
+                if child == state.allow_sync_delete_chk {
+                    return LRESULT(state.surface_brush.0 as isize);
+                }
+                SetBkColor(dc, state.canvas_color);
                 return LRESULT(state.canvas_brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1173,17 +1236,39 @@ unsafe fn handle_job_dlg_msg(
                         crate::core::types::TransferMode::DiffSizeDate
                     };
 
+                    let existing = state.jobs.iter().find(|j| j.name == name).cloned();
                     let new_job = JobDefinition {
                         name: name.clone(),
                         source,
                         destination: dest,
                         mode: selected_mode.label().to_string(),
-                        include_filter: String::new(),
-                        exclude_filter: String::new(),
-                        verify: selected_mode == crate::core::types::TransferMode::VerifyOnly,
-                        preserve_acl: false,
-                        preserve_timestamps: true,
+                        include_filter: existing
+                            .as_ref()
+                            .map(|j| j.include_filter.clone())
+                            .unwrap_or_default(),
+                        exclude_filter: existing
+                            .as_ref()
+                            .map(|j| j.exclude_filter.clone())
+                            .unwrap_or_default(),
+                        verify: existing
+                            .as_ref()
+                            .map(|j| j.verify)
+                            .unwrap_or(false)
+                            || selected_mode == crate::core::types::TransferMode::VerifyOnly,
+                        preserve_acl: existing.as_ref().map(|j| j.preserve_acl).unwrap_or(false),
+                        preserve_timestamps: existing
+                            .as_ref()
+                            .map(|j| j.preserve_timestamps)
+                            .unwrap_or(true),
                         schedule: time,
+                        allow_sync_delete: !state.allow_sync_delete_chk.is_invalid()
+                            && SendMessageW(
+                                state.allow_sync_delete_chk,
+                                BM_GETCHECK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                            .0 == 1,
                     };
 
                     if let Some(pos) = state.jobs.iter().position(|j| j.name == name) {
@@ -1276,33 +1361,9 @@ unsafe fn handle_job_dlg_msg(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            let _ = hwnd;
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 state.sched_alive.store(false, Ordering::Release);
-                unsafe {
-                    if !state.canvas_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.canvas_brush.0));
-                    }
-                    if !state.surface_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.surface_brush.0));
-                    }
-                    if !state.sunken_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.sunken_brush.0));
-                    }
-                    if !state.border_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.border_brush.0));
-                    }
-                    if !state.accent_brush.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.accent_brush.0));
-                    }
-                    if !state.font.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.font.0));
-                    }
-                    if !state.bold_font.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(state.bold_font.0));
-                    }
-                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

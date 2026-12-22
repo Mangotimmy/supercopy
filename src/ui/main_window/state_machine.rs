@@ -139,6 +139,7 @@ mod phase1_state_machine_tests {
         window.destination = r"C:\Temp".to_owned();
         window.running = false;
         window.engine_state = EngineState::Failed;
+        window.last_elapsed_seconds = 83;
         window.progress.total_files = 1;
         window.progress.failed_files = 1;
         window.last_failure_reason = "存取被拒 (os error 5)".to_owned();
@@ -156,7 +157,8 @@ mod phase1_state_machine_tests {
         assert!(model.failed);
         assert!(!model.active_items_text.contains("正在複製"));
         assert!(!model.active_items_text.contains("Copying"));
-        assert_eq!(model.active_speed_text, "\u{2014}");
+        // The terminal card displays elapsed time in the former speed column.
+        assert_eq!(model.active_speed_text, "01:23");
         assert!(!model.active_file_text.trim().is_empty());
         assert!(!model.active_error_hint.is_empty());
 

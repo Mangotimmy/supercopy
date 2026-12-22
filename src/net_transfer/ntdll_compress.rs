@@ -348,6 +348,13 @@ pub fn decompress_buffer(
     if expected_uncompressed_len == 0 {
         return Ok(Vec::new());
     }
+    const MAX_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+    if expected_uncompressed_len > MAX_DECOMPRESS_BYTES {
+        return Err(format!(
+            "Decompression length {} exceeds maximum allowed {} bytes",
+            expected_uncompressed_len, MAX_DECOMPRESS_BYTES
+        ));
+    }
     let api = load_ntdll_api()
         .ok_or_else(|| "ntdll.dll compression API unavailable on this system".to_string())?;
 

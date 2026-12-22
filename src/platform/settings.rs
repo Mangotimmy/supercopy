@@ -289,6 +289,8 @@ pub struct Settings {
     pub speed_display_mode: u32,
     /// Directory listing large fetch mode (FIND_FIRST_EX_LARGE_FETCH).
     pub large_fetch: bool,
+    pub enhanced_media: bool,
+    pub cloud_placeholder_policy: crate::core::types::CloudPlaceholderPolicy,
 
     // FastCopy Shell Extension Parity Options (Image 1)
     pub shell_enabled: bool,
@@ -319,7 +321,9 @@ pub struct Settings {
     pub theme_mode: String,
     /// App-drawn glass transparency (translucent sidebar/top bar over the backdrop).
     pub window_glass: bool,
-    /// Optional background image path shown behind the glass (empty = none).
+    /// Background source selector: "none", "supercopy_girl", "local", or "url".
+    pub background_source: String,
+    /// Optional background image path or URL shown behind the glass (empty = none).
     pub background_image: String,
     /// Liquid-glass intensity (0.0 = lightest, 1.0 = strongest); drives blur, tint and rim light.
     pub glass_strength: f32,
@@ -343,6 +347,48 @@ pub struct Settings {
     pub accent_color: String,
     /// Optional custom solid background color: "default" or "#RRGGBB".
     pub background_color: String,
+    // ---- v1.0.33: 20 Custom Style, Color & Theme Settings ----
+    /// 1. Built-in color theme preset: "default", "nord", "dracula", "catppuccin", "tokyo_night",
+    ///    "rose_pine", "forest", "ocean", "midnight_oled", "solarized".
+    pub color_theme_preset: String,
+    /// 2. Optional custom canvas hex color (`#RRGGBB` or empty for preset default).
+    pub custom_canvas_color: String,
+    /// 3. Optional custom card surface hex color (`#RRGGBB` or empty).
+    pub custom_surface_color: String,
+    /// 4. Optional custom sidebar hex color (`#RRGGBB` or empty).
+    pub custom_sidebar_color: String,
+    /// 5. Optional custom accent hex color (`#RRGGBB` or empty).
+    pub custom_accent_hex: String,
+    /// 6. Progress bar fill style: "solid", "gradient", "rainbow".
+    pub progress_bar_style: String,
+    /// 7. Speed sparkline color scheme: "accent", "cyan", "emerald", "amber".
+    pub sparkline_color_scheme: String,
+    /// 8. Card corner radius in DIPs: 4, 8, 12, or 16.
+    pub card_corner_radius: u32,
+    /// 9. Button corner radius in DIPs: 4, 6, 10, or 16.
+    pub button_corner_radius: u32,
+    /// 10. Card border stroke width: 0 (none), 1 (1px), 2 (1.5px).
+    pub card_border_width: u32,
+    /// 11. Card border specular accent glow intensity (0.0..=1.0).
+    pub card_border_glow: f32,
+    /// 12. Modal/card shadow elevation depth: "none", "soft", "deep".
+    pub shadow_depth: String,
+    /// 13. UI layout density: "compact", "comfortable", "spacious".
+    pub ui_density: String,
+    /// 14. Sidebar width preset: "slim", "normal", "wide".
+    pub sidebar_width_mode: String,
+    /// 15. Active sidebar nav indicator style: "pill", "full_row", "underline".
+    pub sidebar_indicator_style: String,
+    /// 16. Progress bar height in DIPs: 4, 8, or 12.
+    pub progress_bar_height: u32,
+    /// 17. UI animation speed multiplier: "0.5x", "1.0x", "1.5x", "2.0x".
+    pub animation_speed: String,
+    /// 18. Heading font weight: "regular", "semibold", "bold".
+    pub heading_font_weight: String,
+    /// 19. Alternating row tint (zebra striping) in file/history lists.
+    pub list_zebra_striping: bool,
+    /// 20. Specular shimmer sweep animation on active progress bars.
+    pub progress_shimmer: bool,
     /// WAN restricted-network transport preference: "auto", "bbr_direct", "http3_quic", "http2_443".
     pub wan_transport_pref: String,
 
@@ -356,6 +402,14 @@ pub struct Settings {
     /// Fixed WAN share-code listener port (default 53319). Stable across sessions so a router
     /// port-forward made once keeps working; the app auto-opens it with UPnP/NAT-PMP/PCP.
     pub lan_share_code_port: u16,
+    /// Optional custom WPA2 passphrase for Mobile Hotspot (8..=63 ASCII; empty = auto 8-char unambiguous password).
+    pub hotspot_custom_password: String,
+    /// Auto-start Android Quick Share + LocalSend v2 receiver on application launch (default false).
+    pub mobile_share_auto_start: bool,
+    /// Quick Save mode for incoming Quick Share / LocalSend transfers: auto-accept without confirmation dialog (default false).
+    pub mobile_share_quick_save: bool,
+    /// LocalSend v2 TCP/UDP port (default 53317).
+    pub localsend_port: u16,
     /// 4. Number of parallel worker streams for P2P LAN transfers (1, 2, 4, 8, 16; default 4).
     pub lan_parallel_streams: u32,
     /// 5. RUDP single packet payload size in bytes (1200, 1400, 4096, 8192; default 1400).
@@ -384,6 +438,9 @@ pub struct Settings {
     pub lan_receive_confirm: String,
     /// 16. Enforce end-to-end Win32 CNG SHA-256 hash verification on every transferred file.
     pub lan_sha256_verify: bool,
+    pub lan_pack_folders_zip: bool,
+    pub lan_dedupe_files: bool,
+    pub lan_extract_archives: bool,
     /// 17. Use `.scpart` atomic staging files and byte-offset resume for interrupted LAN transfers.
     pub lan_resume_scpart: bool,
     /// 18. Pre-allocate destination disk space before receiving large LAN files.
@@ -420,6 +477,37 @@ pub struct Settings {
     pub shortcut_edit_path: String,
     /// Shows the live Developer Mode HUD (Graphics/Compute API, hot-swap count, DPI, frame time).
     pub developer_mode: bool,
+    // ---- Global Remote Site Defaults (Settings Page 10: Remote Sites) ----
+    /// Default remote server response timeout in seconds (5..=600, default 30).
+    pub remote_default_timeout_secs: u32,
+    /// Automatic retry attempts for transient remote transfer failures (0..=10, default 3).
+    pub remote_retry_count: u32,
+    /// Enable periodic NOOP keep-alive probes for new remote sites (default true).
+    pub remote_keepalive_enabled: bool,
+    /// Keep-alive probe interval in seconds (5..=300, default 30).
+    pub remote_keepalive_secs: u32,
+    /// Default IP protocol version: 0 = Auto, 1 = IPv4, 2 = IPv6.
+    pub remote_ip_version: u8,
+    /// Default minimum TLS version: 0 = TLS 1.0, 1 = TLS 1.1, 2 = TLS 1.2, 3 = TLS 1.3.
+    pub remote_min_tls_version: u8,
+    /// Default maximum TLS version: 0 = TLS 1.2, 1 = TLS 1.3.
+    pub remote_max_tls_version: u8,
+    /// Default TLS session reuse for FTPS data channels (default true).
+    pub remote_reuse_tls_session: bool,
+    /// Default SSH/SFTP host-key policy: 0 = Ask, 1 = Accept New, 2 = Strict.
+    pub remote_host_key_policy: u8,
+    /// Read `%USERPROFILE%\.ssh\known_hosts` by default for new SFTP sites.
+    pub remote_use_user_known_hosts: bool,
+    /// Default FTP passive mode (PASV) for new FTP/FTPS sites (default true).
+    pub remote_ftp_passive: bool,
+    /// Default remote transfer mode: 0 = Auto/Binary, 1 = ASCII.
+    pub remote_transfer_mode: u8,
+    /// Default remote I/O buffer size in KiB (64..=4096, default 256).
+    pub remote_buffer_size_kb: u32,
+    /// Cache browsed remote directory listings by default (default true).
+    pub remote_cache_directory: bool,
+    /// Maximum concurrent remote transfer connections (1..=16, default 4).
+    pub remote_max_concurrent: u32,
 }
 
 /// Segmented performance preset profiles for `Settings > Transfer`.
@@ -647,6 +735,8 @@ impl Default for Settings {
             shell_copy_mode: "Diff (Size/Date)".to_owned(),
             speed_display_mode: 0,
             large_fetch: true,
+            enhanced_media: false,
+            cloud_placeholder_policy: Default::default(),
             shell_enabled: false,
             shell_right_click_copy: true,
             shell_right_click_delete: true,
@@ -667,6 +757,7 @@ impl Default for Settings {
             disk_aware_queue: true,
             theme_mode: "system".to_owned(),
             window_glass: false,
+            background_source: "none".to_owned(),
             background_image: String::new(),
             glass_strength: 0.55,
             backdrop_material: "liquid_glass".to_owned(),
@@ -679,11 +770,35 @@ impl Default for Settings {
             popup_material: "auto".to_owned(),
             accent_color: "system".to_owned(),
             background_color: "default".to_owned(),
+            color_theme_preset: "default".to_owned(),
+            custom_canvas_color: String::new(),
+            custom_surface_color: String::new(),
+            custom_sidebar_color: String::new(),
+            custom_accent_hex: String::new(),
+            progress_bar_style: "gradient".to_owned(),
+            sparkline_color_scheme: "accent".to_owned(),
+            card_corner_radius: 8,
+            button_corner_radius: 6,
+            card_border_width: 1,
+            card_border_glow: 0.0,
+            shadow_depth: "soft".to_owned(),
+            ui_density: "comfortable".to_owned(),
+            sidebar_width_mode: "normal".to_owned(),
+            sidebar_indicator_style: "pill".to_owned(),
+            progress_bar_height: 8,
+            animation_speed: "1.0x".to_owned(),
+            heading_font_weight: "semibold".to_owned(),
+            list_zebra_striping: false,
+            progress_shimmer: true,
             wan_transport_pref: "auto".to_owned(),
             lan_transport_mode: "duplex".to_owned(),
             lan_udp_fallback_tcp: true,
             lan_tcp_port: 53318,
             lan_share_code_port: 53319,
+            hotspot_custom_password: String::new(),
+            mobile_share_auto_start: false,
+            mobile_share_quick_save: false,
+            localsend_port: 53317,
             lan_parallel_streams: 4,
             lan_udp_mtu_payload: 1400,
             lan_udp_window_size: 64,
@@ -697,7 +812,10 @@ impl Default for Settings {
             lan_require_pin: true,
             lan_auto_accept_trusted: false,
             lan_receive_confirm: "ask".to_owned(),
-            lan_sha256_verify: true,
+            lan_sha256_verify: false,
+            lan_pack_folders_zip: false,
+            lan_dedupe_files: false,
+            lan_extract_archives: false,
             lan_resume_scpart: true,
             lan_preallocate_file: true,
             lan_prevent_sleep: true,
@@ -718,6 +836,21 @@ impl Default for Settings {
             shortcut_toggle_graph: "Ctrl+G".to_owned(),
             shortcut_edit_path: "Ctrl+L".to_owned(),
             developer_mode: false,
+            remote_default_timeout_secs: 30,
+            remote_retry_count: 3,
+            remote_keepalive_enabled: true,
+            remote_keepalive_secs: 30,
+            remote_ip_version: 0,
+            remote_min_tls_version: 2,
+            remote_max_tls_version: 1,
+            remote_reuse_tls_session: true,
+            remote_host_key_policy: 0,
+            remote_use_user_known_hosts: false,
+            remote_ftp_passive: true,
+            remote_transfer_mode: 0,
+            remote_buffer_size_kb: 256,
+            remote_cache_directory: true,
+            remote_max_concurrent: 4,
         }
     }
 }
@@ -803,6 +936,103 @@ impl Settings {
         if !["duplex", "auto", "udp", "tcp"].contains(&self.lan_transport_mode.as_str()) {
             self.lan_transport_mode = "duplex".to_owned();
         }
+        if ![
+            "none",
+            "supercopy_girl",
+            "supercopy_girl_cyber",
+            "supercopy_girl_live",
+            "puppet_sakura",
+            "puppet_aqua",
+            "puppet_violet",
+            "puppet_ember",
+            "live2d_custom",
+            "local",
+            "url",
+        ]
+        .contains(&self.background_source.as_str())
+        {
+            let trimmed = self.background_image.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            self.background_source = if trimmed.is_empty() {
+                "none".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:supercopy_girl_cyber") {
+                "supercopy_girl_cyber".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:supercopy_girl_live") {
+                "supercopy_girl_live".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:puppet_sakura") {
+                "puppet_sakura".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:puppet_aqua") {
+                "puppet_aqua".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:puppet_violet") {
+                "puppet_violet".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:puppet_ember") {
+                "puppet_ember".to_owned()
+            } else if lower.ends_with(".model3.json") || lower.ends_with("rig.json") {
+                "live2d_custom".to_owned()
+            } else if trimmed.eq_ignore_ascii_case("preset:supercopy_girl") {
+                "supercopy_girl".to_owned()
+            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                "url".to_owned()
+            } else {
+                "local".to_owned()
+            };
+        }
+        if ![
+            "default",
+            "nord",
+            "dracula",
+            "catppuccin",
+            "tokyo_night",
+            "rose_pine",
+            "forest",
+            "ocean",
+            "midnight_oled",
+            "solarized",
+            "custom",
+        ]
+        .contains(&self.color_theme_preset.as_str())
+        {
+            self.color_theme_preset = "default".to_owned();
+        }
+        self.remote_default_timeout_secs = self.remote_default_timeout_secs.clamp(5, 600);
+        self.remote_retry_count = self.remote_retry_count.clamp(0, 10);
+        self.remote_keepalive_secs = self.remote_keepalive_secs.clamp(5, 300);
+        self.remote_ip_version = self.remote_ip_version.min(2);
+        self.remote_min_tls_version = self.remote_min_tls_version.min(3);
+        self.remote_max_tls_version = self.remote_max_tls_version.min(1);
+        self.remote_host_key_policy = self.remote_host_key_policy.min(2);
+        self.remote_transfer_mode = self.remote_transfer_mode.min(1);
+        self.remote_buffer_size_kb = self.remote_buffer_size_kb.clamp(64, 4096);
+        self.remote_max_concurrent = self.remote_max_concurrent.clamp(1, 16);
+        if !["solid", "gradient", "rainbow"].contains(&self.progress_bar_style.as_str()) {
+            self.progress_bar_style = "gradient".to_owned();
+        }
+        if !["accent", "cyan", "emerald", "amber"].contains(&self.sparkline_color_scheme.as_str()) {
+            self.sparkline_color_scheme = "accent".to_owned();
+        }
+        self.card_corner_radius = self.card_corner_radius.clamp(0, 20);
+        self.button_corner_radius = self.button_corner_radius.clamp(0, 20);
+        self.card_border_width = self.card_border_width.clamp(0, 2);
+        self.card_border_glow = self.card_border_glow.clamp(0.0, 1.0);
+        if !["none", "soft", "deep"].contains(&self.shadow_depth.as_str()) {
+            self.shadow_depth = "soft".to_owned();
+        }
+        if !["compact", "comfortable", "spacious"].contains(&self.ui_density.as_str()) {
+            self.ui_density = "comfortable".to_owned();
+        }
+        if !["slim", "normal", "wide"].contains(&self.sidebar_width_mode.as_str()) {
+            self.sidebar_width_mode = "normal".to_owned();
+        }
+        if !["pill", "full_row", "underline"].contains(&self.sidebar_indicator_style.as_str()) {
+            self.sidebar_indicator_style = "pill".to_owned();
+        }
+        self.progress_bar_height = self.progress_bar_height.clamp(4, 16);
+        if !["0.5x", "1.0x", "1.5x", "2.0x"].contains(&self.animation_speed.as_str()) {
+            self.animation_speed = "1.0x".to_owned();
+        }
+        if !["regular", "semibold", "bold"].contains(&self.heading_font_weight.as_str()) {
+            self.heading_font_weight = "semibold".to_owned();
+        }
         if !["ask", "trusted", "auto"].contains(&self.lan_receive_confirm.as_str()) {
             self.lan_receive_confirm = if self.lan_auto_accept_trusted {
                 "trusted".to_owned()
@@ -812,6 +1042,10 @@ impl Settings {
         }
         self.lan_tcp_port = self.lan_tcp_port.clamp(1024, 65000);
         self.lan_share_code_port = self.lan_share_code_port.clamp(1024, 65000);
+        self.localsend_port = self.localsend_port.clamp(1024, 65535);
+        if self.hotspot_custom_password.len() > 63 {
+            self.hotspot_custom_password.truncate(63);
+        }
         if self.lan_share_code_port == self.lan_tcp_port {
             // The WAN share-code listener can never share its port with the LAN listener.
             self.lan_share_code_port = if self.lan_share_code_port < 65000 {
@@ -1168,6 +1402,8 @@ impl Settings {
         fields.push(("shellNoTopWin11", if copy.shell_no_top_win11 { "true" } else { "false" }.to_owned()));
         fields.push(("shellCopyMode", escape_json_string(&copy.shell_copy_mode)));
         fields.push(("speedDisplayMode", copy.speed_display_mode.to_string()));
+        fields.push(("enhancedMedia", copy.enhanced_media.to_string()));
+        fields.push(("cloudPlaceholderPolicy", escape_json_string(copy.cloud_placeholder_policy.as_str())));
         fields.push(("largeFetch", if copy.large_fetch { "true" } else { "false" }.to_owned()));
         fields.push(("shellEnabled", if copy.shell_enabled { "true" } else { "false" }.to_owned()));
         fields.push(("shellRightClickCopy", if copy.shell_right_click_copy { "true" } else { "false" }.to_owned()));
@@ -1189,6 +1425,7 @@ impl Settings {
         fields.push(("diskAwareQueue", if copy.disk_aware_queue { "true" } else { "false" }.to_owned()));
         fields.push(("themeMode", escape_json_string(&copy.theme_mode)));
         fields.push(("windowGlass", if copy.window_glass { "true" } else { "false" }.to_owned()));
+        fields.push(("backgroundSource", escape_json_string(&copy.background_source)));
         fields.push(("backgroundImage", escape_json_string(&copy.background_image)));
         fields.push(("glassStrength", format!("{:.3}", copy.glass_strength)));
         fields.push(("backdropMaterial", escape_json_string(&copy.backdrop_material)));
@@ -1201,11 +1438,35 @@ impl Settings {
         fields.push(("popupMaterial", escape_json_string(&copy.popup_material)));
         fields.push(("accentColor", escape_json_string(&copy.accent_color)));
         fields.push(("backgroundColor", escape_json_string(&copy.background_color)));
+        fields.push(("colorThemePreset", escape_json_string(&copy.color_theme_preset)));
+        fields.push(("customCanvasColor", escape_json_string(&copy.custom_canvas_color)));
+        fields.push(("customSurfaceColor", escape_json_string(&copy.custom_surface_color)));
+        fields.push(("customSidebarColor", escape_json_string(&copy.custom_sidebar_color)));
+        fields.push(("customAccentHex", escape_json_string(&copy.custom_accent_hex)));
+        fields.push(("progressBarStyle", escape_json_string(&copy.progress_bar_style)));
+        fields.push(("sparklineColorScheme", escape_json_string(&copy.sparkline_color_scheme)));
+        fields.push(("cardCornerRadius", copy.card_corner_radius.to_string()));
+        fields.push(("buttonCornerRadius", copy.button_corner_radius.to_string()));
+        fields.push(("cardBorderWidth", copy.card_border_width.to_string()));
+        fields.push(("cardBorderGlow", format!("{:.3}", copy.card_border_glow)));
+        fields.push(("shadowDepth", escape_json_string(&copy.shadow_depth)));
+        fields.push(("uiDensity", escape_json_string(&copy.ui_density)));
+        fields.push(("sidebarWidthMode", escape_json_string(&copy.sidebar_width_mode)));
+        fields.push(("sidebarIndicatorStyle", escape_json_string(&copy.sidebar_indicator_style)));
+        fields.push(("progressBarHeight", copy.progress_bar_height.to_string()));
+        fields.push(("animationSpeed", escape_json_string(&copy.animation_speed)));
+        fields.push(("headingFontWeight", escape_json_string(&copy.heading_font_weight)));
+        fields.push(("listZebraStriping", if copy.list_zebra_striping { "true" } else { "false" }.to_owned()));
+        fields.push(("progressShimmer", if copy.progress_shimmer { "true" } else { "false" }.to_owned()));
         fields.push(("wanTransportPref", escape_json_string(&copy.wan_transport_pref)));
         fields.push(("lanTransportMode", escape_json_string(&copy.lan_transport_mode)));
         fields.push(("lanUdpFallbackTcp", if copy.lan_udp_fallback_tcp { "true" } else { "false" }.to_owned()));
         fields.push(("lanTcpPort", copy.lan_tcp_port.to_string()));
         fields.push(("lanShareCodePort", copy.lan_share_code_port.to_string()));
+        fields.push(("hotspotCustomPassword", escape_json_string(&copy.hotspot_custom_password)));
+        fields.push(("mobileShareAutoStart", if copy.mobile_share_auto_start { "true" } else { "false" }.to_owned()));
+        fields.push(("mobileShareQuickSave", if copy.mobile_share_quick_save { "true" } else { "false" }.to_owned()));
+        fields.push(("localsendPort", copy.localsend_port.to_string()));
         fields.push(("lanParallelStreams", copy.lan_parallel_streams.to_string()));
         fields.push(("lanUdpMtuPayload", copy.lan_udp_mtu_payload.to_string()));
         fields.push(("lanUdpWindowSize", copy.lan_udp_window_size.to_string()));
@@ -1222,6 +1483,9 @@ impl Settings {
             "lanReceiveConfirm",
             escape_json_string(&copy.lan_receive_confirm),
         ));
+        fields.push(("lanDedupeFiles", copy.lan_dedupe_files.to_string()));
+        fields.push(("lanPackFoldersZip", copy.lan_pack_folders_zip.to_string()));
+        fields.push(("lanExtractArchives", copy.lan_extract_archives.to_string()));
         fields.push(("lanSha256Verify", if copy.lan_sha256_verify { "true" } else { "false" }.to_owned()));
         fields.push(("lanResumeScpart", if copy.lan_resume_scpart { "true" } else { "false" }.to_owned()));
         fields.push(("lanPreallocateFile", if copy.lan_preallocate_file { "true" } else { "false" }.to_owned()));
@@ -1254,6 +1518,21 @@ impl Settings {
             "developerMode",
             if copy.developer_mode { "true" } else { "false" }.to_owned(),
         ));
+        fields.push(("remoteDefaultTimeoutSecs", copy.remote_default_timeout_secs.to_string()));
+        fields.push(("remoteRetryCount", copy.remote_retry_count.to_string()));
+        fields.push(("remoteKeepaliveEnabled", if copy.remote_keepalive_enabled { "true" } else { "false" }.to_owned()));
+        fields.push(("remoteKeepaliveSecs", copy.remote_keepalive_secs.to_string()));
+        fields.push(("remoteIpVersion", copy.remote_ip_version.to_string()));
+        fields.push(("remoteMinTlsVersion", copy.remote_min_tls_version.to_string()));
+        fields.push(("remoteMaxTlsVersion", copy.remote_max_tls_version.to_string()));
+        fields.push(("remoteReuseTlsSession", if copy.remote_reuse_tls_session { "true" } else { "false" }.to_owned()));
+        fields.push(("remoteHostKeyPolicy", copy.remote_host_key_policy.to_string()));
+        fields.push(("remoteUseUserKnownHosts", if copy.remote_use_user_known_hosts { "true" } else { "false" }.to_owned()));
+        fields.push(("remoteFtpPassive", if copy.remote_ftp_passive { "true" } else { "false" }.to_owned()));
+        fields.push(("remoteTransferMode", copy.remote_transfer_mode.to_string()));
+        fields.push(("remoteBufferSizeKb", copy.remote_buffer_size_kb.to_string()));
+        fields.push(("remoteCacheDirectory", if copy.remote_cache_directory { "true" } else { "false" }.to_owned()));
+        fields.push(("remoteMaxConcurrent", copy.remote_max_concurrent.to_string()));
 
         let mut json = String::with_capacity(2048);
         json.push_str("{\n");
@@ -1281,6 +1560,8 @@ impl Settings {
 
         let mut reader = JsonReader::new(json_text);
         let mut parsed = Self::defaults();
+        // Older profiles store only backgroundImage. Infer the source during normalization.
+        parsed.background_source.clear();
         let mut schema_version: u64 = 1;
 
         reader.parse_top_level_object(|key, r| {
@@ -1641,6 +1922,9 @@ impl Settings {
                     let val = r.read_u64(key, 0, 3)?;
                     parsed.speed_display_mode = val as u32;
                 }
+                "enhancedMedia" => parsed.enhanced_media = r.read_bool(key)?,
+                "cloudPlaceholderPolicy" => parsed.cloud_placeholder_policy =
+                    crate::core::types::CloudPlaceholderPolicy::parse(&r.read_string_no_nul(key)?),
                 "largeFetch" => {
                     parsed.large_fetch = r.read_bool(key)?;
                 }
@@ -1708,6 +1992,9 @@ impl Settings {
                 "windowGlass" => {
                     parsed.window_glass = r.read_bool(key)?;
                 }
+                "backgroundSource" => {
+                    parsed.background_source = r.read_string_no_nul(key)?;
+                }
                 "backgroundImage" => {
                     parsed.background_image = r.read_string_no_nul(key)?;
                 }
@@ -1758,6 +2045,68 @@ impl Settings {
                 "backgroundColor" => {
                     parsed.background_color = r.read_string_no_nul(key)?;
                 }
+                "colorThemePreset" => {
+                    parsed.color_theme_preset = r.read_string_no_nul(key)?;
+                }
+                "customCanvasColor" => {
+                    parsed.custom_canvas_color = r.read_string_no_nul(key)?;
+                }
+                "customSurfaceColor" => {
+                    parsed.custom_surface_color = r.read_string_no_nul(key)?;
+                }
+                "customSidebarColor" => {
+                    parsed.custom_sidebar_color = r.read_string_no_nul(key)?;
+                }
+                "customAccentHex" => {
+                    parsed.custom_accent_hex = r.read_string_no_nul(key)?;
+                }
+                "progressBarStyle" => {
+                    parsed.progress_bar_style = r.read_string_no_nul(key)?;
+                }
+                "sparklineColorScheme" => {
+                    parsed.sparkline_color_scheme = r.read_string_no_nul(key)?;
+                }
+                "cardCornerRadius" => {
+                    parsed.card_corner_radius = r.read_u64(key, 0, 20)? as u32;
+                }
+                "buttonCornerRadius" => {
+                    parsed.button_corner_radius = r.read_u64(key, 0, 20)? as u32;
+                }
+                "cardBorderWidth" => {
+                    parsed.card_border_width = r.read_u64(key, 0, 2)? as u32;
+                }
+                "cardBorderGlow" => {
+                    if let Ok(v) = r.parse_number()?.parse::<f32>() {
+                        parsed.card_border_glow = v.clamp(0.0, 1.0);
+                    }
+                }
+                "shadowDepth" => {
+                    parsed.shadow_depth = r.read_string_no_nul(key)?;
+                }
+                "uiDensity" => {
+                    parsed.ui_density = r.read_string_no_nul(key)?;
+                }
+                "sidebarWidthMode" => {
+                    parsed.sidebar_width_mode = r.read_string_no_nul(key)?;
+                }
+                "sidebarIndicatorStyle" => {
+                    parsed.sidebar_indicator_style = r.read_string_no_nul(key)?;
+                }
+                "progressBarHeight" => {
+                    parsed.progress_bar_height = r.read_u64(key, 4, 16)? as u32;
+                }
+                "animationSpeed" => {
+                    parsed.animation_speed = r.read_string_no_nul(key)?;
+                }
+                "headingFontWeight" => {
+                    parsed.heading_font_weight = r.read_string_no_nul(key)?;
+                }
+                "listZebraStriping" => {
+                    parsed.list_zebra_striping = r.read_bool(key)?;
+                }
+                "progressShimmer" => {
+                    parsed.progress_shimmer = r.read_bool(key)?;
+                }
                 "wanTransportPref" => {
                     parsed.wan_transport_pref = r.read_string_no_nul(key)?;
                 }
@@ -1772,6 +2121,18 @@ impl Settings {
                 }
                 "lanShareCodePort" => {
                     parsed.lan_share_code_port = r.read_u64(key, 1024, 65535)? as u16;
+                }
+                "hotspotCustomPassword" => {
+                    parsed.hotspot_custom_password = r.read_string_no_nul(key)?;
+                }
+                "mobileShareAutoStart" => {
+                    parsed.mobile_share_auto_start = r.read_bool(key)?;
+                }
+                "mobileShareQuickSave" => {
+                    parsed.mobile_share_quick_save = r.read_bool(key)?;
+                }
+                "localsendPort" => {
+                    parsed.localsend_port = r.read_u64(key, 1024, 65535)? as u16;
                 }
                 "lanParallelStreams" => {
                     parsed.lan_parallel_streams = r.read_u64(key, 1, 64)? as u32;
@@ -1812,6 +2173,9 @@ impl Settings {
                 "lanReceiveConfirm" => {
                     parsed.lan_receive_confirm = r.read_string_no_nul(key)?;
                 }
+                "lanDedupeFiles" => parsed.lan_dedupe_files = r.read_bool(key)?,
+                "lanPackFoldersZip" => parsed.lan_pack_folders_zip = r.read_bool(key)?,
+                "lanExtractArchives" => parsed.lan_extract_archives = r.read_bool(key)?,
                 "lanSha256Verify" => {
                     parsed.lan_sha256_verify = r.read_bool(key)?;
                 }
@@ -1895,6 +2259,51 @@ impl Settings {
                 }
                 "developerMode" => {
                     parsed.developer_mode = r.read_bool(key)?;
+                }
+                "remoteDefaultTimeoutSecs" => {
+                    parsed.remote_default_timeout_secs = r.read_u64(key, 5, 600)? as u32;
+                }
+                "remoteRetryCount" => {
+                    parsed.remote_retry_count = r.read_u64(key, 0, 10)? as u32;
+                }
+                "remoteKeepaliveEnabled" => {
+                    parsed.remote_keepalive_enabled = r.read_bool(key)?;
+                }
+                "remoteKeepaliveSecs" => {
+                    parsed.remote_keepalive_secs = r.read_u64(key, 5, 300)? as u32;
+                }
+                "remoteIpVersion" => {
+                    parsed.remote_ip_version = r.read_u64(key, 0, 2)? as u8;
+                }
+                "remoteMinTlsVersion" => {
+                    parsed.remote_min_tls_version = r.read_u64(key, 0, 3)? as u8;
+                }
+                "remoteMaxTlsVersion" => {
+                    parsed.remote_max_tls_version = r.read_u64(key, 0, 1)? as u8;
+                }
+                "remoteReuseTlsSession" => {
+                    parsed.remote_reuse_tls_session = r.read_bool(key)?;
+                }
+                "remoteHostKeyPolicy" => {
+                    parsed.remote_host_key_policy = r.read_u64(key, 0, 2)? as u8;
+                }
+                "remoteUseUserKnownHosts" => {
+                    parsed.remote_use_user_known_hosts = r.read_bool(key)?;
+                }
+                "remoteFtpPassive" => {
+                    parsed.remote_ftp_passive = r.read_bool(key)?;
+                }
+                "remoteTransferMode" => {
+                    parsed.remote_transfer_mode = r.read_u64(key, 0, 1)? as u8;
+                }
+                "remoteBufferSizeKb" => {
+                    parsed.remote_buffer_size_kb = r.read_u64(key, 64, 4096)? as u32;
+                }
+                "remoteCacheDirectory" => {
+                    parsed.remote_cache_directory = r.read_bool(key)?;
+                }
+                "remoteMaxConcurrent" => {
+                    parsed.remote_max_concurrent = r.read_u64(key, 1, 16)? as u32;
                 }
                 _ => {
                     // Unknown keys are ignored (forward compatibility).

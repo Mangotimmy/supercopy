@@ -1,6 +1,6 @@
 [package]
 name = "supercopy"
-version = "1.0.30"
+version = "1.0.35"
 edition = "2021"
 authors = ["SuperCopy Authors"]
 description = "High-performance native Windows file copy and move tool (Rust port of the Win32 + Direct2D original)"
@@ -61,11 +61,29 @@ tokio-util = { version = "0.7", features = ["rt"] }
 igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
 crab_nat = "0.8"
 mdns-sd = "0.13"
+blake3 = "1.5"
+supercopy-peer = { path = "crates/supercopy-peer" }
+lz4_flex = "=0.14.2"
+zstd = { version = "=0.14.5", default-features = false }
+tar = { version = "=0.4.47", default-features = false }
+zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sevenz-rust2 = { version = "=0.28.0", default-features = false, features = ["compress", "deflate", "ppmd", "bzip2"] }
+isomage = { version = "=2.1.0", features = ["raw", "ext", "fat", "exfat", "ntfs"] }
+
 
 [dependencies.windows]
 version = "0.58"
 features = [
     "Foundation_Numerics",
+    "Foundation_Collections",
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Devices_Bluetooth_Advertisement",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
+    "Security_Credentials",
+    "Storage_Streams",
+    "Win32_Storage_FileHistory",
     "implement",
     "Win32_Foundation",
     "Win32_Globalization",
@@ -73,6 +91,7 @@ features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -84,6 +103,7 @@ features = [
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
+    "Win32_Networking_NetworkListManager",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -122,7 +142,7 @@ features = [
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 0
 
 [profile.test]
 debug = 1
@@ -141,3 +161,12 @@ lto = "thin"
 codegen-units = 16
 panic = "unwind"
 strip = true
+
+# Keep all WinRT activation through the runtime loader, including generated projections.
+[patch.crates-io]
+windows-core = { path = "vendor/windows-core" }
+
+[workspace]
+members = ["shell-extension", "crates/supercopy-peer", "crates/supercopy-app"]
+default-members = ["."]
+resolver = "2"

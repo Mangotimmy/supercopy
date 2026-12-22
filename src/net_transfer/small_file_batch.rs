@@ -27,16 +27,18 @@ use windows::Win32::Storage::FileSystem::{CopyFileW, SetFileTime};
 
 /// Files `<= 256 KiB` are packed into `SmallFileBatch` streams; larger files use striped lanes.
 pub const SMALL_FILE_THRESHOLD_BYTES: u64 = 256 * 1024;
-/// Default reusable arena target size for one packed batch (`1 MiB`).
-pub const DEFAULT_BATCH_ARENA_BYTES: usize = 1024 * 1024;
-/// Unlimited-mode batch arena size (`2 MiB`).
-pub const UNLIMITED_BATCH_ARENA_BYTES: usize = 2 * 1024 * 1024;
+/// Default reusable arena target size for one packed batch (`2 MiB`).
+pub const DEFAULT_BATCH_ARENA_BYTES: usize = 2 * 1024 * 1024;
+/// Unlimited-mode batch arena size (`3.5 MiB`, safely under the `4 MiB` `MAX_DATA_CHUNK_LEN` wire cap).
+pub const UNLIMITED_BATCH_ARENA_BYTES: usize = 3_670_016;
 /// Bounded channel capacity for the streaming 100 GB directory walker.
 pub const STREAMING_WALKER_CHANNEL_CAP: usize = 4096;
 /// Periodic resume checkpoint interval (`256 MiB`).
 pub const RESUME_CHECKPOINT_INTERVAL_BYTES: u64 = 256 * 1024 * 1024;
-/// Default parallel disk writer worker count on the receiver (`6`, clamped to `4..=8`).
-pub const DEFAULT_RECEIVER_WRITER_THREADS: usize = 6;
+/// Default parallel disk writer worker count on the receiver (`16`, clamped to `4..=24`).
+pub const DEFAULT_RECEIVER_WRITER_THREADS: usize = 16;
+/// Default pipelined in-flight `SCFB` batch ACK window for high-BDP / 20ms+ RTT links.
+pub const DEFAULT_PACKED_ACK_WINDOW: usize = 8;
 
 /// Outer batch packet magic (`"SCFB"` = SuperCopy File Batch).
 pub const SMALL_BATCH_MAGIC: [u8; 4] = *b"SCFB";
@@ -172,7 +174,7 @@ impl Default for SmallFilePacker {
 
 impl SmallFilePacker {
     pub fn new(arena_limit: usize, min_savings_pct: u32) -> Self {
-        let cap = arena_limit.clamp(64 * 1024, MAX_DATA_CHUNK_LEN.min(2 * 1024 * 1024));
+        let cap = arena_limit.clamp(64 * 1024, MAX_DATA_CHUNK_LEN.saturating_sub(64 * 1024));
         Self {
             arena: Vec::with_capacity(cap),
             arena_limit: cap,
@@ -441,7 +443,7 @@ impl SmallFileBatchReceiver {
         Self {
             dest_root,
             dir_cache: Arc::new(DirCache::new()),
-            worker_count: worker_threads.clamp(4, 8),
+            worker_count: worker_threads.clamp(4, 24),
         }
     }
 
@@ -454,6 +456,13 @@ impl SmallFileBatchReceiver {
     /// and returns a single [`BatchAck`].
     pub fn write_batch(&self, packet: &SmallFileBatchPacket) -> Result<BatchAck, String> {
         let (buf_arc, slices) = unpack_small_file_batch(packet)?;
+        self.write_unpacked(packet, buf_arc, &slices)
+    }
+
+    pub(crate) fn write_unpacked(
+        &self, packet: &SmallFileBatchPacket, buf_arc: Arc<Vec<u8>>,
+        slices: &[UnpackedFileSlice],
+    ) -> Result<BatchAck, String> {
 
         // Phase 1: Sanitize EVERY path and batch-precreate unique parent directories BEFORE writing.
         let mut tasks: Vec<(PathBuf, Range<usize>, u64)> = Vec::with_capacity(slices.len());
@@ -465,13 +474,14 @@ impl SmallFileBatchReceiver {
                     unique_parents.insert(parent.to_path_buf());
                 }
             }
-            tasks.push((safe_target, s.byte_range, s.mtime_100ns));
+            tasks.push((safe_target, s.byte_range.clone(), s.mtime_100ns));
         }
         for dir in unique_parents {
             self.dir_cache.ensure_dir(&dir)?;
         }
 
-        // Phase 2: Dispatch zero-copy slice descriptors across 4..=8 parallel writer threads.
+        // Phase 2: Dispatch zero-copy slice descriptors across 4..=24 parallel writer threads
+        // using a lock-free atomic index (no per-file Mutex contention).
         let total_files = tasks.len() as u32;
         if tasks.is_empty() {
             return Ok(BatchAck {
@@ -481,33 +491,34 @@ impl SmallFileBatchReceiver {
         }
 
         let threads = self.worker_count.min(tasks.len()).max(1);
-        let queue = Arc::new(Mutex::new(tasks.into_iter()));
+        let tasks_arc = Arc::new(tasks);
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(threads);
 
         for idx in 0..threads {
-            let q = Arc::clone(&queue);
+            let tasks_ref = Arc::clone(&tasks_arc);
+            let cursor = Arc::clone(&next_idx);
             let data_ref = Arc::clone(&buf_arc);
             let h = thread::Builder::new()
                 .name(format!("sc-sf-writer-{idx}"))
                 .spawn(move || -> Result<(), String> {
                     loop {
-                        let item = {
-                            let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.next()
-                        };
-                        let Some((target, range, mtime)) = item else {
+                        let i = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some((target, range, mtime)) = tasks_ref.get(i) else {
                             break;
                         };
-                        let mut f = File::create(&target)
+                        let temp = ReceiveSibling::new(target)?;
+                        let mut f = File::create_new(&temp.0)
                             .map_err(|e| format!("Create {:?} failed: {e}", target))?;
-                        let slice = &data_ref[range];
+                        let slice = &data_ref[range.clone()];
                         if !slice.is_empty() {
                             f.write_all(slice)
                                 .map_err(|e| format!("Write {:?} failed: {e}", target))?;
                         }
-                        apply_file_mtime(&f, mtime);
+                        apply_file_mtime(&f, *mtime);
                         // Intentionally drop handle without per-file sync_all() so OS Page Cache coalesces writes.
                         drop(f);
+                        crate::net_transfer::engine::finalize_scpart_file_with_backoff(&temp.0, target, 0)?;
                     }
                     Ok(())
                 })
@@ -515,15 +526,109 @@ impl SmallFileBatchReceiver {
             handles.push(h);
         }
 
+        let mut failure = None;
         for h in handles {
-            h.join()
-                .map_err(|_| "Small-file writer thread panicked".to_string())??;
+            if let Err(error) = h.join().unwrap_or_else(|_| Err("Small-file writer thread panicked".into())) {
+                failure.get_or_insert(error);
+            }
         }
+        if let Some(error) = failure { return Err(error); }
 
         Ok(BatchAck {
             batch_id: packet.batch_id,
             files_written: total_files,
         })
+    }
+}
+
+/// One small file read in parallel by [`ParallelSmallFileReader`].
+pub struct PrefetchedSmallFile<M> {
+    pub meta: M,
+    pub path: PathBuf,
+    pub data: Result<Vec<u8>, String>,
+}
+
+/// Bounded multi-threaded small-file prefetching pool for P2P senders.
+///
+/// Overlaps disk `CreateFile` + `ReadFile` I/O across 8–12 reader threads with network framing and
+/// compression, while keeping memory bounded via a `sync_channel` (`<= 512` items in flight,
+/// at most ~128 MiB worst-case at 256 KiB/file).
+pub struct ParallelSmallFileReader<M: Send + 'static> {
+    rx: mpsc::Receiver<PrefetchedSmallFile<M>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl<M: Send + 'static> ParallelSmallFileReader<M> {
+    pub fn spawn(
+        items: Vec<(M, PathBuf, u64)>,
+        cancel: Arc<AtomicBool>,
+        reader_threads: usize,
+    ) -> Self {
+        let count = items.len();
+        let threads = reader_threads
+            .clamp(1, 16)
+            .min(count.max(1));
+        let (tx, rx) = mpsc::sync_channel::<PrefetchedSmallFile<M>>(512);
+        if count == 0 {
+            return Self {
+                rx,
+                workers: Vec::new(),
+            };
+        }
+        let work = Arc::new(Mutex::new(items.into_iter()));
+        let mut workers = Vec::with_capacity(threads);
+        for idx in 0..threads {
+            let work_ref = Arc::clone(&work);
+            let cancel_ref = Arc::clone(&cancel);
+            let tx_c = tx.clone();
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("sc-sf-reader-{idx}"))
+                .spawn(move || {
+                    loop {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next = {
+                            let mut guard = work_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.next()
+                        };
+                        let Some((meta, path, expected_size)) = next else {
+                            break;
+                        };
+                        let data = (|| -> Result<Vec<u8>, String> {
+                            let f = crate::net_transfer::engine::open_shared_read_resilient(&path)?;
+                            let mut buf = Vec::with_capacity(expected_size as usize);
+                            f.take(expected_size.saturating_add(1))
+                                .read_to_end(&mut buf)
+                                .map_err(|e| format!("Read small file {:?}: {e}", path))?;
+                            if buf.len() as u64 != expected_size {
+                                return Err("size changed mid-read".to_owned());
+                            }
+                            Ok(buf)
+                        })();
+                        if tx_c.send(PrefetchedSmallFile { meta, path, data }).is_err() {
+                            break;
+                        }
+                    }
+                })
+            {
+                workers.push(h);
+            }
+        }
+        drop(tx);
+        Self { rx, workers }
+    }
+
+    pub fn next_file(&self) -> Option<PrefetchedSmallFile<M>> {
+        self.rx.recv().ok()
+    }
+}
+
+impl<M: Send + 'static> Drop for ParallelSmallFileReader<M> {
+    fn drop(&mut self) {
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -542,6 +647,7 @@ pub struct DuplicateOfEntry {
 pub struct SessionDedupeTracker {
     /// First file seen for a given size (hashed lazily only when a second file has the same size).
     first_by_size: HashMap<u64, (String, PathBuf)>,
+    indexed_sizes: std::collections::HashSet<u64>,
     /// Fully hashed files keyed by `(size, sha256)` -> canonical `source_rel_path`.
     hashed: HashMap<(u64, [u8; 32]), String>,
 }
@@ -578,10 +684,11 @@ impl SessionDedupeTracker {
         }
         if let Some((first_rel, first_abs)) = self.first_by_size.get(&size).cloned() {
             // Ensure the first file of this size is hashed into `self.hashed`.
-            let first_digest = Self::hash_file(&first_abs)?;
-            self.hashed
-                .entry((size, first_digest))
-                .or_insert_with(|| first_rel.clone());
+            if !self.indexed_sizes.contains(&size) {
+                let first_digest = Self::hash_file(&first_abs)?;
+                self.hashed.insert((size, first_digest), first_rel);
+                self.indexed_sizes.insert(size);
+            }
 
             let cur_digest = Self::hash_file(abs_path)?;
             if let Some(existing_rel) = self.hashed.get(&(size, cur_digest)) {
@@ -616,22 +723,39 @@ pub fn apply_duplicate_local_clone(
     }
     let mut src_w: Vec<u16> = safe_src.as_os_str().to_string_lossy().encode_utf16().collect();
     src_w.push(0);
-    let mut dst_w: Vec<u16> = safe_dst.as_os_str().to_string_lossy().encode_utf16().collect();
+    let temp = ReceiveSibling::new(&safe_dst)?;
+    let mut dst_w: Vec<u16> = temp.0.as_os_str().to_string_lossy().encode_utf16().collect();
     dst_w.push(0);
 
     unsafe {
         CopyFileW(
             PCWSTR::from_raw(src_w.as_ptr()),
             PCWSTR::from_raw(dst_w.as_ptr()),
-            false,
+            true,
         )
         .map_err(|e| {
             format!(
                 "CopyFileW({} -> {}) failed: {e}",
                 entry.source_rel_path, entry.target_rel_path
             )
-        })
+        })?;
     }
+    if temp.0.metadata().map_err(|e| e.to_string())?.len() != entry.size {
+        return Err("Duplicate size changed during transfer".into());
+    }
+    crate::net_transfer::engine::finalize_scpart_file_with_backoff(&temp.0, &safe_dst, 0)
+}
+
+struct ReceiveSibling(PathBuf);
+impl ReceiveSibling {
+    fn new(target: &Path) -> Result<Self, String> {
+        let mut nonce = [0; 16];
+        crate::core::remote::ssh::cng::random_bytes(&mut nonce)?;
+        Ok(Self(target.with_file_name(format!(".sc-{:032x}.part", u128::from_ne_bytes(nonce)))))
+    }
+}
+impl Drop for ReceiveSibling {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
 /// One scanned item emitted by the streaming 100 GB directory walker.
@@ -1111,5 +1235,90 @@ mod tests {
         ResumeCheckpointTracker::remove_checkpoint_file(&ckpt_path);
         assert!(!ckpt_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_small_file_reader_and_pipelined_ack_window_under_20ms_rtt() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(DEFAULT_PACKED_ACK_WINDOW, 8);
+        assert_eq!(DEFAULT_RECEIVER_WRITER_THREADS, 16);
+
+        let root = scratch_dir("rtt20_pipeline");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let mut work = Vec::new();
+        for i in 0..64usize {
+            let rel = format!("sub_{}/file_{i:03}.bin", i % 4);
+            let p = src_dir.join(&rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let payload = vec![(i as u8).wrapping_mul(17); 4096];
+            fs::write(&p, &payload).unwrap();
+            work.push((rel, p, 4096u64));
+        }
+
+        let reader = ParallelSmallFileReader::spawn(work, Arc::new(AtomicBool::new(false)), 8);
+        // Use a small 64 KiB arena so 64 * 4 KiB = 256 KiB produces >= 4 batches to exercise pipelining.
+        let mut packer = SmallFilePacker::new(64 * 1024, DEFAULT_MIN_SAVINGS_PCT);
+        let mut packets = Vec::new();
+        while let Some(fetched) = reader.next_file() {
+            let data = fetched.data.expect("parallel read succeeds");
+            assert_eq!(data.len(), 4096);
+            if let Some(pkt) = packer.push_file(&fetched.meta, 0, &data).unwrap() {
+                packets.push(pkt);
+            }
+        }
+        if let Some(pkt) = packer.flush() {
+            packets.push(pkt);
+        }
+        assert!(packets.len() >= 4, "expected multiple SCFB batches");
+
+        // Simulate a 20ms RTT receiver channel with PACKED_ACK_WINDOW = 8 pipelining.
+        let (tx_pkt, rx_pkt) = mpsc::channel::<SmallFileBatchPacket>();
+        let (tx_ack, rx_ack) = mpsc::channel::<BatchAck>();
+        let dst_clone = dst_dir.clone();
+        let recv_thread = thread::spawn(move || {
+            let receiver = SmallFileBatchReceiver::new(dst_clone, DEFAULT_RECEIVER_WRITER_THREADS);
+            while let Ok(pkt) = rx_pkt.recv() {
+                // Simulated 20ms RTT delay before ACK arrives at sender.
+                thread::sleep(Duration::from_millis(20));
+                let ack = receiver.write_batch(&pkt).expect("write_batch succeeds");
+                tx_ack.send(ack).unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        let mut inflight = VecDeque::with_capacity(DEFAULT_PACKED_ACK_WINDOW);
+        let total_packets = packets.len();
+        for pkt in packets {
+            let bid = pkt.batch_id;
+            tx_pkt.send(pkt).unwrap();
+            inflight.push_back(bid);
+            if inflight.len() >= DEFAULT_PACKED_ACK_WINDOW {
+                let oldest = inflight.pop_front().unwrap();
+                let ack = rx_ack.recv().unwrap();
+                assert_eq!(ack.batch_id, oldest);
+            }
+        }
+        drop(tx_pkt);
+        while let Some(oldest) = inflight.pop_front() {
+            let ack = rx_ack.recv().unwrap();
+            assert_eq!(ack.batch_id, oldest);
+        }
+        recv_thread.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(total_packets >= 4);
+        // Verify every single file was written intact by the 16-thread receiver pool.
+        for i in 0..64usize {
+            let rel = format!("sub_{}/file_{i:03}.bin", i % 4);
+            let got = fs::read(dst_dir.join(&rel)).unwrap();
+            assert_eq!(got, vec![(i as u8).wrapping_mul(17); 4096]);
+        }
+        let _ = elapsed;
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -5,6 +5,7 @@ pub mod cloud;
 pub mod credentials;
 pub mod ftp;
 pub mod nfs;
+pub mod session_pool;
 pub mod ssh;
 pub mod webdav;
 

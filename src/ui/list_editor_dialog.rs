@@ -11,10 +11,6 @@ use std::path::Path;
 
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
-};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetDeviceCaps,
     GetSysColorBrush, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
@@ -270,22 +266,7 @@ pub fn show_pattern_list_editor(
     }
     .ok()?;
 
-    unsafe {
-        let dark_val: i32 = if dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-    }
+    crate::ui::fluent_dialog::apply_fluent_window_chrome(hwnd, dark);
 
     let font_face = to_wide("Segoe UI");
     let font = unsafe {
