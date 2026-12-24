@@ -239,13 +239,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             arch: arm64
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x64
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable # Override the Windows-only repository pin on macOS.
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -290,6 +292,8 @@ jobs:
     needs: check-new-commit
     if: needs.check-new-commit.outputs.should_build == 'true'
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable # Use the native Linux host toolchain.
     steps:
       - name: Checkout
         uses: actions/checkout@v6
