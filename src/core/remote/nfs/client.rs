@@ -25,13 +25,13 @@ use super::protocol::{
     encode_create_args, encode_dirop_args, encode_getattr_args, encode_mkdir_args,
     encode_mount_args, encode_read_args, encode_readdir_args, encode_readdirplus_args,
     encode_rename_args, encode_umount_args, encode_write_args, parse_create_reply,
-    parse_getattr_reply, parse_lookup_reply, parse_mount_reply, parse_read_reply,
-    parse_readdir_reply, parse_readdirplus_reply, parse_remove_reply, parse_rename_reply,
-    parse_write_reply, reply_status, FileHandle, MountResult, NfsAttrs, NfsEntry, ReadResult,
-    WriteResult, FILE_SYNC, MOUNT_PROGRAM, MOUNT_VERSION, MOUNTPROC3_MNT, MOUNTPROC3_UMNT,
-    NFSPROC3_CREATE, NFSPROC3_GETATTR, NFSPROC3_LOOKUP, NFSPROC3_MKDIR, NFSPROC3_READ,
-    NFSPROC3_READDIR, NFSPROC3_READDIRPLUS, NFSPROC3_REMOVE, NFSPROC3_RENAME, NFSPROC3_RMDIR,
-    NFSPROC3_WRITE, NFS3ERR_NOTSUPP, NFS_PROGRAM, NFS_VERSION,
+    parse_export_reply, parse_getattr_reply, parse_lookup_reply, parse_mount_reply,
+    parse_read_reply, parse_readdir_reply, parse_readdirplus_reply, parse_remove_reply,
+    parse_rename_reply, parse_write_reply, reply_status, FileHandle, MountResult, NfsAttrs,
+    NfsEntry, ReadResult, WriteResult, FILE_SYNC, MOUNT_PROGRAM, MOUNT_VERSION, MOUNTPROC3_EXPORT,
+    MOUNTPROC3_MNT, MOUNTPROC3_UMNT, NFSPROC3_CREATE, NFSPROC3_GETATTR, NFSPROC3_LOOKUP,
+    NFSPROC3_MKDIR, NFSPROC3_READ, NFSPROC3_READDIR, NFSPROC3_READDIRPLUS, NFSPROC3_REMOVE,
+    NFSPROC3_RENAME, NFSPROC3_RMDIR, NFSPROC3_WRITE, NFS3ERR_NOTSUPP, NFS_PROGRAM, NFS_VERSION,
 };
 use super::rpc::{resolve_port, RpcAuth, RpcTransport, TcpTransport};
 
@@ -73,6 +73,39 @@ impl NfsClient {
     ) -> Result<NfsSession, String> {
         NfsSession::connect(host, port, mount_port, export, uid, gid)
     }
+
+    /// Mounts `export` on `host` honoring a custom per-RPC timeout in seconds.
+    pub fn connect_with_timeout(
+        &self,
+        host: &str,
+        port: u16,
+        mount_port: u16,
+        export: &str,
+        uid: u32,
+        gid: u32,
+        timeout_secs: u64,
+    ) -> Result<NfsSession, String> {
+        NfsSession::connect_with_timeout(host, port, mount_port, export, uid, gid, timeout_secs)
+    }
+
+    /// Queries `MOUNTPROC3_EXPORT` (RFC 1813) on `host` to list exported directories for UI suggestions.
+    pub fn list_exports(&self, host: &str, timeout_secs: u64) -> Result<Vec<String>, String> {
+        let timeout = Duration::from_secs(timeout_secs.clamp(2, 30));
+        let mount_port = resolve_port(
+            host,
+            0,
+            MOUNT_PROGRAM,
+            MOUNT_VERSION,
+            DEFAULT_MOUNT_PORT,
+            timeout,
+        );
+        let mut mount = TcpTransport::connect(host, mount_port, timeout, RpcAuth::unix(0, 0))
+            .map_err(|e| format!("NFS MOUNT service connection to {host}:{mount_port} failed: {e}"))?;
+        let body = mount
+            .call(MOUNT_PROGRAM, MOUNT_VERSION, MOUNTPROC3_EXPORT, &[])
+            .map_err(|e| format!("NFS MOUNTPROC3_EXPORT failed: {e}"))?;
+        parse_export_reply(&body)
+    }
 }
 
 /// A mounted NFSv3 export.
@@ -95,7 +128,20 @@ impl NfsSession {
         uid: u32,
         gid: u32,
     ) -> Result<Self, String> {
-        let timeout = Duration::from_secs(NFS_TIMEOUT_SECS);
+        Self::connect_with_timeout(host, port, mount_port, export, uid, gid, NFS_TIMEOUT_SECS)
+    }
+
+    /// Connects the MOUNT and NFS transports with an explicit per-RPC timeout in seconds.
+    pub fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        mount_port: u16,
+        export: &str,
+        uid: u32,
+        gid: u32,
+        timeout_secs: u64,
+    ) -> Result<Self, String> {
+        let timeout = Duration::from_secs(timeout_secs.clamp(3, 300));
         let mount_port = resolve_port(
             host,
             mount_port,

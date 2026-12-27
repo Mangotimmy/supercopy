@@ -176,6 +176,70 @@ pub enum FluentModalKind {
     PhoneWebRemote,
     /// Modern Win11 ContentDialog for Daily / Frequent & Recent Folder Paths (`Ctrl+R`).
     QuickFolders,
+    /// Fluent ContentDialog for Android Quick Share QR Pairing (`quickshare.google/qrcode#key=...`).
+    QuickShareQr,
+    /// Fluent ContentDialog for Google Account OAuth 2.0 & Google Drive Bidirectional Transfer.
+    GoogleAccount,
+    /// Fluent ContentDialog for Windows Diagnostics & Troubleshooter (render, network/SMB, config, crash/hang logs).
+    DiagnosticsTroubleshooter,
+    /// Fluent ContentDialog displaying grouped keyboard shortcuts (`Ctrl+/`).
+    ShortcutsHelp,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct P2pFallbackHintView {
+    pub visible: bool,
+    pub detail: String,
+    pub expanded: bool,
+    pub dismiss_session: bool,
+    /// Up to 4 quick-switch actions: `(localized_label, action_code)`.
+    pub actions: Vec<(String, u8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SnackbarView {
+    pub visible: bool,
+    pub message: String,
+    pub action_label: String,
+    pub is_error: bool,
+    pub progress01: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecoveryBannerView {
+    pub visible: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalDiagnosticsView {
+    pub running: bool,
+    pub items: Vec<crate::platform::troubleshooter::DiagnosticCheckItem>,
+    pub incident_logs: Vec<String>,
+    pub selected_log: usize,
+    pub log_preview: String,
+    pub status_line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalQuickShareQrView {
+    pub url: String,
+    pub qr: Option<crate::net_transfer::http_fallback::QrMatrix>,
+    pub copied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModalGoogleAccountView {
+    pub signed_in: bool,
+    pub client_configured: bool,
+    pub signing_in: bool,
+    pub loading_files: bool,
+    pub email: String,
+    pub name: String,
+    pub folder_name: String,
+    pub status: String,
+    pub files: Vec<crate::net_transfer::google_drive::DriveFileEntry>,
+    pub selected: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -475,6 +539,12 @@ pub struct UiModel {
     pub lan: LanTransferViewModel,
     /// Continuous 0.0..1.0 animation phase for active transfer flying-file & shimmer effects.
     pub transfer_anim_phase: f32,
+    /// Active special-month seasonal theme (if selected and unlocked in the current month).
+    pub seasonal_theme: Option<theme::SeasonalTheme>,
+    /// Continuous animation phase (seconds) for seasonal ambient backdrop effects.
+    pub seasonal_anim_phase: f32,
+    pub seasonal_ambient: Vec<crate::ui::seasonal_decor::AmbientParticle>,
+    pub seasonal_bursts: Vec<crate::ui::seasonal_decor::BurstParticle>,
     pub nav_pill_y: f32,
     pub page_anim_t: f32,
     pub cursor_x: f32,
@@ -580,6 +650,36 @@ pub struct UiModel {
     pub modal_quick_mount: ModalQuickMountView,
     pub modal_phone_remote: ModalPhoneRemoteView,
     pub modal_quick_folders: ModalQuickFoldersView,
+    pub modal_qs_qr: ModalQuickShareQrView,
+    pub modal_google_account: ModalGoogleAccountView,
+    pub modal_diagnostics: ModalDiagnosticsView,
+    pub p2p_hint: P2pFallbackHintView,
+    pub snackbar: SnackbarView,
+    pub recovery_banner: RecoveryBannerView,
+    pub theme_popover_open: bool,
+    pub visible_seasonal_themes: Vec<theme::SeasonalTheme>,
+    pub seasonal_easter_egg_unlocked: bool,
+    pub title_accessory_theme: Option<theme::SeasonalTheme>,
+    pub title_hat_wiggle_t: f32,
+    pub title_hat_bounce_t: f32,
+    pub seasonal_decorations_enabled: bool,
+    pub seasonal_backdrop_enabled: bool,
+    pub mini_mode: bool,
+    pub history_filter: u8,
+    pub recent_dest_chips: Vec<String>,
+    pub home_stats_today: u32,
+    pub home_stats_bytes_text: String,
+    pub home_stats_peak_text: String,
+    pub browser_inspector_open: bool,
+    pub browser_inspector_title: String,
+    pub browser_inspector_meta: String,
+    pub browser_inspector_preview: String,
+    pub browser_inspector_hash: String,
+    pub runway_text: String,
+    pub runway_used01: f32,
+    pub runway_transfer01: f32,
+    pub runway_insufficient: bool,
+    pub bottleneck_label: String,
 }
 
 /// Visual snapshot of a removed file row animating out to the right.
@@ -624,6 +724,7 @@ pub struct RemoteSitesViewModel {
     pub transfer_mode_label: String,
     pub buffer_size_label: String,
     pub status_text: String,
+    pub status_recovery: crate::core::remote::error::RecoveryHint,
     pub testing: bool,
     pub pro_active: bool,
     pub smb_scanning: bool,
@@ -632,6 +733,12 @@ pub struct RemoteSitesViewModel {
     pub field_texts: [String; 8],
     /// Index (`0..8`) of the Site Manager input whose native `EDIT` HWND is actively focused, if any.
     pub focused_field: Option<u8>,
+    /// Live mount-path suggestions `(path, badge_label)` shown under `site_field_path`.
+    pub path_suggestions: Vec<(String, String)>,
+    pub path_suggest_selected: usize,
+    pub path_suggest_open: bool,
+    /// Optional autocorrect feedback line (`"Auto-corrected UNC path: ..."`).
+    pub autocorrect_notice: Option<String>,
 }
 
 impl Default for RemoteSitesViewModel {
@@ -659,12 +766,17 @@ impl Default for RemoteSitesViewModel {
             transfer_mode_label: String::new(),
             buffer_size_label: String::new(),
             status_text: String::new(),
+            status_recovery: crate::core::remote::error::RecoveryHint::None,
             testing: false,
             pro_active: false,
             smb_scanning: false,
             smb_hosts: Vec::new(),
             field_texts: Default::default(),
             focused_field: None,
+            path_suggestions: Vec::new(),
+            path_suggest_selected: 0,
+            path_suggest_open: false,
+            autocorrect_notice: None,
         }
     }
 }
@@ -772,6 +884,8 @@ pub struct LanTransferViewModel {
     pub hotspot_session: bool,
     pub mobile_share_active: bool,
     pub mobile_quick_save: bool,
+    pub official_quick_share_running: bool,
+    pub google_signed_in: bool,
     pub mobile_banner_text: String,
     pub mobile_banner_alpha: f32,
     pub local_ips_text: String,
@@ -1104,6 +1218,10 @@ impl Default for UiModel {
             remote_sites: RemoteSitesViewModel::default(),
             lan: LanTransferViewModel::default(),
             transfer_anim_phase: 0.0,
+            seasonal_theme: None,
+            seasonal_anim_phase: 0.0,
+            seasonal_ambient: Vec::new(),
+            seasonal_bursts: Vec::new(),
             nav_pill_y: -1.0,
             page_anim_t: 1.0,
             cursor_x: -1000.0,
@@ -1157,6 +1275,36 @@ impl Default for UiModel {
             modal_quick_mount: ModalQuickMountView::default(),
             modal_phone_remote: ModalPhoneRemoteView::default(),
             modal_quick_folders: ModalQuickFoldersView::default(),
+            modal_qs_qr: ModalQuickShareQrView::default(),
+            modal_google_account: ModalGoogleAccountView::default(),
+            modal_diagnostics: ModalDiagnosticsView::default(),
+            p2p_hint: P2pFallbackHintView::default(),
+            snackbar: SnackbarView::default(),
+            recovery_banner: RecoveryBannerView::default(),
+            theme_popover_open: false,
+            visible_seasonal_themes: Vec::new(),
+            seasonal_easter_egg_unlocked: false,
+            title_accessory_theme: None,
+            title_hat_wiggle_t: 0.0,
+            title_hat_bounce_t: 0.0,
+            seasonal_decorations_enabled: true,
+            seasonal_backdrop_enabled: true,
+            mini_mode: false,
+            history_filter: 0,
+            recent_dest_chips: Vec::new(),
+            home_stats_today: 0,
+            home_stats_bytes_text: String::new(),
+            home_stats_peak_text: String::new(),
+            browser_inspector_open: false,
+            browser_inspector_title: String::new(),
+            browser_inspector_meta: String::new(),
+            browser_inspector_preview: String::new(),
+            browser_inspector_hash: String::new(),
+            runway_text: String::new(),
+            runway_used01: 0.0,
+            runway_transfer01: 0.0,
+            runway_insufficient: false,
+            bottleneck_label: String::new(),
             active_graph_expanded: false,
             use_windows_file_icons: true,
             show_transfer_arrival_effect: true,
@@ -1685,6 +1833,8 @@ pub struct Renderer {
     background_failed: std::cell::Cell<bool>,
     /// Cached Liquid Glass card material (settings page).
     liquid_glass: crate::ui::liquid_glass::LiquidGlass,
+    /// Lazy WIC-decoded Nano Banana seasonal art cache (6 holiday themes × 7 slots).
+    seasonal_cache: std::cell::RefCell<crate::ui::seasonal_decor::SeasonalDecorCache>,
 }
 
 impl Renderer {
@@ -1757,6 +1907,9 @@ impl Renderer {
             live_cubism: std::cell::RefCell::new(crate::ui::live2d_cubism::CubismRuntime::default()),
             background_failed: std::cell::Cell::new(false),
             liquid_glass: crate::ui::liquid_glass::LiquidGlass::default(),
+            seasonal_cache: std::cell::RefCell::new(
+                crate::ui::seasonal_decor::SeasonalDecorCache::new(),
+            ),
         }
     }
 
@@ -2330,6 +2483,7 @@ impl Renderer {
         *self.background_bitmap.borrow_mut() = None;
         self.live_puppet.borrow_mut().clear();
         self.live_cubism.borrow_mut().clear_device_resources();
+        self.seasonal_cache.borrow_mut().release_resources();
         self.background_failed.set(false);
         self.liquid_glass.invalidate();
         self.d2d_backend = None;
@@ -2477,6 +2631,7 @@ impl Renderer {
         *self.background_bitmap.borrow_mut() = None;
         self.live_puppet.borrow_mut().clear();
         self.live_cubism.borrow_mut().clear_device_resources();
+        self.seasonal_cache.borrow_mut().release_resources();
         self.background_failed.set(false);
         self.liquid_glass.invalidate();
     }
@@ -2536,11 +2691,16 @@ impl Renderer {
         self.set_accent_color(effective_accent);
 
         // Built-in theme preset colors (shared with settings_view.rs) + WCAG 2.1 AA contrast derivation.
+        let effective_preset = theme::effective_color_theme_preset(
+            &s.color_theme_preset,
+            theme::current_local_month(),
+        );
+        let is_seasonal_preset = theme::SeasonalTheme::from_preset(effective_preset).is_some();
         for (pal_idx, is_dark) in [(0usize, false), (1usize, true)] {
             let pal = &mut self.palette_colors[pal_idx];
-            let preset = theme::preset_theme_colors(&s.color_theme_preset, is_dark);
+            let preset = theme::preset_theme_colors(effective_preset, is_dark);
             let is_builtin_non_default = matches!(
-                s.color_theme_preset.as_str(),
+                effective_preset,
                 "nord"
                     | "dracula"
                     | "catppuccin"
@@ -2556,8 +2716,8 @@ impl Renderer {
             let custom_sidebar = theme::parse_hex_rgb(&s.custom_sidebar_color);
             let custom_accent = theme::parse_hex_rgb(&s.custom_accent_hex);
 
-            // Apply dark presets to the dark palette; custom overrides apply to both palettes.
-            if is_dark && is_builtin_non_default {
+            // Apply dark presets to the dark palette; seasonal presets & custom overrides apply to both palettes.
+            if (is_dark && is_builtin_non_default) || is_seasonal_preset {
                 pal.colors[theme::token_index(ColorToken::Canvas)] = theme::Color::new(preset.canvas, 1.0);
                 pal.colors[theme::token_index(ColorToken::Surface)] = theme::Color::new(preset.surface, 1.0);
                 pal.colors[theme::token_index(ColorToken::SurfaceRaised)] = theme::Color::new(preset.surface_raised, 1.0);
@@ -6207,6 +6367,22 @@ impl Renderer {
                 self.fill_rect(layout.client, ColorToken::Canvas);
             }
         }
+        if let Some(seasonal) = model.seasonal_theme {
+            self.draw_seasonal_animation(
+                layout.client,
+                seasonal,
+                model,
+                is_system_backdrop && uses_mica && self.system_backdrop_active(),
+            );
+        } else if !model.seasonal_bursts.is_empty() {
+            if let Some(acc) = model.title_accessory_theme {
+                self.draw_seasonal_bursts_only(acc, model);
+            }
+        }
+        if model.mini_mode {
+            self.draw_fluent_mini_mode(layout, model);
+            return;
+        }
         if model.sidebar_tab != 2 {
             self.draw_fluent_sidebar(layout, model);
         }
@@ -6256,6 +6432,18 @@ impl Renderer {
         }
         if model.search_open && model.sidebar_tab != 2 {
             self.draw_fluent_search(layout, model);
+        }
+        if model.theme_popover_open && model.modal_kind == FluentModalKind::None {
+            self.draw_quick_theme_popover(layout, model);
+        }
+        if model.recovery_banner.visible && model.modal_kind == FluentModalKind::None {
+            self.draw_recovery_banner(layout, model);
+        }
+        if model.p2p_hint.visible && model.modal_kind == FluentModalKind::None {
+            self.draw_p2p_fallback_hint_card(layout, model);
+        }
+        if model.snackbar.visible && model.modal_kind == FluentModalKind::None {
+            self.draw_fluent_snackbar(layout, model);
         }
         if model.modal_kind != FluentModalKind::None {
             self.draw_fluent_modal(layout, model);
@@ -8160,7 +8348,327 @@ impl Renderer {
         }
     }
 
-    /// Translucent brush for overlays, reusing a cached GPU solid brush via `SetColor`
+    /// Draws Nano Banana seasonal backdrop (respecting Mica/Acrylic transparency), corner ornament,
+    /// interactive floating 3D sprite particles (with vector fallback), and celebratory bursts.
+    fn draw_seasonal_animation(
+        &self,
+        client: D2D_RECT_F,
+        seasonal: theme::SeasonalTheme,
+        model: &UiModel,
+        uses_system_backdrop: bool,
+    ) {
+        use crate::ui::seasonal_decor::SeasonalDecorSlot;
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let w = (client.right - client.left).max(1.0);
+        let h = (client.bottom - client.top).max(1.0);
+        let t = if model.reduced_motion {
+            0.0
+        } else {
+            model.seasonal_anim_phase
+        };
+        let dark = self.active_palette == 1;
+
+        // 1. Subtle Nano Banana seasonal ambient backdrop (Invariant 18: low alpha over Mica/Acrylic)
+        if model.seasonal_backdrop_enabled {
+            let mut cache = self.seasonal_cache.borrow_mut();
+            if let Some(bmp) = cache.get_or_decode(target, seasonal, SeasonalDecorSlot::Backdrop) {
+                let bmp_sz = unsafe { bmp.GetSize() };
+                if bmp_sz.width > 1.0 && bmp_sz.height > 1.0 {
+                    // Aspect-fill (cover) without stretching
+                    let scale = (w / bmp_sz.width).max(h / bmp_sz.height);
+                    let dw = bmp_sz.width * scale;
+                    let dh = bmp_sz.height * scale;
+                    let dst = theme::rect(
+                        client.left + (w - dw) * 0.5,
+                        client.top + (h - dh) * 0.5,
+                        client.left + (w + dw) * 0.5,
+                        client.top + (h + dh) * 0.5,
+                    );
+                    let opacity = if uses_system_backdrop {
+                        if dark { 0.16 } else { 0.14 }
+                    } else if dark {
+                        0.28
+                    } else {
+                        0.24
+                    };
+                    let _clip = AxisClip::new(target, client);
+                    unsafe {
+                        target.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            opacity,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !model.seasonal_decorations_enabled {
+            if !model.seasonal_bursts.is_empty() {
+                self.draw_seasonal_bursts_only(seasonal, model);
+            }
+            return;
+        }
+
+        // 2. Subtle transparent corner ornament (bottom-right framing, never blocks controls)
+        {
+            let mut cache = self.seasonal_cache.borrow_mut();
+            if let Some(corner_bmp) =
+                cache.get_or_decode(target, seasonal, SeasonalDecorSlot::Corner)
+            {
+                let orn = (w.min(h) * 0.24).clamp(110.0, 210.0);
+                let bob = if model.reduced_motion {
+                    0.0
+                } else {
+                    (t * 0.9).sin() * 3.0
+                };
+                let dst = theme::rect(
+                    client.right - orn - 10.0,
+                    client.bottom - orn - 44.0 + bob,
+                    client.right - 10.0,
+                    client.bottom - 44.0 + bob,
+                );
+                unsafe {
+                    target.DrawBitmap(
+                        corner_bmp,
+                        Some(&dst),
+                        if dark { 0.42 } else { 0.36 },
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // 3. Theme-specific subtle top accent (fairy lights for Christmas, swaying lanterns for CNY)
+        match seasonal {
+            theme::SeasonalTheme::Christmas => {
+                let light_colors = [0xFFD166u32, 0xEF476F, 0x2ECC71, 0x7CC6FE];
+                let count = ((w / 64.0) as usize).clamp(4, 22);
+                for i in 0..count {
+                    let x = client.left + (i as f32 + 0.5) * (w / count as f32);
+                    let y = client.top + theme::K_FLUENT_TITLE_BAR_HEIGHT + 4.0 + ((i % 2) as f32) * 3.0;
+                    let twinkle = 0.45 + 0.55 * (t * 2.2 + i as f32 * 1.15).sin().abs();
+                    let rgb = light_colors[i % light_colors.len()];
+                    if let Some(glow) = self.overlay_brush(rgb, twinkle * (if dark { 0.22 } else { 0.16 })) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x, y },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        unsafe { target.FillEllipse(&ell, &glow) };
+                    }
+                    if let Some(core) = self.overlay_brush(rgb, twinkle * 0.68) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x, y },
+                            radiusX: 2.3,
+                            radiusY: 2.3,
+                        };
+                        unsafe { target.FillEllipse(&ell, &core) };
+                    }
+                }
+            }
+            theme::SeasonalTheme::ChineseNewYear => {
+                let lantern_xs = [
+                    (client.right - 96.0).max(client.left + 160.0),
+                    (client.right - 44.0).max(client.left + 210.0),
+                ];
+                for (idx, base_x) in lantern_xs.iter().copied().enumerate() {
+                    let sway = (t * 1.35 + idx as f32 * 1.1).sin() * 5.0;
+                    let top_y = client.top + theme::K_FLUENT_TITLE_BAR_HEIGHT;
+                    let cy = top_y + if idx % 2 == 0 { 26.0 } else { 38.0 };
+                    let cx = base_x + sway;
+                    if let Some(cord) = self.overlay_brush(0xF5C542, if dark { 0.48 } else { 0.55 }) {
+                        unsafe {
+                            target.DrawLine(
+                                D2D_POINT_2F { x: base_x, y: top_y },
+                                D2D_POINT_2F { x: cx, y: cy - 10.0 },
+                                &cord,
+                                1.2,
+                                None,
+                            );
+                            target.DrawLine(
+                                D2D_POINT_2F { x: cx, y: cy + 10.0 },
+                                D2D_POINT_2F { x: cx + sway * 0.35, y: cy + 20.0 },
+                                &cord,
+                                1.5,
+                                None,
+                            );
+                        }
+                    }
+                    if let Some(glow) = self.overlay_brush(0xFF8C42, if dark { 0.16 } else { 0.11 }) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 17.0,
+                            radiusY: 15.0,
+                        };
+                        unsafe { target.FillEllipse(&ell, &glow) };
+                    }
+                    if let Some(body) = self.overlay_brush(0xD92626, if dark { 0.48 } else { 0.36 }) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 11.0,
+                            radiusY: 9.0,
+                        };
+                        unsafe { target.FillEllipse(&ell, &body) };
+                    }
+                    if let Some(cap) = self.overlay_brush(0xF5C542, if dark { 0.58 } else { 0.48 }) {
+                        let top_cap = theme::rect(cx - 4.5, cy - 10.5, cx + 4.5, cy - 8.0);
+                        let bot_cap = theme::rect(cx - 4.0, cy + 8.0, cx + 4.0, cy + 10.5);
+                        unsafe {
+                            target.FillRectangle(&top_cap, &cap);
+                            target.FillRectangle(&bot_cap, &cap);
+                        }
+                    }
+                }
+            }
+            theme::SeasonalTheme::Easter
+            | theme::SeasonalTheme::Sakura
+            | theme::SeasonalTheme::MidAutumn
+            | theme::SeasonalTheme::Halloween => {}
+        }
+
+        // 4. Depth-layered interactive Nano Banana 3D sprites from SeasonalParticleEngine
+        let mut cache = self.seasonal_cache.borrow_mut();
+        let bmp_a = cache
+            .get_or_decode(target, seasonal, SeasonalDecorSlot::SpriteA)
+            .cloned();
+        let bmp_b = cache
+            .get_or_decode(target, seasonal, SeasonalDecorSlot::SpriteB)
+            .cloned();
+        drop(cache);
+
+        let fallback_rgb = seasonal.accent_shimmer_colors().0;
+        let _clip = AxisClip::new(target, client);
+        for p in &model.seasonal_ambient {
+            let sz = 14.0 + p.depth * 18.0;
+            let half = sz * 0.5;
+            let alpha = (0.16 + p.depth * (if dark { 0.36 } else { 0.32 })).clamp(0.10, 0.58);
+            let bmp = if p.sprite_kind == 0 {
+                bmp_a.as_ref()
+            } else {
+                bmp_b.as_ref()
+            };
+            if let Some(bmp) = bmp {
+                let rad = p.rot_deg.to_radians();
+                let (s, c) = rad.sin_cos();
+                let rot = Matrix3x2 {
+                    M11: c,
+                    M12: s,
+                    M21: -s,
+                    M22: c,
+                    M31: p.x - c * p.x + s * p.y,
+                    M32: p.y - s * p.x - c * p.y,
+                };
+                let _xf = TransformScope::new(target, rot);
+                let dst = theme::rect(p.x - half, p.y - half, p.x + half, p.y + half);
+                unsafe {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&dst),
+                        alpha,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            } else if let Some(br) = self.overlay_brush(fallback_rgb, alpha) {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: p.x, y: p.y },
+                    radiusX: half * 0.4,
+                    radiusY: half * 0.4,
+                };
+                unsafe { target.FillEllipse(&ell, &br) };
+            }
+        }
+
+        // 5. Celebratory burst particles (title hat click / transfer completion)
+        if !model.seasonal_bursts.is_empty() {
+            self.draw_seasonal_bursts_with_bitmaps(
+                target,
+                bmp_a.as_ref(),
+                bmp_b.as_ref(),
+                fallback_rgb,
+                &model.seasonal_bursts,
+            );
+        }
+    }
+
+    fn draw_seasonal_bursts_only(&self, theme_id: theme::SeasonalTheme, model: &UiModel) {
+        use crate::ui::seasonal_decor::SeasonalDecorSlot;
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let mut cache = self.seasonal_cache.borrow_mut();
+        let bmp_a = cache
+            .get_or_decode(target, theme_id, SeasonalDecorSlot::SpriteA)
+            .cloned();
+        let bmp_b = cache
+            .get_or_decode(target, theme_id, SeasonalDecorSlot::SpriteB)
+            .cloned();
+        drop(cache);
+        self.draw_seasonal_bursts_with_bitmaps(
+            target,
+            bmp_a.as_ref(),
+            bmp_b.as_ref(),
+            theme_id.accent_shimmer_colors().0,
+            &model.seasonal_bursts,
+        );
+    }
+
+    fn draw_seasonal_bursts_with_bitmaps(
+        &self,
+        target: &ID2D1RenderTarget,
+        bmp_a: Option<&ID2D1Bitmap>,
+        bmp_b: Option<&ID2D1Bitmap>,
+        fallback_rgb: u32,
+        bursts: &[crate::ui::seasonal_decor::BurstParticle],
+    ) {
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        for b in bursts {
+            let life01 = (b.life / b.max_life.max(0.05)).clamp(0.0, 1.0);
+            let alpha = (1.0 - life01 * life01).clamp(0.0, 1.0) * 0.92;
+            let scale = 0.75 + 0.35 * (1.0 - life01);
+            let half = b.size * scale * 0.5;
+            let bmp = if b.sprite_kind == 0 { bmp_a } else { bmp_b };
+            if let Some(bmp) = bmp {
+                let rad = b.rot_deg.to_radians();
+                let (s, c) = rad.sin_cos();
+                let rot = Matrix3x2 {
+                    M11: c,
+                    M12: s,
+                    M21: -s,
+                    M22: c,
+                    M31: b.x - c * b.x + s * b.y,
+                    M32: b.y - s * b.x - c * b.y,
+                };
+                let _xf = TransformScope::new(target, rot);
+                let dst = theme::rect(b.x - half, b.y - half, b.x + half, b.y + half);
+                unsafe {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&dst),
+                        alpha,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            } else if let Some(br) = self.overlay_brush(fallback_rgb, alpha) {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: b.x, y: b.y },
+                    radiusX: half * 0.5,
+                    radiusY: half * 0.5,
+                };
+                unsafe { target.FillEllipse(&ell, &br) };
+            }
+        }
+    }
+
     /// to avoid per-frame COM/GPU allocations.
     fn overlay_brush(&self, rgb: u32, alpha: f32) -> Option<ID2D1SolidColorBrush> {
         let color = theme::to_d2d1(theme::rgb(rgb, alpha.clamp(0.0, 1.0)));
@@ -8270,7 +8778,7 @@ impl Renderer {
             self.fill_radial_bloom(width * 0.08, height * 0.88, radius * 0.8, 0xDCEBFF, 0.70);
         }
 
-        self.draw_string(
+        self.draw_branded_app_title(
             if model.app_title.is_empty() {
                 "SuperCopy"
             } else {
@@ -8279,9 +8787,8 @@ impl Renderer {
             FontRole::Hero,
             TextAlign::Center,
             layout.startup_title,
-            ColorToken::TextPrimary,
-            false,
-            false,
+            model,
+            true,
         );
         self.draw_string(
             crate::ui::i18n::tf("app.tagline"),
@@ -8668,6 +9175,10 @@ impl Renderer {
         } else {
             &model.app_title
         };
+        if model.mini_mode {
+            self.draw_fluent_mini_mode(layout, model);
+            return;
+        }
         if model.sidebar_tab != 2 {
             self.draw_caption_button(
                 theme::rect(
@@ -8692,13 +9203,12 @@ impl Renderer {
                     title_r,
                     theme::K_FLUENT_TITLE_BAR_HEIGHT,
                 );
-                self.draw_string(
+                self.draw_branded_app_title(
                     title_text,
                     FontRole::BodyStrong,
                     TextAlign::Leading,
                     title_rect,
-                    ColorToken::TextPrimary,
-                    true,
+                    model,
                     false,
                 );
             }
@@ -8709,15 +9219,95 @@ impl Renderer {
                 layout.app_menu_button.left - 12.0,
                 theme::K_FLUENT_TITLE_BAR_HEIGHT,
             );
-            self.draw_string(
+            self.draw_branded_app_title(
                 title_text,
                 FontRole::BodyStrong,
                 TextAlign::Leading,
                 title_rect,
-                ColorToken::TextPrimary,
-                true,
+                model,
                 false,
             );
+        }
+
+        // Quick Theme & Holiday button + Compact Mini-Mode toggle next to `⋯`.
+        if !theme::is_empty(layout.mini_mode_btn) {
+            let hov = model.hovered == UiHit::MiniModeToggle;
+            let active = model.mini_mode;
+            if hov || active {
+                self.fill_round_rect(
+                    layout.mini_mode_btn,
+                    theme::RADIUS_SM,
+                    if active { ColorToken::AccentSubtle } else { ColorToken::SurfaceHover },
+                );
+            }
+            if let (Some(target), Some(br)) = (
+                self.target.as_ref(),
+                self.brush(if active { ColorToken::Accent } else { ColorToken::TextSecondary }),
+            ) {
+                let cx = (layout.mini_mode_btn.left + layout.mini_mode_btn.right) * 0.5;
+                let cy = (layout.mini_mode_btn.top + layout.mini_mode_btn.bottom) * 0.5;
+                let outer = theme::rect(cx - 7.0, cy - 5.5, cx + 7.0, cy + 5.5);
+                let inner = theme::rect(cx + 0.5, cy - 0.5, cx + 6.0, cy + 4.5);
+                unsafe {
+                    target.DrawRectangle(&outer, br, 1.3, None);
+                    target.FillRectangle(&inner, br);
+                }
+            }
+        }
+        if !theme::is_empty(layout.quick_theme_btn) {
+            let hov = model.hovered == UiHit::QuickThemeBtn;
+            let active = model.theme_popover_open || model.seasonal_theme.is_some();
+            if hov || model.theme_popover_open {
+                self.fill_round_rect(
+                    layout.quick_theme_btn,
+                    theme::RADIUS_SM,
+                    if model.theme_popover_open {
+                        ColorToken::AccentSubtle
+                    } else {
+                        ColorToken::SurfaceHover
+                    },
+                );
+            }
+            // Crisp 4-point sparkle/theme glyph
+            if let (Some(target), Some(br)) = (
+                self.target.as_ref(),
+                self.brush(if active { ColorToken::Accent } else { ColorToken::TextSecondary }),
+            ) {
+                let cx = (layout.quick_theme_btn.left + layout.quick_theme_btn.right) * 0.5;
+                let cy = (layout.quick_theme_btn.top + layout.quick_theme_btn.bottom) * 0.5;
+                let r = 6.5f32;
+                unsafe {
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy - r },
+                        D2D_POINT_2F { x: cx, y: cy + r },
+                        br,
+                        1.4,
+                        self.round_stroke.as_ref(),
+                    );
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx - r, y: cy },
+                        D2D_POINT_2F { x: cx + r, y: cy },
+                        br,
+                        1.4,
+                        self.round_stroke.as_ref(),
+                    );
+                    let d = r * 0.48;
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx - d, y: cy - d },
+                        D2D_POINT_2F { x: cx + d, y: cy + d },
+                        br,
+                        1.2,
+                        self.round_stroke.as_ref(),
+                    );
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx + d, y: cy - d },
+                        D2D_POINT_2F { x: cx - d, y: cy + d },
+                        br,
+                        1.2,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+            }
         }
 
         // The application menu (`⋯`): every top-level menu of the old bar is reachable here.
@@ -9223,8 +9813,11 @@ impl Renderer {
             );
             if device.has_capacity {
                 let bar_rc = theme::rect(rect.left + 14.0, rect.bottom - 5.0, rect.right - 10.0, rect.bottom - 2.0);
-                let bar_fill = if device.used01 >= 0.90 {
+                // 3-tier drive health color ramp: <80% Accent, 80..92% Warning amber, >=92% Danger red
+                let bar_fill = if device.used01 >= 0.92 {
                     ColorToken::Danger
+                } else if device.used01 >= 0.80 {
+                    ColorToken::Warning
                 } else {
                     ColorToken::Accent
                 };
@@ -9455,6 +10048,49 @@ impl Renderer {
             true,
             false,
         );
+        // Customize Theme quick button in Home header
+        if !theme::is_empty(layout.home_customize_theme_btn) {
+            self.draw_button(
+                layout.home_customize_theme_btn,
+                tf("home.customize_theme"),
+                ButtonKind::Secondary,
+                self.state_for(UiHit::HomeCustomizeTheme, true, model),
+                self.is_focused(UiHit::HomeCustomizeTheme, model),
+                true,
+                false,
+            );
+        }
+        // 3 Live KPI Stat Cards
+        let stat_items = [
+            (tf("home.stats.transfers"), model.home_stats_today.to_string()),
+            (tf("home.stats.total_bytes"), model.home_stats_bytes_text.clone()),
+            (tf("home.stats.peak_speed"), model.home_stats_peak_text.clone()),
+        ];
+        for (i, rc) in layout.home_stats_rects.iter().enumerate() {
+            if theme::is_empty(*rc) {
+                continue;
+            }
+            self.fill_round_rect(*rc, theme::RADIUS_MD, ColorToken::Surface);
+            self.stroke_round_rect(*rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+            self.draw_string(
+                stat_items[i].0,
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::rect(rc.left + 12.0, rc.top + 6.0, rc.right - 12.0, rc.top + 22.0),
+                ColorToken::TextSecondary,
+                true,
+                false,
+            );
+            self.draw_string(
+                &stat_items[i].1,
+                FontRole::Subtitle,
+                TextAlign::Leading,
+                theme::rect(rc.left + 12.0, rc.top + 22.0, rc.right - 12.0, rc.bottom - 6.0),
+                ColorToken::Accent,
+                true,
+                false,
+            );
+        }
         let cards = [
             ("home.card.local_title", "home.card.local_desc", 0usize),
             ("home.card.lan_title", "home.card.lan_desc", 4),
@@ -9539,6 +10175,46 @@ impl Renderer {
                 true,
                 false,
             );
+        }
+        // Recent Transfers quick list (up to 4 rows) with 1-click Open Folder
+        for (i, row_rc) in layout.home_recent_rows.iter().enumerate() {
+            if theme::is_empty(*row_rc) {
+                break;
+            }
+            let Some(rec) = model.history_rows.get(i) else {
+                break;
+            };
+            self.fill_round_rect(*row_rc, theme::RADIUS_SM, ColorToken::Surface);
+            self.stroke_round_rect(*row_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+            self.draw_string(
+                &rec.name,
+                FontRole::CaptionStrong,
+                TextAlign::Leading,
+                theme::rect(row_rc.left + 12.0, row_rc.top + 4.0, row_rc.right - 180.0, row_rc.bottom - 4.0),
+                ColorToken::TextPrimary,
+                true,
+                false,
+            );
+            self.draw_string(
+                &rec.size_text,
+                FontRole::Micro,
+                TextAlign::Trailing,
+                theme::rect(row_rc.right - 176.0, row_rc.top + 4.0, row_rc.right - 100.0, row_rc.bottom - 4.0),
+                ColorToken::TextSecondary,
+                true,
+                false,
+            );
+            if !theme::is_empty(layout.home_recent_open[i]) {
+                self.draw_button(
+                    layout.home_recent_open[i],
+                    tf("home.open_folder"),
+                    ButtonKind::Secondary,
+                    self.state_for(UiHit::HomeRecentOpen(i), !rec.target_path.is_empty(), model),
+                    false,
+                    true,
+                    false,
+                );
+            }
         }
     }
 
@@ -9821,7 +10497,68 @@ impl Renderer {
             },
             if drop_hot { 1.5 } else { theme::STROKE_CONTROL },
         );
+        // Inner animated dashed dropzone frame (pulses smoothly on drag-hover)
+        if let (Some(target), Some(dashed)) = (self.target.as_ref(), self.dashed_stroke.as_ref()) {
+            let inset_rc = theme::inset(zone, 10.0);
+            let accent_rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::Accent)]
+            .rgb;
+            let border_rgb = self.palette_colors[self.active_palette].colors
+                [theme::token_index(ColorToken::BorderControl)]
+            .rgb;
+            let pulse = if drop_hot && !model.reduced_motion {
+                0.55 + 0.35 * (model.seasonal_anim_phase * 4.5).sin().abs()
+            } else if drop_hot {
+                0.85
+            } else {
+                0.30
+            };
+            if let Some(br) = self.overlay_brush(if drop_hot { accent_rgb } else { border_rgb }, pulse) {
+                let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                    rect: inset_rc,
+                    radiusX: theme::RADIUS_MD,
+                    radiusY: theme::RADIUS_MD,
+                };
+                unsafe {
+                    target.DrawRoundedRectangle(&rr, &br, if drop_hot { 1.8 } else { 1.1 }, Some(dashed));
+                }
+            }
+        }
         let center_y = (zone.top + zone.bottom) * 0.5;
+        // Optional Nano Banana seasonal centerpiece illustration above empty-state title
+        let art_theme = model.seasonal_theme.or(model.title_accessory_theme);
+        if model.seasonal_decorations_enabled {
+            if let (Some(target), Some(th)) = (self.target.as_ref(), art_theme) {
+                let avail_top = (center_y - 54.0) - (zone.top + 18.0);
+                if avail_top >= 64.0 {
+                    let mut cache = self.seasonal_cache.borrow_mut();
+                    if let Some(bmp) = cache.get_or_decode(
+                        target,
+                        th,
+                        crate::ui::seasonal_decor::SeasonalDecorSlot::Centerpiece,
+                    ) {
+                        let sz = avail_top.min(118.0);
+                        let bob = if model.reduced_motion {
+                            0.0
+                        } else {
+                            (model.seasonal_anim_phase * 1.4).sin() * 3.0
+                        };
+                        let cx = (zone.left + zone.right) * 0.5;
+                        let top = center_y - 52.0 - sz + bob;
+                        let dst = theme::rect(cx - sz * 0.5, top, cx + sz * 0.5, top + sz);
+                        unsafe {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&dst),
+                                if drop_hot { 1.0 } else { 0.92 },
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.draw_string(
             crate::ui::i18n::tf("fluent.empty.title"),
             FontRole::Subtitle,
@@ -9873,6 +10610,36 @@ impl Renderer {
                     false,
                 );
             }
+        }
+        // Quick Recent / Pinned Destination chips
+        for (i, chip_path) in model.recent_dest_chips.iter().take(3).enumerate() {
+            let chip_rc = layout.empty_recent_chips[i];
+            if theme::is_empty(chip_rc) {
+                continue;
+            }
+            let hit = UiHit::EmptyRecentDest(i);
+            let hovered = model.hovered == hit;
+            self.fill_round_rect(
+                chip_rc,
+                13.0,
+                if hovered { ColorToken::AccentSubtle } else { ColorToken::SurfaceSunken },
+            );
+            self.stroke_round_rect(
+                chip_rc,
+                13.0,
+                if hovered { ColorToken::Accent } else { ColorToken::BorderSubtle },
+                1.0,
+            );
+            let label = format!("📁 {}", middle_truncate_preserving_ext(chip_path, 22));
+            self.draw_string(
+                &label,
+                FontRole::Micro,
+                TextAlign::Center,
+                theme::inset(chip_rc, 4.0),
+                if hovered { ColorToken::Accent } else { ColorToken::TextSecondary },
+                true,
+                false,
+            );
         }
     }
 
@@ -10373,7 +11140,7 @@ impl Renderer {
                 }
             }
         } else if model.active_graph_expanded {
-            self.draw_fluent_speed_chart(layout.active_card_chart, &model.speed_samples);
+            self.draw_fluent_speed_chart(layout.active_card_chart, &model.speed_samples, model);
         }
 
         let current_col_label = if model.active_current_label.is_empty() {
@@ -10515,6 +11282,9 @@ impl Renderer {
                 row_rects[index],
                 cancel_rects[index],
                 cancel_hits[index],
+                layout.queue_promote_btns[index],
+                UiHit::QueuePromote(index),
+                index > 0 || scroll > 0,
                 row,
                 model,
             );
@@ -10549,6 +11319,9 @@ impl Renderer {
         row: D2D_RECT_F,
         cancel_rect: D2D_RECT_F,
         cancel_hit: UiHit,
+        promote_rect: D2D_RECT_F,
+        promote_hit: UiHit,
+        can_promote: bool,
         data: &FluentQueueRow,
         model: &UiModel,
     ) {
@@ -10623,11 +11396,49 @@ impl Renderer {
             &data.status,
             FontRole::Body,
             TextAlign::Trailing,
-            theme::rect(row.right - 160.0, row.top + 16.0, row.right - 56.0, row.top + 42.0),
+            theme::rect(row.right - 168.0, row.top + 16.0, row.right - 84.0, row.top + 42.0),
             ColorToken::TextSecondary,
             false,
             false,
         );
+
+        // Promote-to-Next (`↑`) button
+        if can_promote && !theme::is_empty(promote_rect) {
+            let hov = model.hovered == promote_hit;
+            if hov {
+                self.fill_round_rect(promote_rect, theme::RADIUS_SM, ColorToken::AccentSubtle);
+            }
+            if let (Some(target), Some(brush)) = (
+                self.target.as_ref(),
+                self.brush(if hov { ColorToken::Accent } else { ColorToken::TextSecondary }),
+            ) {
+                let cx = (promote_rect.left + promote_rect.right) * 0.5;
+                let cy = (promote_rect.top + promote_rect.bottom) * 0.5;
+                unsafe {
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy + 4.5 },
+                        D2D_POINT_2F { x: cx, y: cy - 4.5 },
+                        brush,
+                        1.4,
+                        self.round_stroke.as_ref(),
+                    );
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx - 3.5, y: cy - 1.0 },
+                        D2D_POINT_2F { x: cx, y: cy - 4.5 },
+                        brush,
+                        1.4,
+                        self.round_stroke.as_ref(),
+                    );
+                    target.DrawLine(
+                        D2D_POINT_2F { x: cx + 3.5, y: cy - 1.0 },
+                        D2D_POINT_2F { x: cx, y: cy - 4.5 },
+                        brush,
+                        1.4,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+            }
+        }
 
         if model.hovered == cancel_hit {
             self.fill_round_rect(cancel_rect, theme::RADIUS_SM, ColorToken::SurfaceHover);
@@ -11075,6 +11886,90 @@ impl Renderer {
                 true,
             );
         }
+        // Quick File Inspector right-side overlay drawer (toggle with Space key)
+        if model.browser_inspector_open && !theme::is_empty(layout.browser_inspector_panel) {
+            let panel = layout.browser_inspector_panel;
+            self.fill_round_rect(panel, theme::RADIUS_LG, ColorToken::SurfaceRaised);
+            self.stroke_round_rect(panel, theme::RADIUS_LG, ColorToken::BorderControl, 1.0);
+            self.draw_string(
+                crate::ui::i18n::t("browser.inspector.title"),
+                FontRole::CaptionStrong,
+                TextAlign::Leading,
+                theme::rect(panel.left + 12.0, panel.top + 10.0, panel.right - 12.0, panel.top + 28.0),
+                ColorToken::Accent,
+                true,
+                false,
+            );
+            self.draw_string(
+                &model.browser_inspector_title,
+                FontRole::BodyStrong,
+                TextAlign::Leading,
+                theme::rect(panel.left + 12.0, panel.top + 32.0, panel.right - 12.0, panel.top + 54.0),
+                ColorToken::TextPrimary,
+                true,
+                false,
+            );
+            self.draw_string(
+                &model.browser_inspector_meta,
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::rect(panel.left + 12.0, panel.top + 56.0, panel.right - 12.0, panel.top + 96.0),
+                ColorToken::TextSecondary,
+                false,
+                true,
+            );
+            // Safe 4KB text preview card
+            let prev_rc = theme::rect(
+                panel.left + 12.0,
+                panel.top + 102.0,
+                panel.right - 12.0,
+                (panel.bottom - 76.0).max(panel.top + 130.0),
+            );
+            self.fill_round_rect(prev_rc, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+            self.stroke_round_rect(prev_rc, theme::RADIUS_SM, ColorToken::BorderSubtle, 1.0);
+            self.draw_string(
+                if model.browser_inspector_preview.is_empty() {
+                    crate::ui::i18n::t("browser.inspector.no_preview")
+                } else {
+                    &model.browser_inspector_preview
+                },
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::inset(prev_rc, 8.0),
+                ColorToken::TextSecondary,
+                false,
+                true,
+            );
+            if !model.browser_inspector_hash.is_empty() {
+                self.draw_string(
+                    &model.browser_inspector_hash,
+                    FontRole::Micro,
+                    TextAlign::Leading,
+                    theme::rect(panel.left + 12.0, panel.bottom - 68.0, panel.right - 12.0, panel.bottom - 48.0),
+                    ColorToken::Accent,
+                    true,
+                    false,
+                );
+            }
+            self.draw_button(
+                layout.browser_inspector_hash_btn,
+                crate::ui::i18n::t("browser.inspector.hash"),
+                ButtonKind::Secondary,
+                self.state_for(UiHit::BrowserInspectorHash, true, model),
+                false,
+                true,
+                false,
+            );
+            self.draw_button(
+                layout.browser_inspector_copy_btn,
+                crate::ui::i18n::t("browser.inspector.copy_path"),
+                ButtonKind::Primary,
+                self.state_for(UiHit::BrowserInspectorCopy, true, model),
+                false,
+                true,
+                false,
+            );
+        }
     }
 
     fn draw_browser_pane(
@@ -11465,11 +12360,51 @@ impl Renderer {
                 false,
             );
         } else if pm.loading {
+            // Animated Fluent skeleton shimmer rows while directory listing loads asynchronously
+            let dark = self.active_palette == 1;
+            let base_rgb = if dark { 0x3A3A44u32 } else { 0xE2E6EEu32 };
+            let hi_rgb = if dark { 0x525264u32 } else { 0xF4F6FAu32 };
+            let phase = if model.reduced_motion {
+                0.5
+            } else {
+                model.transfer_anim_phase
+            };
+            let row_h = 30.0f32;
+            let max_skel = ((theme::height(body_rect) - 16.0) / row_h).floor().clamp(1.0, 8.0) as usize;
+            let w = theme::width(body_rect).max(160.0);
+            for i in 0..max_skel {
+                let ry = body_rect.top + 8.0 + (i as f32) * row_h;
+                let wave = 0.5 + 0.5 * (phase * 4.5 - (i as f32) * 0.55).sin();
+                let skel_rgb = theme::mix_rgb(base_rgb, hi_rgb, wave);
+                if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(skel_rgb, 0.72)) {
+                    let icon_rc = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                        rect: theme::rect(body_rect.left + 12.0, ry + 6.0, body_rect.left + 28.0, ry + 22.0),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    let name_w = (w * (0.34 + ((i * 19) % 24) as f32 * 0.01)).min(w - 140.0);
+                    let name_rc = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                        rect: theme::rect(body_rect.left + 38.0, ry + 8.0, body_rect.left + 38.0 + name_w, ry + 20.0),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    let size_rc = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                        rect: theme::rect(body_rect.right - 88.0, ry + 8.0, body_rect.right - 16.0, ry + 20.0),
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    unsafe {
+                        target.FillRoundedRectangle(&icon_rc, &br);
+                        target.FillRoundedRectangle(&name_rc, &br);
+                        target.FillRoundedRectangle(&size_rc, &br);
+                    }
+                }
+            }
             self.draw_string(
                 crate::ui::i18n::tf("browser.loading"),
-                FontRole::Body,
+                FontRole::Caption,
                 TextAlign::Center,
-                body_rect,
+                theme::rect(body_rect.left, body_rect.bottom - 26.0, body_rect.right, body_rect.bottom - 4.0),
                 ColorToken::TextSecondary,
                 false,
                 false,
@@ -12350,7 +13285,13 @@ impl Renderer {
             );
         }
 
-        // Status line left of action buttons
+        // Status line left of action buttons + optional 1-click recovery button
+        let has_recovery = rs.status_recovery != crate::core::remote::error::RecoveryHint::None;
+        let status_right = if has_recovery {
+            (layout.site_recover_btn.left - 8.0).max(layout.sites_detail_card.left + 40.0)
+        } else {
+            (layout.site_btn_save.left - 12.0).max(layout.sites_detail_card.left + 40.0)
+        };
         if !rs.status_text.is_empty() {
             self.draw_string(
                 &rs.status_text,
@@ -12359,13 +13300,111 @@ impl Renderer {
                 theme::rect(
                     layout.sites_detail_card.left + 16.0,
                     layout.site_btn_save.top,
-                    (layout.site_btn_save.left - 12.0).max(layout.sites_detail_card.left + 40.0),
+                    status_right,
                     layout.site_btn_save.bottom,
                 ),
-                ColorToken::TextSecondary,
+                if has_recovery {
+                    ColorToken::Danger
+                } else {
+                    ColorToken::TextSecondary
+                },
                 true,
                 true,
             );
+        }
+        if has_recovery && !theme::is_empty(layout.site_recover_btn) {
+            let rec_key = match rs.status_recovery {
+                crate::core::remote::error::RecoveryHint::EnableCustomAuth => {
+                    "remote.recover.enable_custom_auth"
+                }
+                crate::core::remote::error::RecoveryHint::EditCredentials => {
+                    "remote.recover.edit_creds"
+                }
+                crate::core::remote::error::RecoveryHint::TrustCert => {
+                    "remote.recover.trust_cert"
+                }
+                _ => "remote.recover.retry",
+            };
+            self.draw_button(
+                layout.site_recover_btn,
+                t(rec_key),
+                ButtonKind::Primary,
+                self.state_for(UiHit::SiteRecoverAction, true, model),
+                self.is_focused(UiHit::SiteRecoverAction, model),
+                true,
+                false,
+            );
+        }
+
+        // Autocorrect notice pill + 1-click Undo directly beneath `site_field_path`
+        if let Some(ref notice) = rs.autocorrect_notice {
+            if rs.active_tab == 0 && !rs.path_suggest_open {
+                let notice_rc = theme::rect(
+                    layout.site_field_path.left,
+                    layout.site_field_path.bottom + 2.0,
+                    (layout.site_autocorrect_undo_btn.left - 6.0)
+                        .max(layout.site_field_path.left + 40.0),
+                    layout.site_field_path.bottom + 22.0,
+                );
+                self.draw_string(
+                    notice,
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    notice_rc,
+                    ColorToken::Accent,
+                    true,
+                    true,
+                );
+                self.draw_button(
+                    layout.site_autocorrect_undo_btn,
+                    t("mount.autocorrect.undo"),
+                    ButtonKind::Secondary,
+                    self.state_for(UiHit::SiteAutocorrectUndo, true, model),
+                    false,
+                    true,
+                    false,
+                );
+            }
+        }
+
+        // Live mount-path suggestions Fluent dropdown (non-blocking, below `site_field_path`)
+        if rs.active_tab == 0 && rs.path_suggest_open && !rs.path_suggestions.is_empty() {
+            let count = rs.path_suggestions.len().min(7);
+            let popup_h = 8.0 + (count as f32) * 28.0;
+            let popup_rc = theme::rect(
+                layout.site_suggest_popup.left,
+                layout.site_suggest_popup.top,
+                layout.site_suggest_popup.right,
+                layout.site_suggest_popup.top + popup_h,
+            );
+            self.fill_round_rect(popup_rc, theme::RADIUS_MD, ColorToken::SurfaceRaised);
+            self.stroke_round_rect(popup_rc, theme::RADIUS_MD, ColorToken::BorderControl, 1.0);
+            for (idx, (path, badge)) in rs.path_suggestions.iter().take(count).enumerate() {
+                let row_rc = layout.site_suggest_rows[idx];
+                let selected = idx == rs.path_suggest_selected
+                    || model.hovered == UiHit::SitePathSuggest(idx);
+                if selected {
+                    self.fill_round_rect(row_rc, theme::RADIUS_SM, ColorToken::AccentSubtle);
+                }
+                self.draw_string(
+                    path,
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(row_rc.left + 8.0, row_rc.top, row_rc.right - 84.0, row_rc.bottom),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string(
+                    badge,
+                    FontRole::Caption,
+                    TextAlign::Trailing,
+                    theme::rect(row_rc.right - 82.0, row_rc.top, row_rc.right - 8.0, row_rc.bottom),
+                    ColorToken::Accent,
+                    true,
+                    true,
+                );
+            }
         }
 
         let pro_ok = !vis.requires_pro || rs.pro_active;
@@ -12941,6 +13980,34 @@ impl Renderer {
             self.draw_refresh_arrow(layout.lan_btn_refresh_peers, phase, token);
         }
         self.draw_lan_button(
+            layout.lan_btn_google_account,
+            t(if lan.google_signed_in {
+                "lan.btn.google_account_signed_in"
+            } else {
+                "lan.btn.google_account"
+            }),
+            if lan.google_signed_in {
+                LanBtnVariant::Primary
+            } else {
+                LanBtnVariant::Secondary
+            },
+            self.state_for(UiHit::LanGoogleAccount, true, model),
+            self.is_focused(UiHit::LanGoogleAccount, model),
+            true,
+            true,
+            &pal,
+        );
+        self.draw_lan_button(
+            layout.lan_btn_quick_share_qr,
+            t("lan.btn.quick_share_qr"),
+            LanBtnVariant::Secondary,
+            self.state_for(UiHit::LanQuickShareQr, true, model),
+            self.is_focused(UiHit::LanQuickShareQr, model),
+            true,
+            true,
+            &pal,
+        );
+        self.draw_lan_button(
             layout.lan_btn_mobile_share,
             t(if lan.mobile_share_active {
                 "lan.mobile_share.on"
@@ -12955,7 +14022,7 @@ impl Renderer {
             self.state_for(UiHit::LanMobileShare, true, model),
             self.is_focused(UiHit::LanMobileShare, model),
             true,
-            false,
+            true,
             &pal,
         );
         self.draw_lan_button(
@@ -12973,9 +14040,31 @@ impl Renderer {
             self.state_for(UiHit::LanQuickSave, true, model),
             self.is_focused(UiHit::LanQuickSave, model),
             true,
-            false,
+            true,
             &pal,
         );
+        if lan.official_quick_share_running && lan.mobile_share_active {
+            let co_rc = theme::rect(
+                layout.lan_peers_card.left + 10.0,
+                layout.lan_btn_google_account.top - 30.0,
+                layout.lan_peers_card.right - 10.0,
+                layout.lan_btn_google_account.top - 4.0,
+            );
+            let is_dark = self.active_palette == 1;
+            self.fill_round_rect_color(
+                co_rc,
+                theme::RADIUS_SM,
+                theme::Color::new(0xF59E0B, if is_dark { 0.16 } else { 0.14 }),
+            );
+            self.draw_string_fit(
+                t("lan.official_qs_coexist"),
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::rect(co_rc.left + 6.0, co_rc.top + 1.0, co_rc.right - 6.0, co_rc.bottom - 1.0),
+                ColorToken::TextPrimary,
+                FitMode::Shrink,
+            );
+        }
         if !lan.direct_session {
             self.draw_lan_button(layout.lan_btn_hotspot, t("direct.hotspot"), LanBtnVariant::Secondary,
                 self.state_for(UiHit::LanHotspot, lan.direct_available, model),
@@ -12985,7 +14074,7 @@ impl Renderer {
             self.state_for(UiHit::LanDirect, lan.direct_available, model),
             self.is_focused(UiHit::LanDirect, model), lan.direct_available, false, &pal);
         if !lan.direct_available {
-            let button = layout.lan_btn_mobile_share;
+            let button = layout.lan_btn_google_account;
             self.draw_string_fit(&lan.direct_badge, FontRole::Caption, TextAlign::Leading,
                 theme::rect(button.left, button.top - 40.0, layout.lan_peers_card.right - 10.0, button.top - 2.0),
                 ColorToken::TextSecondary, FitMode::Wrap);
@@ -13001,7 +14090,7 @@ impl Renderer {
         if lan.peers.is_empty() {
             let hint_l = layout.lan_peers_card.left + 14.0;
             let hint_r = layout.lan_peers_card.right - 14.0;
-            let hint_limit_y = (layout.lan_btn_mobile_share.top - 4.0)
+            let hint_limit_y = (layout.lan_btn_google_account.top - 4.0)
                 .max(layout.lan_peers_card.top + 110.0);
             // Live breathing pulse beside the listening status text.
             let listen_top = layout.lan_peers_card.top + 44.0;
@@ -13106,6 +14195,10 @@ impl Renderer {
                         2 => (
                             theme::Color::new(0x0EA5E9, if self.active_palette == 1 { 0.22 } else { 0.16 }),
                             theme::Color::new(if self.active_palette == 1 { 0x7DD3FC } else { 0x0369A1 }, 1.0),
+                        ),
+                        3 => (
+                            theme::Color::new(0x4285F4, if self.active_palette == 1 { 0.24 } else { 0.16 }),
+                            theme::Color::new(if self.active_palette == 1 { 0x93C5FD } else { 0x1D4ED8 }, 1.0),
                         ),
                         _ => (
                             theme::Color::new(pal.accent.rgb, if self.active_palette == 1 { 0.18 } else { 0.12 }),
@@ -14397,16 +15490,21 @@ impl Renderer {
         }
         if !label.is_empty() {
             let role = if compact {
-                FontRole::Caption
+                FontRole::CaptionStrong
             } else {
                 FontRole::BodyStrong
             };
             let pad_x = if compact { 6.0 } else { 8.0 };
             let label_rect = theme::rect(rect.left + pad_x, rect.top, rect.right - pad_x, rect.bottom);
-            if theme::height(rect) >= 32.0 && self.measure_label_width(label, role).is_some_and(|width| width > theme::width(label_rect)) {
+            if !compact
+                && theme::height(rect) >= 32.0
+                && self
+                    .measure_label_width(label, role)
+                    .is_some_and(|width| width > theme::width(label_rect))
+            {
                 self.draw_string_wrapped_color(label, role, TextAlign::Center, label_rect, text, 1.15, true);
             } else {
-                self.draw_string_color(label, role, TextAlign::Center, label_rect, text, false, false);
+                self.draw_string_color(label, role, TextAlign::Center, label_rect, text, true, true);
             }
         }
         if focused && enabled {
@@ -15233,6 +16331,10 @@ impl Renderer {
             FluentModalKind::QuickMount => (580.0f32.min(cw - 40.0), 450.0f32.min(_ch - 40.0)),
             FluentModalKind::PhoneWebRemote => (520.0f32.min(cw - 40.0), 560.0f32.min(_ch - 32.0)),
             FluentModalKind::QuickFolders => (560.0f32.min(cw - 40.0), 440.0f32.min(_ch - 40.0)),
+            FluentModalKind::QuickShareQr => (460.0f32.min(cw - 40.0), 400.0f32.min(_ch - 32.0)),
+            FluentModalKind::GoogleAccount => (540.0f32.min(cw - 40.0), 480.0f32.min(_ch - 32.0)),
+            FluentModalKind::DiagnosticsTroubleshooter => (720.0f32.min(cw - 32.0), 540.0f32.min(_ch - 32.0)),
+            FluentModalKind::ShortcutsHelp => (560.0f32.min(cw - 32.0), 440.0f32.min(_ch - 32.0)),
             FluentModalKind::None => return (theme::EMPTY_RECT, theme::EMPTY_RECT, theme::EMPTY_RECT, theme::EMPTY_RECT, [theme::EMPTY_RECT; 6]),
         };
         let cx = (client.left + client.right) * 0.5;
@@ -15280,6 +16382,14 @@ impl Renderer {
             }
             FluentModalKind::QuickFolders => {
                 // "Clear Unpinned" button in top-right of header
+                theme::rect(card.right - pad - 128.0, card.top + 18.0, card.right - pad, card.top + 44.0)
+            }
+            FluentModalKind::GoogleAccount => {
+                // Top-right "Import OAuth JSON" (when signed out) or "Sign Out" (when signed in)
+                theme::rect(card.right - pad - 136.0, card.top + 18.0, card.right - pad, card.top + 44.0)
+            }
+            FluentModalKind::DiagnosticsTroubleshooter => {
+                // Top-right "Re-run Checks" button
                 theme::rect(card.right - pad - 128.0, card.top + 18.0, card.right - pad, card.top + 44.0)
             }
             _ => theme::EMPTY_RECT,
@@ -15393,6 +16503,20 @@ impl Renderer {
                 card.top + 344.0,
                 card.right - pad,
                 (card.bottom - footer_h - 12.0).max(card.top + 344.0),
+            );
+        } else if kind == FluentModalKind::GoogleAccount {
+            // [0] = Drive files list box, [1] = Refresh Drive button
+            presets[0] = theme::rect(
+                card.left + pad,
+                card.top + 114.0,
+                card.right - pad,
+                (card.bottom - footer_h - 32.0).max(card.top + 180.0),
+            );
+            presets[1] = theme::rect(
+                card.right - pad - 118.0,
+                card.top + 78.0,
+                card.right - pad,
+                card.top + 104.0,
             );
         }
         (card, primary, secondary, extra, presets)
@@ -17680,6 +18804,502 @@ impl Renderer {
                     false,
                 );
             }
+            FluentModalKind::QuickShareQr => {
+                let qv = &model.modal_qs_qr;
+                self.draw_string(
+                    crate::ui::i18n::t("qs_qr.title"),
+                    FontRole::Title,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, card.top + 16.0, card.right - pad, card.top + 46.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string_fit(
+                    crate::ui::i18n::t("qs_qr.subtitle"),
+                    FontRole::Caption,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, card.top + 48.0, card.right - pad, card.top + 84.0),
+                    ColorToken::TextSecondary,
+                    FitMode::Wrap,
+                );
+                let qr_sz = 180.0f32;
+                let qr_l = (card.left + card.right - qr_sz) * 0.5;
+                let qr_t = card.top + 92.0;
+                let qr_card = theme::rect(qr_l, qr_t, qr_l + qr_sz, qr_t + qr_sz);
+                self.fill_round_rect_color(qr_card, theme::RADIUS_MD, theme::Color::new(0xFFFFFF, 1.0));
+                if let Some(qr) = &qv.qr {
+                    let quiet = 10.0f32;
+                    let cell = ((qr_sz - quiet * 2.0) / qr.size.max(1) as f32).floor().max(1.0);
+                    let total_w = cell * qr.size as f32;
+                    let ox = qr_l + (qr_sz - total_w) * 0.5;
+                    let oy = qr_t + (qr_sz - total_w) * 0.5;
+                    if let Some(black) = self.overlay_brush(0x000000, 1.0) {
+                        for r in 0..qr.size {
+                            for c in 0..qr.size {
+                                if qr.get(r, c) {
+                                    let mr = theme::rect(
+                                        ox + c as f32 * cell,
+                                        oy + r as f32 * cell,
+                                        ox + (c + 1) as f32 * cell,
+                                        oy + (r + 1) as f32 * cell,
+                                    );
+                                    unsafe { target.FillRectangle(&mr, &black) };
+                                }
+                            }
+                        }
+                    }
+                }
+                self.draw_string(
+                    &qv.url,
+                    FontRole::Micro,
+                    TextAlign::Center,
+                    theme::rect(card.left + pad, qr_card.bottom + 8.0, card.right - pad, qr_card.bottom + 28.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.draw_button(
+                    primary_rc,
+                    crate::ui::i18n::t("qs_qr.regenerate"),
+                    ButtonKind::Primary,
+                    UiState::Rest,
+                    model.modal_focused_btn == 0,
+                    true,
+                    false,
+                );
+                self.draw_button(
+                    secondary_rc,
+                    crate::ui::i18n::t("job.close"),
+                    ButtonKind::Secondary,
+                    UiState::Rest,
+                    model.modal_focused_btn == 1,
+                    true,
+                    false,
+                );
+            }
+            FluentModalKind::GoogleAccount => {
+                let ga = &model.modal_google_account;
+                self.draw_string(
+                    crate::ui::i18n::t("google.modal.title"),
+                    FontRole::Title,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 16.0, extra_rc.left - 8.0, card.top + 46.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                let top_lbl = crate::ui::i18n::t(if ga.signed_in {
+                    "google.modal.sign_out"
+                } else {
+                    "google.modal.import_json"
+                });
+                let top_hov = model.cursor_inside && theme::contains(extra_rc, model.cursor_x, model.cursor_y);
+                self.fill_round_rect(
+                    extra_rc,
+                    theme::RADIUS_SM,
+                    if top_hov { ColorToken::SurfaceHover } else { ColorToken::Surface },
+                );
+                self.stroke_round_rect(
+                    extra_rc,
+                    theme::RADIUS_SM,
+                    if ga.signed_in { ColorToken::Danger } else { ColorToken::BorderControl },
+                    1.0,
+                );
+                self.draw_string_fit(
+                    top_lbl,
+                    FontRole::CaptionStrong,
+                    TextAlign::Center,
+                    extra_rc,
+                    if ga.signed_in { ColorToken::Danger } else { ColorToken::TextPrimary },
+                    FitMode::Shrink,
+                );
+                if ga.signed_in {
+                    let who = crate::ui::i18n::fill_template(
+                        crate::ui::i18n::t("google.modal.signed_in_as"),
+                        &[&ga.name, &ga.email],
+                    );
+                    self.draw_string(
+                        &who,
+                        FontRole::BodyStrong,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, card.top + 52.0, card.right - pad, card.top + 74.0),
+                        ColorToken::Accent,
+                        true,
+                        true,
+                    );
+                    let folder_hdr = format!("Google Drive / {} ({})", ga.folder_name, ga.files.len());
+                    self.draw_string(
+                        &folder_hdr,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, card.top + 80.0, presets[1].left - 8.0, card.top + 104.0),
+                        ColorToken::TextSecondary,
+                        true,
+                        true,
+                    );
+                    let ref_hov = model.cursor_inside && theme::contains(presets[1], model.cursor_x, model.cursor_y);
+                    self.fill_round_rect(
+                        presets[1],
+                        theme::RADIUS_SM,
+                        if ref_hov { ColorToken::SurfaceHover } else { ColorToken::Surface },
+                    );
+                    self.stroke_round_rect(presets[1], theme::RADIUS_SM, ColorToken::BorderControl, 1.0);
+                    self.draw_string_fit(
+                        crate::ui::i18n::t("google.modal.refresh_files"),
+                        FontRole::CaptionStrong,
+                        TextAlign::Center,
+                        presets[1],
+                        ColorToken::TextPrimary,
+                        FitMode::Shrink,
+                    );
+                    let list_rc = presets[0];
+                    self.fill_round_rect(list_rc, theme::RADIUS_MD, ColorToken::SurfaceSunken);
+                    self.stroke_round_rect(list_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                    if ga.files.is_empty() {
+                        self.draw_string_fit(
+                            crate::ui::i18n::t("google.modal.empty_folder"),
+                            FontRole::Caption,
+                            TextAlign::Center,
+                            theme::inset(list_rc, 14.0),
+                            ColorToken::TextSecondary,
+                            FitMode::Wrap,
+                        );
+                    } else {
+                        let row_h = 30.0f32;
+                        let max_rows = ((theme::height(list_rc) - 8.0) / row_h).floor().max(1.0) as usize;
+                        for (i, f) in ga.files.iter().take(max_rows).enumerate() {
+                            let ry = list_rc.top + 4.0 + i as f32 * row_h;
+                            let r = theme::rect(list_rc.left + 6.0, ry, list_rc.right - 6.0, ry + row_h - 2.0);
+                            let is_sel = ga.selected == Some(i);
+                            if is_sel {
+                                self.fill_round_rect(r, theme::RADIUS_SM, ColorToken::Accent);
+                            }
+                            let sz = crate::core::browser::format_bytes(f.size);
+                            self.draw_string(
+                                &f.name,
+                                FontRole::Body,
+                                TextAlign::Leading,
+                                theme::rect(r.left + 10.0, r.top, r.right - 88.0, r.bottom),
+                                if is_sel { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                                true,
+                                true,
+                            );
+                            self.draw_string(
+                                &sz,
+                                FontRole::Caption,
+                                TextAlign::Trailing,
+                                theme::rect(r.right - 84.0, r.top, r.right - 10.0, r.bottom),
+                                if is_sel { ColorToken::TextOnAccent } else { ColorToken::TextSecondary },
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                    if !ga.status.is_empty() {
+                        self.draw_string(
+                            &ga.status,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(card.left + pad, list_rc.bottom + 4.0, card.right - pad, primary_rc.top - 6.0),
+                            ColorToken::TextSecondary,
+                            true,
+                            true,
+                        );
+                    }
+                    let can_pull = ga.selected.is_some() && !ga.files.is_empty();
+                    self.draw_button(
+                        primary_rc,
+                        crate::ui::i18n::t("google.modal.pull_selected"),
+                        ButtonKind::Primary,
+                        if can_pull { UiState::Rest } else { UiState::Disabled },
+                        model.modal_focused_btn == 0,
+                        can_pull,
+                        false,
+                    );
+                    self.draw_button(
+                        secondary_rc,
+                        crate::ui::i18n::t("job.close"),
+                        ButtonKind::Secondary,
+                        UiState::Rest,
+                        model.modal_focused_btn == 1,
+                        true,
+                        false,
+                    );
+                } else {
+                    self.draw_string_fit(
+                        crate::ui::i18n::t("google.modal.subtitle_off"),
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, card.top + 56.0, card.right - pad, card.top + 106.0),
+                        ColorToken::TextSecondary,
+                        FitMode::Wrap,
+                    );
+                    let badge_rc = theme::rect(card.left + pad, card.top + 118.0, card.right - pad, card.top + 150.0);
+                    self.fill_round_rect(badge_rc, theme::RADIUS_SM, ColorToken::SurfaceSunken);
+                    self.stroke_round_rect(
+                        badge_rc,
+                        theme::RADIUS_SM,
+                        if ga.client_configured { ColorToken::Success } else { ColorToken::BorderControl },
+                        1.0,
+                    );
+                    self.draw_string(
+                        crate::ui::i18n::t(if ga.client_configured {
+                            "google.modal.client_ready"
+                        } else {
+                            "google.modal.client_missing"
+                        }),
+                        FontRole::BodyStrong,
+                        TextAlign::Center,
+                        badge_rc,
+                        if ga.client_configured { ColorToken::Success } else { ColorToken::TextSecondary },
+                        true,
+                        true,
+                    );
+                    self.draw_string_fit(
+                        crate::ui::i18n::t("google.modal.setup_hint"),
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, card.top + 166.0, card.right - pad, card.top + 260.0),
+                        ColorToken::TextSecondary,
+                        FitMode::Wrap,
+                    );
+                    if !ga.status.is_empty() {
+                        self.draw_string_fit(
+                            &ga.status,
+                            FontRole::CaptionStrong,
+                            TextAlign::Leading,
+                            theme::rect(card.left + pad, card.top + 270.0, card.right - pad, primary_rc.top - 10.0),
+                            ColorToken::Accent,
+                            FitMode::Wrap,
+                        );
+                    }
+                    let primary_lbl = if ga.signing_in {
+                        crate::ui::i18n::t("google.modal.signing_in")
+                    } else if ga.client_configured {
+                        crate::ui::i18n::t("google.modal.sign_in")
+                    } else {
+                        crate::ui::i18n::t("google.modal.import_json")
+                    };
+                    self.draw_button(
+                        primary_rc,
+                        primary_lbl,
+                        ButtonKind::Primary,
+                        if ga.signing_in { UiState::Disabled } else { UiState::Rest },
+                        model.modal_focused_btn == 0,
+                        !ga.signing_in,
+                        false,
+                    );
+                    self.draw_button(
+                        secondary_rc,
+                        crate::ui::i18n::t("job.close"),
+                        ButtonKind::Secondary,
+                        UiState::Rest,
+                        model.modal_focused_btn == 1,
+                        true,
+                        false,
+                    );
+                }
+            }
+            FluentModalKind::DiagnosticsTroubleshooter => {
+                use crate::platform::troubleshooter::{CheckStatus, TroubleshooterFix};
+                use crate::ui::i18n::t;
+                let dm = &model.modal_diagnostics;
+                self.draw_string(
+                    t("diag.title"),
+                    FontRole::Subtitle,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 16.0, extra_rc.left - 12.0, card.top + 44.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string(
+                    t("diag.subtitle"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 44.0, card.right - pad, card.top + 64.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                self.draw_button(
+                    extra_rc,
+                    t("diag.rescan"),
+                    ButtonKind::Secondary,
+                    UiState::Rest,
+                    false,
+                    !dm.running,
+                    false,
+                );
+                let body_t = card.top + 72.0;
+                let body_b = primary_rc.top - 28.0;
+                if dm.running {
+                    self.draw_string(
+                        t("diag.running"),
+                        FontRole::Body,
+                        TextAlign::Center,
+                        theme::rect(card.left + pad, body_t, card.right - pad, body_b),
+                        ColorToken::TextSecondary,
+                        false,
+                        false,
+                    );
+                } else {
+                    let row_h = 52.0f32;
+                    for (idx, item) in dm.items.iter().take(6).enumerate() {
+                        let ry = body_t + (idx as f32) * (row_h + 6.0);
+                        if ry + row_h > body_b {
+                            break;
+                        }
+                        let row_rc = theme::rect(card.left + pad, ry, card.right - pad, ry + row_h);
+                        self.fill_round_rect(row_rc, theme::RADIUS_MD, ColorToken::Surface);
+                        self.stroke_round_rect(row_rc, theme::RADIUS_MD, ColorToken::BorderSubtle, 1.0);
+                        let dot_tok = match item.status {
+                            CheckStatus::Ok => ColorToken::Success,
+                            CheckStatus::Warning => ColorToken::Warning,
+                            CheckStatus::Error => ColorToken::Danger,
+                        };
+                        self.fill_round_rect(
+                            theme::rect(row_rc.left + 12.0, ry + 18.0, row_rc.left + 22.0, ry + 28.0),
+                            5.0,
+                            dot_tok,
+                        );
+                        let has_fix = item.fix != TroubleshooterFix::None;
+                        let text_r = if has_fix { row_rc.right - 154.0 } else { row_rc.right - 12.0 };
+                        self.draw_string(
+                            t(item.title_key),
+                            FontRole::BodyStrong,
+                            TextAlign::Leading,
+                            theme::rect(row_rc.left + 32.0, ry + 6.0, text_r, ry + 26.0),
+                            ColorToken::TextPrimary,
+                            true,
+                            true,
+                        );
+                        self.draw_string(
+                            &item.detail,
+                            FontRole::Caption,
+                            TextAlign::Leading,
+                            theme::rect(row_rc.left + 32.0, ry + 26.0, text_r, ry + 46.0),
+                            ColorToken::TextSecondary,
+                            true,
+                            true,
+                        );
+                        if has_fix {
+                            let fix_lbl = match item.fix {
+                                TroubleshooterFix::ResetRenderCache => t("diag.fix.reset_render"),
+                                TroubleshooterFix::SwitchCpuSafeMode => t("diag.fix.cpu_safe"),
+                                TroubleshooterFix::FixFirewall => t("diag.fix.firewall"),
+                                TroubleshooterFix::ClearSmbCache => t("diag.fix.clear_smb"),
+                                TroubleshooterFix::BackupResetCorruptConfig => t("diag.fix.reset_config"),
+                                TroubleshooterFix::RelaunchElevated => t("diag.fix.elevate"),
+                                TroubleshooterFix::OpenLogFolder => t("diag.fix.open_logs"),
+                                TroubleshooterFix::None => "",
+                            };
+                            let fix_rc = theme::rect(row_rc.right - 146.0, ry + 11.0, row_rc.right - 10.0, ry + 41.0);
+                            self.draw_button(
+                                fix_rc,
+                                fix_lbl,
+                                ButtonKind::Secondary,
+                                self.state_for(UiHit::DiagFixItem(idx), true, model),
+                                false,
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                }
+                if !dm.status_line.is_empty() {
+                    self.draw_string(
+                        &dm.status_line,
+                        FontRole::Caption,
+                        TextAlign::Leading,
+                        theme::rect(card.left + pad, primary_rc.top - 24.0, card.right - pad, primary_rc.top - 4.0),
+                        ColorToken::Accent,
+                        true,
+                        true,
+                    );
+                }
+                self.draw_button(
+                    primary_rc,
+                    t("diag.export_zip"),
+                    ButtonKind::Primary,
+                    UiState::Rest,
+                    model.modal_focused_btn == 0,
+                    !dm.running,
+                    false,
+                );
+                self.draw_button(
+                    secondary_rc,
+                    t("job.close"),
+                    ButtonKind::Secondary,
+                    UiState::Rest,
+                    model.modal_focused_btn == 1,
+                    true,
+                    false,
+                );
+            }
+            FluentModalKind::ShortcutsHelp => {
+                use crate::ui::i18n::t;
+                self.draw_string(
+                    t("shortcuts.title"),
+                    FontRole::Subtitle,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 16.0, card.right - pad, card.top + 44.0),
+                    ColorToken::TextPrimary,
+                    true,
+                    true,
+                );
+                self.draw_string(
+                    t("shortcuts.hint"),
+                    FontRole::Caption,
+                    TextAlign::Leading,
+                    theme::rect(card.left + pad, card.top + 44.0, card.right - pad, card.top + 64.0),
+                    ColorToken::TextSecondary,
+                    true,
+                    true,
+                );
+                let shortcuts = [
+                    ("Ctrl + K", "Command Palette / Search"),
+                    ("Ctrl + /", "Keyboard Shortcuts"),
+                    ("Ctrl + Shift + M", "Toggle Compact Mini-Mode"),
+                    ("Ctrl + V", "Paste Files / Remote URLs into Queue"),
+                    ("Ctrl + R", "Quick & Recent Folders"),
+                    ("Ctrl + H", "Toggle Hidden Files in Browser"),
+                    ("Space", "Toggle Quick File Inspector in Browser"),
+                    ("Esc", "Close Modal / Popover / Dropdown"),
+                ];
+                for (i, (keys, desc)) in shortcuts.iter().enumerate() {
+                    let y = card.top + 74.0 + (i as f32) * 34.0;
+                    if y + 30.0 > primary_rc.top - 10.0 {
+                        break;
+                    }
+                    let row = theme::rect(card.left + pad, y, card.right - pad, y + 30.0);
+                    if i % 2 == 0 {
+                        self.fill_round_rect(row, theme::RADIUS_SM, ColorToken::Surface);
+                    }
+                    let key_rc = theme::rect(row.left + 8.0, y + 3.0, row.left + 150.0, y + 27.0);
+                    self.fill_round_rect(key_rc, theme::RADIUS_SM, ColorToken::AccentSubtle);
+                    self.draw_string(keys, FontRole::CaptionStrong, TextAlign::Center, key_rc, ColorToken::Accent, false, true);
+                    self.draw_string(
+                        desc,
+                        FontRole::Body,
+                        TextAlign::Leading,
+                        theme::rect(key_rc.right + 12.0, y, row.right - 8.0, y + 30.0),
+                        ColorToken::TextPrimary,
+                        true,
+                        true,
+                    );
+                }
+                self.draw_button(
+                    secondary_rc,
+                    t("job.close"),
+                    ButtonKind::Primary,
+                    UiState::Rest,
+                    true,
+                    true,
+                    false,
+                );
+            }
             FluentModalKind::None => {}
         }
 
@@ -17711,7 +19331,11 @@ impl Renderer {
                 | FluentModalKind::JobManager
                 | FluentModalKind::QuickMount
                 | FluentModalKind::PhoneWebRemote
-                | FluentModalKind::QuickFolders => {
+                | FluentModalKind::QuickFolders
+                | FluentModalKind::QuickShareQr
+                | FluentModalKind::GoogleAccount
+                | FluentModalKind::DiagnosticsTroubleshooter
+                | FluentModalKind::ShortcutsHelp => {
                     match model.modal_focused_btn {
                         0 => Some(primary_rc),
                         _ => Some(secondary_rc),
@@ -18137,9 +19761,50 @@ impl Renderer {
             false,
         );
 
+        // 5 History Filter Chips (All / Local / Remote / LAN / Failed)
+        let filter_keys = [
+            "history.filter.all",
+            "history.filter.local",
+            "history.filter.remote",
+            "history.filter.lan",
+            "history.filter.failed",
+        ];
+        for (i, key) in filter_keys.iter().enumerate() {
+            let rc = layout.history_filter_chips[i];
+            if theme::is_empty(rc) {
+                continue;
+            }
+            let active = model.history_filter == i as u8;
+            let hov = model.hovered == UiHit::HistoryFilter(i as u8);
+            self.fill_round_rect(
+                rc,
+                13.0,
+                if active {
+                    ColorToken::Accent
+                } else if hov {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::Surface
+                },
+            );
+            if !active {
+                self.stroke_round_rect(rc, 13.0, ColorToken::BorderSubtle, 1.0);
+            }
+            self.draw_string(
+                crate::ui::i18n::t(key),
+                FontRole::Micro,
+                TextAlign::Center,
+                rc,
+                if active { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                true,
+                false,
+            );
+        }
+
+        let card_top = (layout.history_filter_chips[0].bottom + 8.0).max(layout.fluent_empty_zone.top);
         let card = theme::rect(
             layout.fluent_empty_zone.left,
-            layout.fluent_empty_zone.top,
+            card_top,
             layout.fluent_empty_zone.right,
             layout.fluent_empty_zone.bottom,
         );
@@ -18150,10 +19815,21 @@ impl Renderer {
             ColorToken::BorderSubtle,
             theme::STROKE_CONTROL,
         );
+        let filtered_history: Vec<&FluentHistoryRow> = model
+            .history_rows
+            .iter()
+            .filter(|r| match model.history_filter {
+                1 => !r.target_path.contains("://") && !r.detail.to_ascii_lowercase().contains("lan"),
+                2 => r.target_path.contains("://") || r.target_path.starts_with("\\\\"),
+                3 => r.detail.to_ascii_lowercase().contains("lan") || r.detail.to_ascii_lowercase().contains("p2p"),
+                4 => r.status.to_ascii_lowercase().contains("fail") || r.status.to_ascii_lowercase().contains("err"),
+                _ => true,
+            })
+            .collect();
         let row_h = theme::K_FLUENT_QUEUE_ROW_HEIGHT;
         let history_anim_playing =
             model.history_clear_anim_active || !model.history_removing_rows.is_empty();
-        if model.history_rows.is_empty() && !history_anim_playing {
+        if filtered_history.is_empty() && !history_anim_playing {
             let center_y = (card.top + card.bottom) * 0.5;
             self.draw_string(
                 crate::ui::i18n::tf("fluent.history.empty.title"),
@@ -18173,7 +19849,7 @@ impl Renderer {
                 false,
                 false,
             );
-        } else if !model.history_rows.is_empty() {
+        } else if !filtered_history.is_empty() {
             let _clip = {
                 let Some(target) = self.target.as_ref() else {
                     return;
@@ -18181,7 +19857,7 @@ impl Renderer {
                 AxisClip::new(target, card)
             };
             let rows = ((theme::height(card) - 16.0) / row_h).floor().max(0.0) as usize;
-            for (index, entry) in model.history_rows.iter().take(rows).enumerate() {
+            for (index, entry) in filtered_history.into_iter().take(rows).enumerate() {
                 let top = card.top + 8.0 + index as f32 * row_h;
                 let row = theme::rect(card.left, top, card.right, top + row_h);
                 let is_selected = model.selected_history_row == index as i32;
@@ -18592,17 +20268,65 @@ impl Renderer {
             theme::STROKE_CONTROL,
         );
 
-        // Header: page title plus the close control.
+        // Header: page title + Pre-Transfer Space Runway 3-color bar + close control.
         let header_h = theme::K_FLUENT_COMPOSER_HEADER_HEIGHT;
+        let title_r = if !model.runway_text.is_empty() {
+            sheet.left + 220.0
+        } else {
+            sheet.right - 60.0
+        };
         self.draw_string(
             crate::ui::i18n::tf("fluent.composer.title"),
             FontRole::Subtitle,
             TextAlign::Leading,
-            theme::rect(sheet.left + 20.0, sheet.top + 4.0, sheet.right - 60.0, sheet.top + header_h),
+            theme::rect(sheet.left + 20.0, sheet.top + 4.0, title_r, sheet.top + header_h),
             ColorToken::TextPrimary,
             true,
             true,
         );
+        if !model.runway_text.is_empty() && sheet.right - 64.0 > sheet.left + 320.0 {
+            let rw_l = (sheet.right - 330.0).max(sheet.left + 224.0);
+            let rw_r = sheet.right - 56.0;
+            let bar_rc = theme::rect(rw_l, sheet.top + 26.0, rw_r, sheet.top + 33.0);
+            self.draw_string(
+                &model.runway_text,
+                FontRole::Micro,
+                TextAlign::Trailing,
+                theme::rect(rw_l - 80.0, sheet.top + 7.0, rw_r, sheet.top + 23.0),
+                if model.runway_insufficient {
+                    ColorToken::Danger
+                } else {
+                    ColorToken::TextSecondary
+                },
+                true,
+                false,
+            );
+            // 3-segment Space Runway bar: Used (neutral) + Queued (Accent or Danger) + Free (track)
+            self.fill_round_rect(bar_rc, 3.0, ColorToken::SurfaceSunken);
+            let bw = theme::width(bar_rc).max(1.0);
+            let used_w = (bw * model.runway_used01.clamp(0.0, 1.0)).min(bw);
+            if used_w > 1.0 {
+                self.fill_round_rect(
+                    theme::rect(bar_rc.left, bar_rc.top, bar_rc.left + used_w, bar_rc.bottom),
+                    3.0,
+                    ColorToken::TextTertiary,
+                );
+            }
+            let tx_w = (bw * model.runway_transfer01.clamp(0.0, 1.0 - model.runway_used01)).max(if model.runway_insufficient { 10.0 } else { 0.0 });
+            if tx_w > 1.0 {
+                let tx_l = (bar_rc.left + used_w).min(bar_rc.right - 4.0);
+                let tx_r = (tx_l + tx_w).min(bar_rc.right);
+                self.fill_round_rect(
+                    theme::rect(tx_l, bar_rc.top, tx_r, bar_rc.bottom),
+                    3.0,
+                    if model.runway_insufficient {
+                        ColorToken::Danger
+                    } else {
+                        ColorToken::Accent
+                    },
+                );
+            }
+        }
         self.fill_rect(
             theme::rect(sheet.left, sheet.top + header_h - 1.0, sheet.right, sheet.top + header_h),
             ColorToken::BorderSubtle,
@@ -18740,6 +20464,824 @@ impl Renderer {
                 self.is_focused(UiHit::Copy, model),
                 enabled,
                 false,
+            );
+        }
+    }
+
+    /// Draws the branded `"SuperCopy Pro"` app title with a theme-aware seasonal shimmer accent,
+    /// a Nano Banana 3D holiday hat perched over `"S"` (with hover wiggle + click bounce), and a
+    /// gently bobbing trailing charm after `"Pro"`. Used in both the title bar and startup splash.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_branded_app_title(
+        &self,
+        title: &str,
+        font: FontRole,
+        align: TextAlign,
+        rect: D2D_RECT_F,
+        model: &UiModel,
+        is_hero: bool,
+    ) {
+        use crate::ui::seasonal_decor::SeasonalDecorSlot;
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+        let accessory = model.title_accessory_theme;
+        // Draw the brand text cleanly
+        self.draw_string(
+            title,
+            font,
+            align,
+            rect,
+            ColorToken::TextPrimary,
+            !is_hero,
+            false,
+        );
+
+        let Some(acc_theme) = accessory else {
+            return;
+        };
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+
+        // Measure actual rendered title width via DirectWrite when available (fallback to proportional estimate)
+        let text_w = self
+            .measure_text_width_dip(title, font)
+            .unwrap_or_else(|| (title.chars().count() as f32) * if is_hero { 26.0 } else { 8.0 });
+        let text_left = match align {
+            TextAlign::Center => ((rect.left + rect.right) * 0.5 - text_w * 0.5).max(rect.left),
+            TextAlign::Trailing => (rect.right - text_w).max(rect.left),
+            TextAlign::Leading => rect.left,
+        };
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let t = if model.reduced_motion {
+            0.0
+        } else {
+            model.seasonal_anim_phase
+        };
+
+        // Subtle seasonal shimmer underline beneath the brand wordmark
+        let (c1, c2) = acc_theme.accent_shimmer_colors();
+        let shim_u = 0.5 + 0.5 * (t * 2.1).sin();
+        let shim_rgb = theme::mix_rgb(c1, c2, shim_u);
+        if let Some(br) = self.overlay_brush(shim_rgb, if is_hero { 0.45 } else { 0.58 }) {
+            let line_y = if is_hero { cy + 28.0 } else { cy + 10.5 };
+            let line_r = (text_left + text_w).min(rect.right - 2.0);
+            if line_r > text_left + 12.0 {
+                unsafe {
+                    target.DrawLine(
+                        D2D_POINT_2F { x: text_left, y: line_y },
+                        D2D_POINT_2F { x: line_r, y: line_y },
+                        &br,
+                        if is_hero { 2.4 } else { 1.6 },
+                        self.round_stroke.as_ref(),
+                    );
+                }
+            }
+        }
+
+        let mut cache = self.seasonal_cache.borrow_mut();
+        let hat_bmp = cache
+            .get_or_decode(target, acc_theme, SeasonalDecorSlot::Hat)
+            .cloned();
+        let charm_bmp = cache
+            .get_or_decode(target, acc_theme, SeasonalDecorSlot::Charm)
+            .cloned();
+        drop(cache);
+
+        // 1. 3D Hat perched over the capital "S" with hover wiggle & joyful click bounce
+        if let Some(bmp) = hat_bmp {
+            let hat_sz = if is_hero { 44.0f32 } else { 22.0f32 };
+            let bounce_y = if model.reduced_motion {
+                0.0
+            } else {
+                -(model.title_hat_bounce_t * std::f32::consts::PI).sin() * if is_hero { 10.0 } else { 6.0 }
+            };
+            let wiggle_deg = if model.reduced_motion {
+                -11.0
+            } else {
+                -11.0
+                    + (t * 2.0).sin() * 2.5
+                    + model.title_hat_wiggle_t * (t * 14.0).sin() * 9.0
+                    + model.title_hat_bounce_t * 18.0
+            };
+            let pivot_x = text_left + if is_hero { 12.0 } else { 5.5 };
+            let pivot_y = if is_hero { cy - 22.0 } else { cy - 9.5 } + bounce_y;
+            let rad = wiggle_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let xf = Matrix3x2 {
+                M11: c,
+                M12: s,
+                M21: -s,
+                M22: c,
+                M31: pivot_x - c * pivot_x + s * pivot_y,
+                M32: pivot_y - s * pivot_x - c * pivot_y,
+            };
+            let _scope = TransformScope::new(target, xf);
+            let dst = theme::rect(
+                pivot_x - hat_sz * 0.52,
+                pivot_y - hat_sz * 0.62,
+                pivot_x + hat_sz * 0.48,
+                pivot_y + hat_sz * 0.38,
+            );
+            unsafe {
+                target.DrawBitmap(
+                    &bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+
+        // 2. Trailing 3D mini charm floating gently after "Pro"
+        if let Some(bmp) = charm_bmp {
+            let charm_sz = if is_hero { 32.0f32 } else { 18.0f32 };
+            let charm_x = text_left + text_w + if is_hero { 10.0 } else { 6.0 };
+            if charm_x + charm_sz <= rect.right + 16.0 {
+                let bob = if model.reduced_motion {
+                    0.0
+                } else {
+                    (t * 2.4 + 1.1).sin() * if is_hero { 4.0 } else { 2.0 }
+                };
+                let dst = theme::rect(
+                    charm_x,
+                    cy - charm_sz * 0.5 + bob,
+                    charm_x + charm_sz,
+                    cy + charm_sz * 0.5 + bob,
+                );
+                unsafe {
+                    target.DrawBitmap(
+                        &bmp,
+                        Some(&dst),
+                        0.96,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    fn measure_text_width_dip(&self, text: &str, font: FontRole) -> Option<f32> {
+        let wf = self.write_factory.as_ref()?;
+        let fmt = self.formats[font as usize][TextAlign::Leading as usize].as_ref()?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = wf.CreateTextLayout(&wide, fmt, 1000.0, 120.0).ok()?;
+            let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            Some(metrics.widthIncludingTrailingWhitespace)
+        }
+    }
+
+    /// Pure geometry helper shared by `draw_quick_theme_popover` and `MainWindow` hit-testing.
+    /// Dynamically adapts row count and popover height to `visible_holiday_count` (`0..=6`) so
+    /// in-season surprise cards fit cleanly without text truncation or wasted blank rows.
+    /// Returns `(effective_pop, mode_rects[3], holiday_auto_rect, holiday_rects, standard_rects[6], deco_toggle, bg_toggle, hat_rects)`.
+    pub fn quick_theme_popover_rects(
+        pop: D2D_RECT_F,
+        visible_holiday_count: usize,
+    ) -> (
+        D2D_RECT_F,
+        [D2D_RECT_F; 3],
+        D2D_RECT_F,
+        Vec<D2D_RECT_F>,
+        [D2D_RECT_F; 6],
+        D2D_RECT_F,
+        D2D_RECT_F,
+        Vec<D2D_RECT_F>,
+    ) {
+        let count = visible_holiday_count.min(6);
+        let pad = 12.0f32;
+        let inner_l = pop.left + pad;
+        let inner_r = pop.right - pad;
+        let inner_w = (inner_r - inner_l).max(180.0);
+        let gap = 6.0f32;
+
+        // Row 1: Light / Dark / System pills
+        let mut mode_rects = [theme::EMPTY_RECT; 3];
+        let mw = (inner_w - gap * 2.0) / 3.0;
+        let y_mode = pop.top + 34.0;
+        for i in 0..3 {
+            let l = inner_l + (i as f32) * (mw + gap);
+            mode_rects[i] = theme::rect(l, y_mode, l + mw, y_mode + 26.0);
+        }
+
+        // Row 2: Holiday surprise section — Auto chip + 0 / 1 / 2 dynamic rows
+        let y_hol_hdr = y_mode + 34.0;
+        let holiday_auto_rect =
+            theme::rect(inner_r - 126.0, y_hol_hdr - 2.0, inner_r, y_hol_hdr + 20.0);
+        let y_hol = y_hol_hdr + 24.0;
+        let mut holiday_rects = Vec::with_capacity(count);
+        let y_after_hol = if count == 0 {
+            y_hol + 22.0 // room for surprise hint caption
+        } else if count <= 3 {
+            let cols = count as f32;
+            let hw = (inner_w - gap * (cols - 1.0)) / cols;
+            let hh = 34.0f32;
+            for i in 0..count {
+                let l = inner_l + (i as f32) * (hw + gap);
+                holiday_rects.push(theme::rect(l, y_hol, l + hw, y_hol + hh));
+            }
+            y_hol + hh + 6.0
+        } else {
+            let hw = (inner_w - gap * 2.0) / 3.0;
+            let hh = 32.0f32;
+            for i in 0..count {
+                let col = i % 3;
+                let row = i / 3;
+                let l = inner_l + (col as f32) * (hw + gap);
+                let t = y_hol + (row as f32) * (hh + gap);
+                holiday_rects.push(theme::rect(l, t, l + hw, t + hh));
+            }
+            y_hol + (hh + gap) * 2.0
+        };
+
+        // Row 3: 6 Popular Standard Theme Pills (2x3)
+        let mut standard_rects = [theme::EMPTY_RECT; 6];
+        let y_std = y_after_hol + 18.0;
+        let sw = (inner_w - gap * 2.0) / 3.0;
+        let sh = 24.0f32;
+        for i in 0..6 {
+            let col = i % 3;
+            let row = i / 3;
+            let l = inner_l + (col as f32) * (sw + gap);
+            let t = y_std + (row as f32) * (sh + 5.0);
+            standard_rects[i] = theme::rect(l, t, l + sw, t + sh);
+        }
+
+        // Row 4: Decorations toggle & Backdrop toggle
+        let y_tog = y_std + (sh + 5.0) * 2.0 + 10.0;
+        let tw = (inner_w - gap) * 0.5;
+        let deco_toggle = theme::rect(inner_l, y_tog, inner_l + tw, y_tog + 26.0);
+        let bg_toggle = theme::rect(inner_l + tw + gap, y_tog, inner_r, y_tog + 26.0);
+
+        // Row 5: Title Hat Mix-and-Match Strip (Auto, None, + visible holiday hats)
+        let hat_count = 2 + count;
+        let mut hat_rects = Vec::with_capacity(hat_count);
+        let y_hat = y_tog + 48.0;
+        let hat_gap = 5.0f32;
+        let hat_w = ((inner_w - hat_gap * (hat_count.saturating_sub(1) as f32))
+            / (hat_count as f32))
+            .min(44.0);
+        for i in 0..hat_count {
+            let l = inner_l + (i as f32) * (hat_w + hat_gap);
+            hat_rects.push(theme::rect(l, y_hat, l + hat_w, y_hat + 32.0));
+        }
+
+        let effective_pop = theme::rect(pop.left, pop.top, pop.right, y_hat + 44.0);
+        (
+            effective_pop,
+            mode_rects,
+            holiday_auto_rect,
+            holiday_rects,
+            standard_rects,
+            deco_toggle,
+            bg_toggle,
+            hat_rects,
+        )
+    }
+
+    fn draw_quick_theme_popover(&self, layout: &Layout, model: &UiModel) {
+        use crate::ui::i18n::t;
+        use crate::ui::seasonal_decor::SeasonalDecorSlot;
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+        let base_pop = layout.theme_popover_rect;
+        if theme::is_empty(base_pop) {
+            return;
+        }
+        let visible_holidays = &model.visible_seasonal_themes;
+        let (
+            pop,
+            mode_rects,
+            holiday_auto_rect,
+            holiday_rects,
+            standard_rects,
+            deco_toggle,
+            bg_toggle,
+            hat_rects,
+        ) = Self::quick_theme_popover_rects(base_pop, visible_holidays.len());
+        let is_hov = |rc: D2D_RECT_F| {
+            model.cursor_inside && theme::contains(rc, model.cursor_x, model.cursor_y)
+        };
+
+        // Subtle backdrop scrim over the underlying page so modal focus & z-order are unmistakable
+        if let (Some(target), Some(scrim)) = (self.target.as_ref(), self.overlay_brush(0x000000, 0.16)) {
+            unsafe { target.FillRectangle(&layout.client, &scrim) };
+        }
+        // Subtle drop shadow + raised Fluent surface
+        if let (Some(target), Some(sh)) = (self.target.as_ref(), self.overlay_brush(0x000000, 0.28)) {
+            let srect = theme::rect(pop.left + 2.0, pop.top + 4.0, pop.right + 2.0, pop.bottom + 6.0);
+            let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                rect: srect,
+                radiusX: theme::RADIUS_LG,
+                radiusY: theme::RADIUS_LG,
+            };
+            unsafe { target.FillRoundedRectangle(&rr, &sh) };
+        }
+        self.fill_round_rect(pop, theme::RADIUS_LG, ColorToken::SurfaceRaised);
+        self.stroke_round_rect(pop, theme::RADIUS_LG, ColorToken::BorderControl, 1.0);
+
+        self.draw_string(
+            t("theme.popover_title"),
+            FontRole::BodyStrong,
+            TextAlign::Leading,
+            theme::rect(pop.left + 12.0, pop.top + 8.0, pop.right - 12.0, pop.top + 28.0),
+            ColorToken::TextPrimary,
+            true,
+            false,
+        );
+
+        // Row 1: Light / Dark / System
+        let mode_labels = [
+            (t("settings.theme.light"), model.theme == ThemeMode::Light),
+            (t("settings.theme.dark"), model.theme == ThemeMode::Dark),
+            (t("settings.theme.system"), model.theme == ThemeMode::System),
+        ];
+        for (i, (lbl, active)) in mode_labels.iter().enumerate() {
+            let rc = mode_rects[i];
+            let hov = is_hov(rc);
+            self.fill_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if *active {
+                    ColorToken::Accent
+                } else if hov {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::SurfaceSunken
+                },
+            );
+            self.draw_string(
+                lbl,
+                FontRole::CaptionStrong,
+                TextAlign::Center,
+                rc,
+                if *active { ColorToken::TextOnAccent } else { ColorToken::TextPrimary },
+                true,
+                false,
+            );
+        }
+
+        // Row 2: Holiday Surprise Themes + Auto Seasonal chip
+        let y_hol_hdr = holiday_auto_rect.top;
+        self.draw_string(
+            t("theme.holiday_section"),
+            FontRole::Micro,
+            TextAlign::Leading,
+            theme::rect(pop.left + 12.0, y_hol_hdr, holiday_auto_rect.left - 6.0, y_hol_hdr + 20.0),
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        let auto_hov = is_hov(holiday_auto_rect);
+        self.fill_round_rect(
+            holiday_auto_rect,
+            10.0,
+            if auto_hov { ColorToken::SurfaceHover } else { ColorToken::SurfaceSunken },
+        );
+        self.stroke_round_rect(
+            holiday_auto_rect,
+            10.0,
+            if auto_hov { ColorToken::Accent } else { ColorToken::BorderSubtle },
+            1.0,
+        );
+        self.draw_string(
+            t("settings.style.theme_auto_seasonal"),
+            FontRole::Micro,
+            TextAlign::Center,
+            holiday_auto_rect,
+            ColorToken::TextPrimary,
+            true,
+            false,
+        );
+
+        let month = theme::current_local_month();
+        let dark = self.active_palette == 1;
+        if visible_holidays.is_empty() {
+            self.draw_string(
+                t("theme.surprise_hint"),
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::rect(pop.left + 12.0, y_hol_hdr + 24.0, pop.right - 12.0, y_hol_hdr + 44.0),
+                ColorToken::TextTertiary,
+                true,
+                false,
+            );
+        } else {
+            for (idx, st) in visible_holidays.iter().enumerate() {
+                let Some(&rc) = holiday_rects.get(idx) else {
+                    break;
+                };
+                let active = model.seasonal_theme == Some(*st);
+                let hov = is_hov(rc);
+                let colors = theme::preset_theme_colors(st.id(), dark);
+                self.fill_round_rect(
+                    rc,
+                    theme::RADIUS_SM,
+                    if active {
+                        ColorToken::AccentSubtle
+                    } else if hov {
+                        ColorToken::SurfaceHover
+                    } else {
+                        ColorToken::SurfaceSunken
+                    },
+                );
+                self.stroke_round_rect(
+                    rc,
+                    theme::RADIUS_SM,
+                    if active || hov { ColorToken::Accent } else { ColorToken::BorderSubtle },
+                    if active { 1.5 } else { 1.0 },
+                );
+                if let Some(target) = self.target.as_ref() {
+                    let mut cache = self.seasonal_cache.borrow_mut();
+                    if let Some(bmp) = cache.get_or_decode(target, *st, SeasonalDecorSlot::Hat) {
+                        let dst = theme::rect(rc.left + 6.0, rc.top + 6.0, rc.left + 26.0, rc.top + 26.0);
+                        unsafe {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&dst),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    } else if let Some(br) = self.overlay_brush(colors.accent, 1.0) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: rc.left + 14.0, y: (rc.top + rc.bottom) * 0.5 },
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        };
+                        unsafe { target.FillEllipse(&ell, &br) };
+                    }
+                    if st.is_in_season(month) {
+                        if let Some(dot) = self.overlay_brush(colors.accent, 0.95) {
+                            let ell = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: rc.right - 7.0, y: rc.top + 7.0 },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            };
+                            unsafe { target.FillEllipse(&ell, &dot) };
+                        }
+                    }
+                }
+                self.draw_string(
+                    t(st.i18n_key()),
+                    FontRole::Micro,
+                    TextAlign::Leading,
+                    theme::rect(rc.left + 30.0, rc.top + 2.0, rc.right - 10.0, rc.bottom - 2.0),
+                    if active { ColorToken::Accent } else { ColorToken::TextPrimary },
+                    true,
+                    false,
+                );
+            }
+        }
+
+        // Row 3: 6 Popular Standard Themes
+        let std_presets = [
+            ("Fluent", "default", 0x0F6CBDu32),
+            ("Nord", "nord", 0x88C0D0u32),
+            ("Dracula", "dracula", 0xBD93F9u32),
+            ("Catppuccin", "catppuccin", 0x89B4FAu32),
+            ("Tokyo Night", "tokyo_night", 0x7AA2F7u32),
+            ("Ocean", "ocean", 0x38BDF8u32),
+        ];
+        self.draw_string(
+            t("theme.standard_section"),
+            FontRole::Micro,
+            TextAlign::Leading,
+            theme::rect(pop.left + 12.0, standard_rects[0].top - 16.0, pop.right - 12.0, standard_rects[0].top),
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        for (i, (name, _id, swatch)) in std_presets.iter().enumerate() {
+            let rc = standard_rects[i];
+            let hov = is_hov(rc);
+            self.fill_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if hov { ColorToken::SurfaceHover } else { ColorToken::SurfaceSunken },
+            );
+            self.stroke_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if hov { ColorToken::Accent } else { ColorToken::BorderSubtle },
+                1.0,
+            );
+            if let (Some(target), Some(br)) = (self.target.as_ref(), self.overlay_brush(*swatch, 1.0)) {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: rc.left + 10.0, y: (rc.top + rc.bottom) * 0.5 },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                unsafe { target.FillEllipse(&ell, &br) };
+            }
+            self.draw_string(
+                name,
+                FontRole::Micro,
+                TextAlign::Leading,
+                theme::rect(rc.left + 18.0, rc.top, rc.right - 4.0, rc.bottom),
+                ColorToken::TextPrimary,
+                true,
+                false,
+            );
+        }
+
+        // Row 4: Decorations & Backdrop Quick Toggles
+        for (rc, lbl, on) in [
+            (deco_toggle, t("theme.decorations_toggle"), model.seasonal_decorations_enabled),
+            (bg_toggle, t("theme.backdrop_toggle"), model.seasonal_backdrop_enabled),
+        ] {
+            let hov = is_hov(rc);
+            self.fill_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if on {
+                    ColorToken::AccentSubtle
+                } else if hov {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::SurfaceSunken
+                },
+            );
+            self.stroke_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if on || hov { ColorToken::Accent } else { ColorToken::BorderSubtle },
+                1.0,
+            );
+            let txt = format!("{} {}", if on { "✓" } else { "○" }, lbl);
+            self.draw_string(
+                &txt,
+                FontRole::Micro,
+                TextAlign::Center,
+                theme::inset(rc, 2.0),
+                if on { ColorToken::Accent } else { ColorToken::TextSecondary },
+                true,
+                false,
+            );
+        }
+
+        // Row 5: Title Hat Mix-and-Match Strip (Auto, None, + visible holiday hats)
+        self.draw_string(
+            t("theme.title_hat_label"),
+            FontRole::Micro,
+            TextAlign::Leading,
+            theme::rect(pop.left + 12.0, hat_rects[0].top - 16.0, pop.right - 12.0, hat_rects[0].top),
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        for (i, &rc) in hat_rects.iter().enumerate() {
+            let active = match i {
+                0 => false,
+                1 => model.title_accessory_theme.is_none(),
+                idx => model.title_accessory_theme == visible_holidays.get(idx - 2).copied(),
+            };
+            let hov = is_hov(rc);
+            self.fill_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if active {
+                    ColorToken::AccentSubtle
+                } else if hov {
+                    ColorToken::SurfaceHover
+                } else {
+                    ColorToken::SurfaceSunken
+                },
+            );
+            self.stroke_round_rect(
+                rc,
+                theme::RADIUS_SM,
+                if active || hov { ColorToken::Accent } else { ColorToken::BorderSubtle },
+                if active { 1.4 } else { 1.0 },
+            );
+            if i == 0 {
+                self.draw_string("A", FontRole::CaptionStrong, TextAlign::Center, rc, ColorToken::TextPrimary, false, false);
+            } else if i == 1 {
+                self.draw_string("∅", FontRole::CaptionStrong, TextAlign::Center, rc, ColorToken::TextSecondary, false, false);
+            } else if let (Some(target), Some(st)) = (
+                self.target.as_ref(),
+                visible_holidays.get(i - 2),
+            ) {
+                let mut cache = self.seasonal_cache.borrow_mut();
+                if let Some(bmp) = cache.get_or_decode(target, *st, SeasonalDecorSlot::Hat) {
+                    let dst = theme::inset(rc, 4.0);
+                    unsafe {
+                        target.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_recovery_banner(&self, layout: &Layout, model: &UiModel) {
+        use crate::ui::i18n::t;
+        let rc = layout.recovery_banner_rect;
+        if theme::is_empty(rc) {
+            return;
+        }
+        self.fill_round_rect(rc, theme::RADIUS_MD, ColorToken::SurfaceRaised);
+        self.stroke_round_rect(rc, theme::RADIUS_MD, ColorToken::Warning, 1.5);
+        let msg = if model.recovery_banner.summary.is_empty() {
+            t("diag.safe_mode_banner").to_string()
+        } else {
+            format!("{} ({})", t("diag.safe_mode_banner"), model.recovery_banner.summary)
+        };
+        self.draw_string(
+            &msg,
+            FontRole::CaptionStrong,
+            TextAlign::Leading,
+            theme::rect(
+                rc.left + 14.0,
+                rc.top,
+                (layout.recovery_btn_safe.left - 10.0).max(rc.left + 40.0),
+                rc.bottom,
+            ),
+            ColorToken::TextPrimary,
+            true,
+            true,
+        );
+        self.draw_button(
+            layout.recovery_btn_safe,
+            t("diag.safe_mode_btn"),
+            ButtonKind::Secondary,
+            self.state_for(UiHit::RecoveryBannerSafeMode, true, model),
+            false,
+            true,
+            false,
+        );
+        self.draw_button(
+            layout.recovery_btn_diag,
+            t("diag.open_troubleshooter"),
+            ButtonKind::Primary,
+            self.state_for(UiHit::RecoveryBannerTroubleshooter, true, model),
+            false,
+            true,
+            false,
+        );
+        self.draw_button(
+            layout.recovery_btn_dismiss,
+            "×",
+            ButtonKind::Secondary,
+            self.state_for(UiHit::RecoveryBannerDismiss, true, model),
+            false,
+            true,
+            false,
+        );
+    }
+
+    fn draw_p2p_fallback_hint_card(&self, layout: &Layout, model: &UiModel) {
+        use crate::ui::i18n::t;
+        let hint = &model.p2p_hint;
+        if !hint.visible || theme::is_empty(layout.p2p_hint_card) {
+            return;
+        }
+        let visible_actions = if hint.expanded {
+            hint.actions.len().min(4)
+        } else {
+            hint.actions.len().min(1)
+        };
+        let card_h = 98.0 + (visible_actions as f32) * 32.0;
+        let card = theme::rect(
+            layout.p2p_hint_card.left,
+            layout.p2p_hint_card.bottom - card_h,
+            layout.p2p_hint_card.right,
+            layout.p2p_hint_card.bottom,
+        );
+        self.fill_round_rect(card, theme::RADIUS_LG, ColorToken::SurfaceRaised);
+        self.stroke_round_rect(card, theme::RADIUS_LG, ColorToken::Accent, 1.2);
+        let close_rc = theme::rect(card.right - 30.0, card.top + 8.0, card.right - 8.0, card.top + 30.0);
+        self.draw_string(
+            t("p2p.hint.title"),
+            FontRole::BodyStrong,
+            TextAlign::Leading,
+            theme::rect(card.left + 12.0, card.top + 8.0, close_rc.left - 6.0, card.top + 30.0),
+            ColorToken::TextPrimary,
+            true,
+            true,
+        );
+        self.draw_button(
+            close_rc,
+            "×",
+            ButtonKind::Secondary,
+            self.state_for(UiHit::P2pHintClose, true, model),
+            false,
+            true,
+            false,
+        );
+        if !hint.detail.is_empty() {
+            self.draw_string(
+                &hint.detail,
+                FontRole::Caption,
+                TextAlign::Leading,
+                theme::rect(card.left + 12.0, card.top + 30.0, card.right - 12.0, card.top + 50.0),
+                ColorToken::TextSecondary,
+                true,
+                true,
+            );
+        }
+        for (i, (label, _)) in hint.actions.iter().take(visible_actions).enumerate() {
+            let ay = card.top + 56.0 + (i as f32) * 32.0;
+            let rc = theme::rect(card.left + 12.0, ay, card.right - 12.0, ay + 28.0);
+            self.draw_button(
+                rc,
+                label,
+                if i == 0 { ButtonKind::Primary } else { ButtonKind::Secondary },
+                self.state_for(UiHit::P2pHintAction(i), true, model),
+                false,
+                true,
+                false,
+            );
+        }
+        if hint.actions.len() > 1 {
+            let exp_rc = theme::rect(card.left + 12.0, card.bottom - 30.0, card.left + 132.0, card.bottom - 8.0);
+            self.draw_button(
+                exp_rc,
+                if hint.expanded { t("p2p.hint.collapse") } else { t("p2p.hint.expand") },
+                ButtonKind::Secondary,
+                self.state_for(UiHit::P2pHintExpand, true, model),
+                false,
+                true,
+                false,
+            );
+        }
+        let dis_rc = theme::rect(card.left + 140.0, card.bottom - 30.0, card.right - 12.0, card.bottom - 8.0);
+        self.draw_checkbox(
+            dis_rc,
+            t("p2p.hint.dismiss_session"),
+            hint.dismiss_session,
+            true,
+            false,
+            self.state_for(UiHit::P2pHintDismissSession, true, model),
+        );
+    }
+
+    fn draw_fluent_snackbar(&self, layout: &Layout, model: &UiModel) {
+        let sb = &model.snackbar;
+        if !sb.visible || theme::is_empty(layout.snackbar_rect) {
+            return;
+        }
+        let rc = layout.snackbar_rect;
+        self.fill_round_rect(rc, theme::RADIUS_MD, ColorToken::SurfaceRaised);
+        self.stroke_round_rect(
+            rc,
+            theme::RADIUS_MD,
+            if sb.is_error { ColorToken::Danger } else { ColorToken::Accent },
+            1.2,
+        );
+        let has_action = !sb.action_label.is_empty();
+        let text_r = if has_action {
+            layout.snackbar_action_btn.left - 8.0
+        } else {
+            layout.snackbar_close_btn.left - 8.0
+        };
+        self.draw_string(
+            &sb.message,
+            FontRole::CaptionStrong,
+            TextAlign::Leading,
+            theme::rect(rc.left + 14.0, rc.top + 4.0, text_r.max(rc.left + 40.0), rc.bottom - 6.0),
+            ColorToken::TextPrimary,
+            true,
+            true,
+        );
+        if has_action {
+            self.draw_button(
+                layout.snackbar_action_btn,
+                &sb.action_label,
+                ButtonKind::Primary,
+                self.state_for(UiHit::SnackbarAction, true, model),
+                false,
+                true,
+                false,
+            );
+        }
+        self.draw_button(
+            layout.snackbar_close_btn,
+            "×",
+            ButtonKind::Secondary,
+            self.state_for(UiHit::SnackbarDismiss, true, model),
+            false,
+            true,
+            false,
+        );
+        // Thin countdown bar along the bottom edge
+        let p = sb.progress01.clamp(0.0, 1.0);
+        if p > 0.01 {
+            let bar_w = (rc.right - rc.left - 12.0) * p;
+            self.fill_round_rect(
+                theme::rect(rc.left + 6.0, rc.bottom - 3.5, rc.left + 6.0 + bar_w, rc.bottom - 1.0),
+                1.2,
+                if sb.is_error { ColorToken::Danger } else { ColorToken::Accent },
             );
         }
     }
@@ -19806,7 +22348,60 @@ impl Renderer {
     /// Area chart of the real transfer-rate history inside a sunken Fluent card with high-DPI
     /// physical-pixel cached gridlines, GPU `ID2D1PathGeometry` curve + vertical translucent
     /// gradient fill, and a glowing halo behind the peak/current sample dot.
-    fn draw_fluent_speed_chart(&self, rect: D2D_RECT_F, samples: &[f32]) {
+    fn draw_fluent_mini_mode(&self, layout: &Layout, model: &UiModel) {
+        let rc = layout.client;
+        self.fill_round_rect(theme::inset(rc, 4.0), theme::RADIUS_LG, ColorToken::Surface);
+        self.stroke_round_rect(theme::inset(rc, 4.0), theme::RADIUS_LG, ColorToken::Accent, 1.2);
+        let pct = (model.progress01.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let title = if model.running {
+            format!("{} · {}%", if model.active_file_text.is_empty() { "SuperCopy" } else { &model.active_file_text }, pct)
+        } else {
+            format!("SuperCopy · {}", crate::ui::i18n::t("mini.drop_hint"))
+        };
+        self.draw_string(
+            &title,
+            FontRole::BodyStrong,
+            TextAlign::Leading,
+            theme::rect(rc.left + 14.0, rc.top + 10.0, rc.right - 92.0, rc.top + 32.0),
+            ColorToken::TextPrimary,
+            true,
+            false,
+        );
+        let speed = if model.running && !model.active_speed_text.is_empty() {
+            model.active_speed_text.as_str()
+        } else {
+            crate::ui::i18n::t("mini.toggle_tooltip")
+        };
+        self.draw_string(
+            speed,
+            FontRole::Caption,
+            TextAlign::Leading,
+            theme::rect(rc.left + 14.0, rc.top + 32.0, rc.right - 92.0, rc.top + 50.0),
+            ColorToken::TextSecondary,
+            true,
+            false,
+        );
+        // Progress bar at bottom
+        let bar = theme::rect(rc.left + 14.0, rc.bottom - 18.0, rc.right - 14.0, rc.bottom - 10.0);
+        self.draw_progress_bar(
+            bar,
+            model.progress01,
+            if model.paused { ColorToken::ProgressPaused } else { ColorToken::Accent },
+        );
+        // Compact Restore button on top-right
+        let restore_rc = theme::rect(rc.right - 82.0, rc.top + 12.0, rc.right - 12.0, rc.top + 40.0);
+        self.draw_button(
+            restore_rc,
+            crate::ui::i18n::t("mini.restore"),
+            ButtonKind::Primary,
+            self.state_for(UiHit::MiniModeToggle, true, model),
+            false,
+            true,
+            false,
+        );
+    }
+
+    fn draw_fluent_speed_chart(&self, rect: D2D_RECT_F, samples: &[f32], model: &UiModel) {
         if theme::is_empty(rect) {
             return;
         }
@@ -20044,6 +22639,63 @@ impl Renderer {
                     line,
                 );
             }
+        }
+        // Live Bottleneck Pill in top-left of chart when available
+        if !model.bottleneck_label.is_empty() && theme::width(rect) >= 180.0 {
+            let pill = theme::rect(rect.left + 8.0, rect.top + 5.0, rect.left + 126.0, rect.top + 22.0);
+            self.fill_round_rect(pill, 8.0, ColorToken::AccentSubtle);
+            self.draw_string(
+                &model.bottleneck_label,
+                FontRole::Micro,
+                TextAlign::Center,
+                pill,
+                ColorToken::Accent,
+                true,
+                false,
+            );
+        }
+        // Interactive Hover Scrubbing Crosshair & Tooltip on the Sparkline
+        if model.cursor_inside
+            && theme::contains(plot, model.cursor_x, model.cursor_y)
+            && samples.len() >= 2
+        {
+            let frac = ((model.cursor_x - plot.left) / theme::width(plot).max(1.0)).clamp(0.0, 1.0);
+            let idx = ((frac * (samples.len() - 1) as f32).round() as usize).min(samples.len() - 1);
+            let sx = plot.left + (idx as f32) * step;
+            let sy = baseline - (samples[idx] / peak) * usable;
+            if let Some(ch_br) = self.overlay_brush(0xFFFFFF, if self.active_palette == 1 { 0.35 } else { 0.45 }) {
+                unsafe {
+                    target.DrawLine(
+                        D2D_POINT_2F { x: sx, y: plot.top },
+                        D2D_POINT_2F { x: sx, y: baseline },
+                        &ch_br,
+                        1.0,
+                        self.dashed_stroke.as_ref(),
+                    );
+                }
+            }
+            unsafe {
+                target.FillEllipse(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: sx, y: sy },
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    },
+                    line,
+                );
+            }
+            let secs_ago = samples.len().saturating_sub(1 + idx);
+            let tip_txt = format!(
+                "-{}s · {}",
+                secs_ago,
+                crate::platform::speed::format_speed_value(f64::from(samples[idx].max(0.0)), false)
+            );
+            let tip_w = 114.0f32;
+            let tip_l = (sx - tip_w * 0.5).clamp(rect.left + 4.0, (rect.right - tip_w - 4.0).max(rect.left + 4.0));
+            let tip_rc = theme::rect(tip_l, (sy - 24.0).max(rect.top + 4.0), tip_l + tip_w, (sy - 4.0).max(rect.top + 22.0));
+            self.fill_round_rect(tip_rc, theme::RADIUS_SM, ColorToken::SurfaceRaised);
+            self.stroke_round_rect(tip_rc, theme::RADIUS_SM, ColorToken::Accent, 1.0);
+            self.draw_string(&tip_txt, FontRole::Micro, TextAlign::Center, tip_rc, ColorToken::TextPrimary, true, false);
         }
         if peak > 1.0 && theme::height(rect) >= 26.0 {
             let current = samples.last().copied().unwrap_or(0.0).max(0.0);

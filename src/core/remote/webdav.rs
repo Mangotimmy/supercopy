@@ -584,9 +584,12 @@ impl WebDavSession {
                 body.map(|b| b.len() as u32).unwrap_or(0),
                 0,
             )
-            .map_err(|e| format!("WebDAV: {method} {target} failed to send: {e}"))?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-                .map_err(|e| format!("WebDAV: {method} {target} failed to receive: {e}"))?;
+            .map_err(|e| {
+                Self::format_winhttp_error(method, &target, e.code().0 as u32, &e.to_string())
+            })?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| {
+                Self::format_winhttp_error(method, &target, e.code().0 as u32, &e.to_string())
+            })?;
         }
 
         let status = self.query_status(request.0);
@@ -642,7 +645,20 @@ impl WebDavSession {
         Ok(out)
     }
 
-    /// Lists `path` with `PROPFIND` (Depth: 1).
+    fn format_winhttp_error(method: &str, target: &str, hr_or_code: u32, raw: &str) -> String {
+    let win32 = hr_or_code & 0xFFFF;
+    match win32 {
+        12002 => format!("WebDAV: {method} {target} timed out (WinHTTP 12002). Check network latency or increase timeout."),
+        12007 => format!("WebDAV: host name could not be resolved for {target} (WinHTTP 12007)."),
+        12029 => format!("WebDAV: cannot connect to server for {target} (WinHTTP 12029 — connection refused or port closed)."),
+        12038 | 12044 | 12045 | 12175 => format!(
+            "WebDAV: TLS certificate check failed for {target} (WinHTTP {win32}). Enable 'Accept untrusted certificates' for self-signed servers."
+        ),
+        _ => format!("WebDAV: {method} {target} failed: {raw}"),
+    }
+}
+
+/// Lists `path` with `PROPFIND` (Depth: 1).
     pub fn list_directory(&self, path: &str) -> Result<Vec<WebDavEntry>, String> {
         let (status, body) = self.request(
             "PROPFIND",
@@ -666,19 +682,38 @@ impl WebDavSession {
         Ok(parse_propfind(&text, &self.absolute_path(path)))
     }
 
-    /// Probes the endpoint so `connect` can report credentials/TLS problems early.
+    /// Probes `/` so `connect` can report credentials/TLS problems early.
     pub fn probe(&self) -> Result<(), String> {
-        let (status, _) = self.request("PROPFIND", "/", "Depth: 0", None)?;
+        self.probe_path("/")
+    }
+
+    /// Probes a specific remote path (`Depth: 0`) so test/connect validates credentials, TLS,
+    /// permissions (403 is rejected, not treated as success), and path existence.
+    pub fn probe_path(&self, path: &str) -> Result<(), String> {
+        let target = if path.trim().is_empty() { "/" } else { path };
+        let (status, _) = self.request("PROPFIND", target, "Depth: 0", None)?;
         match status {
-            200 | 207 | 403 | 405 => Ok(()),
-            401 => Err("WebDAV: authentication failed (HTTP 401). Check the user name and password."
-                .to_string()),
+            200 | 207 | 405 => Ok(()),
+            401 => Err(
+                "WebDAV: authentication failed (HTTP 401). Check the user name and password."
+                    .to_string(),
+            ),
+            403 => Err(format!(
+                "WebDAV: access denied to '{}' (HTTP 403). Check account permissions or credentials.",
+                self.url_for(target)
+            )),
             404 => Err(format!(
                 "WebDAV: '{}' was not found (HTTP 404). Check the remote path.",
-                self.url_for("/")
+                self.url_for(target)
             )),
+            407 => Err(
+                "WebDAV: proxy authentication required (HTTP 407).".to_string(),
+            ),
             0 => Err("WebDAV: the server did not answer the PROPFIND probe.".to_string()),
-            other => Err(format!("WebDAV: server answered HTTP {other} to the PROPFIND probe.")),
+            other => Err(format!(
+                "WebDAV: server answered HTTP {other} to the PROPFIND probe for '{}'.",
+                self.url_for(target)
+            )),
         }
     }
 

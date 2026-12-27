@@ -5879,8 +5879,13 @@ impl Shared {
                             return Ok(ScopedHandle::new(handle));
                         }
                     }
-                    if retry < max_retries {
-                        let mut remaining_ms = options.retry_delay_ms.saturating_mul(1 << retry.min(8)).min(5000);
+                    if retry < max_retries
+                        && crate::core::retry_policy::is_transient_error(Some(last_error), "")
+                    {
+                        let mut remaining_ms = crate::core::retry_policy::backoff_delay_ms(
+                            retry as u32,
+                            options.retry_delay_ms.max(200),
+                        );
                         while remaining_ms > 0 {
                             if self.cancel_requested.load(Ordering::SeqCst) {
                                 return Err(ERROR_OPERATION_ABORTED.0);
@@ -5889,6 +5894,8 @@ impl Shared {
                             unsafe { Sleep(slice) };
                             remaining_ms -= slice;
                         }
+                    } else if !crate::core::retry_policy::is_transient_error(Some(last_error), "") {
+                        return Err(last_error);
                     }
                 }
             }
@@ -8267,9 +8274,13 @@ impl Shared {
                     continue;
                 }
             }
-            if (code == ERROR_SHARING_VIOLATION.0 || code == ERROR_LOCK_VIOLATION.0)
-                && attempt < options.retry_count {
-                let mut delay = options.retry_delay_ms.saturating_mul(1 << attempt.min(8)).min(5000);
+            if crate::core::retry_policy::is_transient_error(Some(code), "")
+                && attempt < options.retry_count
+            {
+                let mut delay = crate::core::retry_policy::backoff_delay_ms(
+                    attempt as u32,
+                    options.retry_delay_ms.max(200),
+                );
                 while delay > 0 && !self.cancel_requested.load(Ordering::Acquire) {
                     let slice = delay.min(25);
                     std::thread::sleep(Duration::from_millis(slice as u64));

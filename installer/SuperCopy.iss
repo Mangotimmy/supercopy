@@ -3,7 +3,7 @@
 
 #define MyAppName "SuperCopy"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.35"
+  #define MyAppVersion "1.0.38"
 #endif
 #define MyAppPublisher "SuperCopy Authors"
 #define MyAppURL "https://mangotimmy.github.io/supercopy/"

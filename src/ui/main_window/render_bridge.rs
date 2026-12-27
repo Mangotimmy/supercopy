@@ -391,6 +391,16 @@ impl MainWindow {
         }
         }
         model.transfer_anim_phase = self.transfer_anim_phase;
+        model.seasonal_theme = theme::active_seasonal_theme(&self.settings.color_theme_preset);
+        model.seasonal_anim_phase = self.seasonal_anim_phase;
+        model.seasonal_decorations_enabled = self.settings.seasonal_decorations_enabled;
+        model.seasonal_backdrop_enabled = self.settings.seasonal_backdrop_enabled;
+        model.title_accessory_theme = theme::resolve_title_accessory_theme(
+            &self.settings.title_accessory_mode,
+            &self.settings.color_theme_preset,
+        );
+        model.seasonal_ambient = self.seasonal_particles.ambient.clone();
+        model.seasonal_bursts = self.seasonal_particles.bursts.clone();
         model.nav_pill_y = self.nav_pill_y;
         model.page_anim_t = self.page_anim_t;
         model.cursor_x = self.cursor_x;
@@ -479,6 +489,103 @@ impl MainWindow {
             .map(|srv| srv.connected_clients())
             .unwrap_or_default();
         model.modal_quick_folders = self.modal_quick_folders.clone();
+        model.modal_qs_qr = self.modal_qs_qr.clone();
+        model.modal_google_account = self.modal_google_account.clone();
+        model.modal_diagnostics = self.modal_diagnostics.clone();
+        model.p2p_hint = crate::ui::renderer::P2pFallbackHintView {
+            visible: self.p2p_hint.visible && !self.p2p_hint.dismiss_session,
+            detail: self.p2p_hint.detail.clone(),
+            expanded: self.p2p_hint.expanded,
+            dismiss_session: self.p2p_hint.dismiss_session,
+            actions: self.p2p_hint.actions.clone(),
+        };
+        model.snackbar = if let Some(ref sb) = self.snackbar {
+            crate::ui::renderer::SnackbarView {
+                visible: true,
+                message: sb.message.clone(),
+                action_label: sb.action_label.clone(),
+                is_error: sb.is_error,
+                progress01: if sb.duration_secs > 0.01 {
+                    (sb.remaining_secs / sb.duration_secs).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            }
+        } else {
+            crate::ui::renderer::SnackbarView::default()
+        };
+        model.recovery_banner = if let Some(ref rec) = self.abnormal_exit {
+            crate::ui::renderer::RecoveryBannerView {
+                visible: true,
+                summary: rec.summary.clone(),
+            }
+        } else {
+            crate::ui::renderer::RecoveryBannerView::default()
+        };
+        model.theme_popover_open = self.theme_popover_open;
+        model.visible_seasonal_themes = self.visible_seasonal_themes();
+        model.seasonal_easter_egg_unlocked = self.seasonal_easter_egg_unlocked;
+        model.title_hat_wiggle_t = self.title_hat_wiggle_t;
+        model.title_hat_bounce_t = self.title_hat_bounce_t;
+        model.mini_mode = self.mini_mode;
+        model.history_filter = self.history_filter;
+        // Build up to 3 unique recent/pinned destination chips for Transfers Empty Dropzone
+        {
+            let mut chips: Vec<String> = Vec::new();
+            for p in &self.settings.pinned_destinations {
+                let t = p.trim();
+                if !t.is_empty() && !chips.iter().any(|c| c.eq_ignore_ascii_case(t)) {
+                    chips.push(t.to_owned());
+                    if chips.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if chips.len() < 3 {
+                for rec in self.history_rows.iter() {
+                    let t = rec.target_path.trim();
+                    if !t.is_empty() && !chips.iter().any(|c| c.eq_ignore_ascii_case(t)) {
+                        chips.push(t.to_owned());
+                        if chips.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            model.recent_dest_chips = chips;
+        }
+        // Compute live Home KPI stats from transfer history
+        {
+            let total_count = self.history_rows.len() as u32;
+            let completed_count = self
+                .history_rows
+                .iter()
+                .filter(|r| !r.status.to_ascii_lowercase().contains("fail"))
+                .count();
+            let latest_size = self
+                .history_rows
+                .first()
+                .map(|r| r.size_text.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "0 B".to_owned());
+            model.home_stats_today = total_count;
+            model.home_stats_bytes_text = latest_size;
+            model.home_stats_peak_text = if total_count > 0 {
+                format!("{completed_count}/{total_count}")
+            } else {
+                "—".to_owned()
+            };
+        }
+        model.browser_inspector_open = self.browser_inspector_open;
+        model.browser_inspector_title = self.browser_inspector_title.clone();
+        model.browser_inspector_meta = self.browser_inspector_meta.clone();
+        model.browser_inspector_preview = self.browser_inspector_preview.clone();
+        model.browser_inspector_hash = self.browser_inspector_hash.clone();
+        model.runway_text = self.runway_text.clone();
+        model.runway_used01 = self.runway_used01;
+        model.runway_transfer01 = self.runway_transfer01;
+        model.runway_insufficient = self.runway_insufficient;
+        model.bottleneck_label = self.bottleneck_label.clone();
         model.active_graph_expanded = self.active_graph_expanded;
         if let Some(offer) = &self.lan_ws.incoming_offer {
             model.modal_offer_sender = offer.sender_hostname.clone();
@@ -1046,6 +1153,7 @@ impl MainWindow {
             transfer_mode_label: xfer_lbl.to_string(),
             buffer_size_label: buf_lbl.to_string(),
             status_text: self.site_ws.status_text.clone(),
+            status_recovery: self.site_ws.status_recovery,
             testing: self.site_ws.testing,
             pro_active: self.is_pro(),
             smb_scanning: self.site_ws.smb_scanning,
@@ -1074,6 +1182,19 @@ impl MainWindow {
                 ]
             },
             focused_field: self.site_ws.focused_field,
+            path_suggestions: self
+                .site_ws
+                .path_suggestions
+                .iter()
+                .map(|s| (s.path.clone(), crate::ui::i18n::t(s.source.badge_i18n_key()).to_string()))
+                .collect(),
+            path_suggest_selected: self.site_ws.path_suggest_selected,
+            path_suggest_open: self.site_ws.path_suggest_open,
+            autocorrect_notice: self
+                .site_ws
+                .autocorrect_notice
+                .as_ref()
+                .map(|(reason, _)| reason.clone()),
         }
     }
 
@@ -1131,7 +1252,12 @@ impl MainWindow {
                 crate::p2p::TransportKind::LocalSend => ("LocalSend".to_owned(), 2u8),
                 _ => (p.transport.label().to_owned(), 0u8),
             };
-            let label = format!("{} ({})", p.display_name, p.os.display_label());
+            // Omit redundant `(Android)` suffix when a dedicated protocol pill already identifies the device.
+            let label = if protocol_kind == 1 || protocol_kind == 2 {
+                p.display_name.clone()
+            } else {
+                format!("{} ({})", p.display_name, p.os.display_label())
+            };
             peers.push(LanPeerRowModel {
                 hostname: label,
                 ip: ip_txt,
@@ -1141,6 +1267,24 @@ impl MainWindow {
                 checked: false,
                 protocol_badge,
                 protocol_kind,
+            });
+        }
+        if self.google_account_store.is_signed_in() {
+            let gd_idx = peers.len();
+            let email = self
+                .google_account_store
+                .profile()
+                .map(|p| p.email.clone())
+                .unwrap_or_default();
+            peers.push(LanPeerRowModel {
+                hostname: format!("Google Drive ({})", self.settings.google_drive_folder_name),
+                ip: email,
+                port: 443,
+                trusted: true,
+                selected: self.lan_ws.selected_peer == gd_idx as i32,
+                checked: false,
+                protocol_badge: "Google Drive".to_owned(),
+                protocol_kind: 3,
             });
         }
         let queued_files: Vec<(String, String, bool)> = self
@@ -1247,6 +1391,8 @@ impl MainWindow {
             hotspot_session: self.lan_ws.direct.as_ref().is_some_and(|session| session.hotspot),
             mobile_share_active: self.lan_ws.mobile_share.is_some(),
             mobile_quick_save: self.settings.mobile_share_quick_save,
+            official_quick_share_running: self.lan_ws.official_quick_share_running,
+            google_signed_in: self.google_account_store.is_signed_in(),
             mobile_banner_text,
             mobile_banner_alpha,
             direct_label: if self.lan_ws.direct.is_some() {

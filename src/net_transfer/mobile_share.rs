@@ -55,6 +55,12 @@ pub enum MobileShareUiEvent {
         saved_paths: Vec<PathBuf>,
         total_bytes: u64,
     },
+    Sent {
+        protocol_label: String,
+        peer_name: String,
+        file_count: usize,
+        total_bytes: u64,
+    },
     Rejected {
         protocol_label: String,
         peer_name: String,
@@ -371,7 +377,22 @@ impl MobileShareController {
         }
 
         // Optional Win10+ BLE 0xFE2C Fast Initiation wake beacon (never fails startup if unavailable).
-        let ble_wake = QuickShareBleWake::start().ok();
+        let ble_wake = match QuickShareBleWake::start() {
+            Ok(w) => {
+                crate::platform::console::log_event(
+                    "QuickShare",
+                    "BLE 0xFE2C Fast Initiation beacon active",
+                );
+                Some(w)
+            }
+            Err(e) => {
+                crate::platform::console::log_event(
+                    "QuickShare",
+                    &format!("BLE 0xFE2C Fast Initiation inactive: {e}"),
+                );
+                None
+            }
+        };
 
         Ok(Self {
             quick_share,
@@ -398,6 +419,34 @@ impl MobileShareController {
 
     pub fn quick_share_port(&self) -> Option<u16> {
         self.quick_share.as_ref().map(|s| s.listen_addr.port())
+    }
+
+    /// Updates advertised LAN/Hotspot IPv4 addresses on Quick Share mDNS and triggers LocalSend announce.
+    pub fn refresh_network_ips(&mut self, advertise_ips: &[Ipv4Addr]) {
+        if let Some(qs) = self.quick_share.as_mut() {
+            qs.update_advertise_ips(advertise_ips);
+        }
+        if let Some(ls) = self.localsend.as_ref() {
+            ls.announce_now();
+        }
+    }
+
+    pub fn generate_quick_share_qr(&self) -> Result<String, String> {
+        let qs = self
+            .quick_share
+            .as_ref()
+            .ok_or_else(|| "Quick Share receiver is not running".to_owned())?;
+        qs.generate_qr_session()
+    }
+
+    pub fn quick_share_qr_url(&self) -> Option<String> {
+        self.quick_share.as_ref().and_then(|qs| qs.qr_session_url())
+    }
+
+    pub fn clear_quick_share_qr(&self) {
+        if let Some(qs) = self.quick_share.as_ref() {
+            qs.clear_qr_session();
+        }
     }
 
     pub fn ble_active(&self) -> bool {
@@ -562,5 +611,87 @@ pub fn send_files_to_mobile_peer(
             localsend::send_files_to_localsend_peer(&ls_peer, info, files, on_progress, cancel)
         }
         _ => Err("Unsupported transport for mobile share".to_owned()),
+    }
+}
+
+/// Read-only coexistence check: returns `true` if Google's official Quick Share for Windows
+/// (`nearby_sharing.exe` or `QuickShare.exe`) is currently running.
+pub fn detect_official_quick_share_running() -> bool {
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    type FnCreateSnap = unsafe extern "system" fn(u32, u32) -> HANDLE;
+    type FnProcIter = unsafe extern "system" fn(HANDLE, *mut ProcessEntry32W) -> i32;
+
+    unsafe {
+        let Ok(k32) = LoadLibraryW(w!("kernel32.dll")) else {
+            return false;
+        };
+        let (Some(p_snap), Some(p_first), Some(p_next)) = (
+            GetProcAddress(k32, s!("CreateToolhelp32Snapshot")),
+            GetProcAddress(k32, s!("Process32FirstW")),
+            GetProcAddress(k32, s!("Process32NextW")),
+        ) else {
+            return false;
+        };
+        let create_snap: FnCreateSnap = std::mem::transmute(p_snap);
+        let proc_first: FnProcIter = std::mem::transmute(p_first);
+        let proc_next: FnProcIter = std::mem::transmute(p_next);
+
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        let snap = create_snap(TH32CS_SNAPPROCESS, 0);
+        if snap.is_invalid() || snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut found = false;
+        if proc_first(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+                if name.eq_ignore_ascii_case("nearby_sharing.exe")
+                    || name.eq_ignore_ascii_case("QuickShare.exe")
+                    || name.eq_ignore_ascii_case("NearbyShare.exe")
+                {
+                    found = true;
+                    break;
+                }
+                if proc_next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
     }
 }

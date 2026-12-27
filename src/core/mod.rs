@@ -36,13 +36,16 @@ pub mod relay;
 pub mod remote;
 pub mod rename;
 pub mod report;
+pub mod retry_policy;
 pub mod sfx;
 pub mod simd;
 pub mod smart_filter;
+pub mod space_runway;
 pub mod state_machine;
 pub mod transfer_log;
 pub mod types;
 pub mod undo;
+pub mod user_validation;
 
 pub use engine::CopyEngine;
 pub use filter::FileFilter;

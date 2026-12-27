@@ -145,6 +145,8 @@ pub enum UiHit {
     LanHotspot,
     LanMobileShare,
     LanQuickSave,
+    LanGoogleAccount,
+    LanQuickShareQr,
     LanMobileOpenFolder,
     LanMobileDismissBanner,
     SidebarAddMount,
@@ -242,6 +244,54 @@ pub enum UiHit {
     LanTabReceive,
     LanDropZone,
     LanDestPath,
+    // Phase 1C–1F: Remote recovery, mount path suggestions, P2P floating hint card & diagnostics
+    SiteRecoverAction,
+    SitePathSuggest(usize),
+    SiteAutocorrectUndo,
+    P2pHintAction(usize),
+    P2pHintExpand,
+    P2pHintClose,
+    P2pHintDismissSession,
+    RecoveryBannerSafeMode,
+    RecoveryBannerTroubleshooter,
+    RecoveryBannerDismiss,
+    DiagRescan,
+    DiagExportZip,
+    DiagOpenLogs,
+    DiagFixItem(usize),
+    DiagSelectLog(usize),
+    // Phase 2: Branded hat, Quick Theme Popover, Empty/Home/Queue/Snackbar upgrades
+    TitleBrandHat,
+    QuickThemeBtn,
+    QuickThemePopover,
+    ThemePopoverMode(u8),
+    ThemePopoverPreset(usize),
+    ThemePopoverDecorToggle,
+    ThemePopoverBackdropToggle,
+    ThemePopoverHat(usize),
+    EmptyRecentDest(usize),
+    HomeCustomizeTheme,
+    HomeRecentRerun(usize),
+    HomeRecentOpen(usize),
+    QueuePromote(usize),
+    SnackbarAction,
+    SnackbarDismiss,
+    // Phase 3: Mini-Mode, Pinned Destinations, History Filters, Space Runway, Breadcrumb & Inspector
+    MiniModeToggle,
+    MiniPauseToggle,
+    MiniCancel,
+    MiniRestore,
+    SidebarPinnedDest(usize),
+    ComposerPinCurrent,
+    ComposerPinnedDest(usize),
+    HistoryFilter(u8),
+    HistoryRerun(usize),
+    HistoryExport(usize),
+    RunwayChangeDest,
+    BrowserCrumbChevron(usize, usize),
+    BrowserInspectorToggle,
+    BrowserInspectorHash,
+    BrowserInspectorCopy,
 }
 
 /// Result of a hit test: the region plus the absolute list row under the pointer.
@@ -692,6 +742,40 @@ pub struct Layout {
     pub site_btn_save: D2D_RECT_F,
     pub site_btn_test: D2D_RECT_F,
     pub site_btn_mount: D2D_RECT_F,
+    pub site_recover_btn: D2D_RECT_F,
+    pub site_autocorrect_undo_btn: D2D_RECT_F,
+    pub site_suggest_popup: D2D_RECT_F,
+    pub site_suggest_rows: [D2D_RECT_F; 8],
+    pub quick_theme_btn: D2D_RECT_F,
+    pub mini_mode_btn: D2D_RECT_F,
+    pub title_brand_rect: D2D_RECT_F,
+    pub p2p_hint_card: D2D_RECT_F,
+    pub p2p_hint_close: D2D_RECT_F,
+    pub p2p_hint_expand: D2D_RECT_F,
+    pub p2p_hint_dismiss_chk: D2D_RECT_F,
+    pub p2p_hint_actions: [D2D_RECT_F; 4],
+    pub snackbar_rect: D2D_RECT_F,
+    pub snackbar_action_btn: D2D_RECT_F,
+    pub snackbar_close_btn: D2D_RECT_F,
+    pub empty_recent_chips: [D2D_RECT_F; 3],
+    pub home_stats_rects: [D2D_RECT_F; 3],
+    pub home_recent_rows: [D2D_RECT_F; 4],
+    pub home_recent_rerun: [D2D_RECT_F; 4],
+    pub home_recent_open: [D2D_RECT_F; 4],
+    pub home_customize_theme_btn: D2D_RECT_F,
+    pub queue_promote_btns: [D2D_RECT_F; 3],
+    pub history_filter_chips: [D2D_RECT_F; 5],
+    pub runway_bar_rect: D2D_RECT_F,
+    pub runway_change_btn: D2D_RECT_F,
+    pub browser_inspector_btn: D2D_RECT_F,
+    pub browser_inspector_panel: D2D_RECT_F,
+    pub browser_inspector_hash_btn: D2D_RECT_F,
+    pub browser_inspector_copy_btn: D2D_RECT_F,
+    pub theme_popover_rect: D2D_RECT_F,
+    pub recovery_banner_rect: D2D_RECT_F,
+    pub recovery_btn_safe: D2D_RECT_F,
+    pub recovery_btn_diag: D2D_RECT_F,
+    pub recovery_btn_dismiss: D2D_RECT_F,
     pub lan_status_banner: D2D_RECT_F,
     pub lan_btn_fix_firewall: D2D_RECT_F,
     pub lan_btn_refresh_network: D2D_RECT_F,
@@ -699,6 +783,8 @@ pub struct Layout {
     pub lan_btn_direct: D2D_RECT_F,
     pub lan_btn_mobile_share: D2D_RECT_F,
     pub lan_btn_quick_save: D2D_RECT_F,
+    pub lan_btn_google_account: D2D_RECT_F,
+    pub lan_btn_quick_share_qr: D2D_RECT_F,
     pub lan_mobile_banner: D2D_RECT_F,
     pub lan_mobile_banner_open: D2D_RECT_F,
     pub lan_mobile_banner_dismiss: D2D_RECT_F,
@@ -985,6 +1071,40 @@ impl Default for Layout {
             site_btn_save: theme::EMPTY_RECT,
             site_btn_test: theme::EMPTY_RECT,
             site_btn_mount: theme::EMPTY_RECT,
+            site_recover_btn: theme::EMPTY_RECT,
+            site_autocorrect_undo_btn: theme::EMPTY_RECT,
+            site_suggest_popup: theme::EMPTY_RECT,
+            site_suggest_rows: [theme::EMPTY_RECT; 8],
+            quick_theme_btn: theme::EMPTY_RECT,
+            mini_mode_btn: theme::EMPTY_RECT,
+            title_brand_rect: theme::EMPTY_RECT,
+            p2p_hint_card: theme::EMPTY_RECT,
+            p2p_hint_close: theme::EMPTY_RECT,
+            p2p_hint_expand: theme::EMPTY_RECT,
+            p2p_hint_dismiss_chk: theme::EMPTY_RECT,
+            p2p_hint_actions: [theme::EMPTY_RECT; 4],
+            snackbar_rect: theme::EMPTY_RECT,
+            snackbar_action_btn: theme::EMPTY_RECT,
+            snackbar_close_btn: theme::EMPTY_RECT,
+            empty_recent_chips: [theme::EMPTY_RECT; 3],
+            home_stats_rects: [theme::EMPTY_RECT; 3],
+            home_recent_rows: [theme::EMPTY_RECT; 4],
+            home_recent_rerun: [theme::EMPTY_RECT; 4],
+            home_recent_open: [theme::EMPTY_RECT; 4],
+            home_customize_theme_btn: theme::EMPTY_RECT,
+            queue_promote_btns: [theme::EMPTY_RECT; 3],
+            history_filter_chips: [theme::EMPTY_RECT; 5],
+            runway_bar_rect: theme::EMPTY_RECT,
+            runway_change_btn: theme::EMPTY_RECT,
+            browser_inspector_btn: theme::EMPTY_RECT,
+            browser_inspector_panel: theme::EMPTY_RECT,
+            browser_inspector_hash_btn: theme::EMPTY_RECT,
+            browser_inspector_copy_btn: theme::EMPTY_RECT,
+            theme_popover_rect: theme::EMPTY_RECT,
+            recovery_banner_rect: theme::EMPTY_RECT,
+            recovery_btn_safe: theme::EMPTY_RECT,
+            recovery_btn_diag: theme::EMPTY_RECT,
+            recovery_btn_dismiss: theme::EMPTY_RECT,
             lan_status_banner: theme::EMPTY_RECT,
             lan_btn_fix_firewall: theme::EMPTY_RECT,
     lan_btn_refresh_network: theme::EMPTY_RECT,
@@ -992,6 +1112,8 @@ impl Default for Layout {
             lan_btn_direct: theme::EMPTY_RECT,
             lan_btn_mobile_share: theme::EMPTY_RECT,
             lan_btn_quick_save: theme::EMPTY_RECT,
+            lan_btn_google_account: theme::EMPTY_RECT,
+            lan_btn_quick_share_qr: theme::EMPTY_RECT,
             lan_mobile_banner: theme::EMPTY_RECT,
             lan_mobile_banner_open: theme::EMPTY_RECT,
             lan_mobile_banner_dismiss: theme::EMPTY_RECT,
@@ -1988,16 +2110,27 @@ impl Layout {
             width - 2.0 * theme::K_FLUENT_CAPTION_WIDTH,
             theme::K_FLUENT_TITLE_BAR_HEIGHT,
         );
-        // Application menu (`⋯`): the five top-level menus of the old bar live behind this button,
-        // so the caption cluster stays the only thing at the far right.
+        // Application menu (`⋯`), Quick Theme & Holiday button, and Compact Mini-Mode toggle.
         layout.app_menu_button = theme::rect(
             layout.caption_minimize.left - 8.0 - K_FLUENT_OVERFLOW_WIDTH,
             4.0,
             layout.caption_minimize.left - 8.0,
             theme::K_FLUENT_TITLE_BAR_HEIGHT - 4.0,
         );
+        layout.quick_theme_btn = theme::rect(
+            layout.app_menu_button.left - 4.0 - 34.0,
+            6.0,
+            layout.app_menu_button.left - 4.0,
+            theme::K_FLUENT_TITLE_BAR_HEIGHT - 6.0,
+        );
+        layout.mini_mode_btn = theme::rect(
+            layout.quick_theme_btn.left - 4.0 - 34.0,
+            6.0,
+            layout.quick_theme_btn.left - 4.0,
+            theme::K_FLUENT_TITLE_BAR_HEIGHT - 6.0,
+        );
         let nav_edge = if sidebar_visible_eff { sidebar_w } else { 0.0 };
-        let search_min_right = layout.app_menu_button.left - 8.0;
+        let search_min_right = layout.mini_mode_btn.left - 8.0;
         let search_w = 320.0f32.min((search_min_right - nav_edge - 48.0).max(160.0));
         let search_center = (nav_edge + search_min_right) * 0.5;
         layout.search_box = theme::rect(
@@ -2006,6 +2139,79 @@ impl Layout {
             search_center + search_w * 0.5,
             40.0,
         );
+        layout.title_brand_rect = theme::rect(
+            layout.sidebar_hamburger.right + 4.0,
+            2.0,
+            (layout.search_box.left - 8.0).max(layout.sidebar_hamburger.right + 140.0),
+            theme::K_FLUENT_TITLE_BAR_HEIGHT - 2.0,
+        );
+        // Quick Theme & Holiday popover anchored beneath `quick_theme_btn`.
+        let pop_w = 336.0f32.min((width - 24.0).max(240.0));
+        let pop_h = 372.0f32.min((height - theme::K_FLUENT_TITLE_BAR_HEIGHT - 24.0).max(220.0));
+        let pop_r = (layout.quick_theme_btn.right + 12.0).min(width - 12.0);
+        let pop_l = (pop_r - pop_w).max(12.0);
+        let pop_t = theme::K_FLUENT_TITLE_BAR_HEIGHT + 6.0;
+        layout.theme_popover_rect = theme::rect(pop_l, pop_t, pop_l + pop_w, pop_t + pop_h);
+
+        // Non-blocking bottom-right P2P Failure Fallback Hint Card (above footer).
+        let hint_w = 368.0f32.min((width - 28.0).max(260.0));
+        let hint_h = 196.0f32;
+        let hint_r = width - 16.0;
+        let hint_b = (height - theme::K_FLUENT_FOOTER_HEIGHT - 12.0).max(hint_h + 60.0);
+        layout.p2p_hint_card = theme::rect(hint_r - hint_w, hint_b - hint_h, hint_r, hint_b);
+        layout.p2p_hint_close = theme::rect(
+            hint_r - 30.0,
+            layout.p2p_hint_card.top + 8.0,
+            hint_r - 8.0,
+            layout.p2p_hint_card.top + 30.0,
+        );
+        layout.p2p_hint_expand = theme::rect(
+            layout.p2p_hint_card.left + 12.0,
+            hint_b - 32.0,
+            layout.p2p_hint_card.left + 128.0,
+            hint_b - 8.0,
+        );
+        layout.p2p_hint_dismiss_chk = theme::rect(
+            layout.p2p_hint_card.left + 136.0,
+            hint_b - 32.0,
+            hint_r - 12.0,
+            hint_b - 8.0,
+        );
+        for i in 0..4 {
+            let ay = layout.p2p_hint_card.top + 56.0 + (i as f32) * 32.0;
+            layout.p2p_hint_actions[i] = theme::rect(
+                layout.p2p_hint_card.left + 12.0,
+                ay,
+                hint_r - 12.0,
+                ay + 28.0,
+            );
+        }
+
+        // In-app Fluent Snackbar centered above the status footer.
+        let sb_w = 420.0f32.min((width - 40.0).max(240.0));
+        let sb_h = 44.0f32;
+        let sb_l = (width - sb_w) * 0.5;
+        let sb_b = (height - theme::K_FLUENT_FOOTER_HEIGHT - 12.0).max(sb_h + 60.0);
+        layout.snackbar_rect = theme::rect(sb_l, sb_b - sb_h, sb_l + sb_w, sb_b);
+        layout.snackbar_close_btn =
+            theme::rect(sb_l + sb_w - 32.0, sb_b - sb_h + 8.0, sb_l + sb_w - 8.0, sb_b - 8.0);
+        layout.snackbar_action_btn = theme::rect(
+            sb_l + sb_w - 114.0,
+            sb_b - sb_h + 7.0,
+            sb_l + sb_w - 38.0,
+            sb_b - 7.0,
+        );
+
+        // Next-launch abnormal-exit recovery banner at top of content area.
+        let rec_l = nav_edge + 16.0;
+        let rec_r = (width - 16.0).max(rec_l + 240.0);
+        let rec_t = theme::K_FLUENT_TITLE_BAR_HEIGHT + 8.0;
+        layout.recovery_banner_rect = theme::rect(rec_l, rec_t, rec_r, rec_t + 44.0);
+        layout.recovery_btn_dismiss = theme::rect(rec_r - 34.0, rec_t + 8.0, rec_r - 8.0, rec_t + 36.0);
+        layout.recovery_btn_diag =
+            theme::rect(rec_r - 170.0, rec_t + 7.0, rec_r - 40.0, rec_t + 37.0);
+        layout.recovery_btn_safe =
+            theme::rect(rec_r - 314.0, rec_t + 7.0, rec_r - 176.0, rec_t + 37.0);
         let panel_w = 400.0f32.max(search_w).min((width - 24.0).max(200.0));
         let panel_l = (search_center - panel_w * 0.5)
             .max(12.0)
@@ -2478,6 +2684,9 @@ impl Layout {
         layout.queue_cancel_0 = theme::rect(content_r - 44.0, q_card_top + 14.0, content_r - 14.0, q_card_top + 44.0);
         layout.queue_cancel_1 = theme::rect(content_r - 44.0, q_card_top + row_h + 14.0, content_r - 14.0, q_card_top + row_h + 44.0);
         layout.queue_cancel_2 = theme::rect(content_r - 44.0, q_card_top + 2.0 * row_h + 14.0, content_r - 14.0, q_card_top + 2.0 * row_h + 44.0);
+        layout.queue_promote_btns[0] = theme::rect(content_r - 78.0, q_card_top + 14.0, content_r - 48.0, q_card_top + 44.0);
+        layout.queue_promote_btns[1] = theme::rect(content_r - 78.0, q_card_top + row_h + 14.0, content_r - 48.0, q_card_top + row_h + 44.0);
+        layout.queue_promote_btns[2] = theme::rect(content_r - 78.0, q_card_top + 2.0 * row_h + 14.0, content_r - 48.0, q_card_top + 2.0 * row_h + 44.0);
         layout.queue_scrollbar = if layout.queue_rows_visible > 0 {
             theme::rect(
                 content_r - 8.0,
@@ -2492,6 +2701,29 @@ impl Layout {
         // Empty state replaces the whole dashboard column.
         let ez = theme::rect(content_l, card_top, content_r, content_bottom - 12.0);
         layout.fluent_empty_zone = ez;
+        // History filter chips (All / Local / Remote / LAN / Failed) docked at the top of History tab
+        {
+            let chip_y = layout.content_subtitle.bottom + 6.0;
+            let mut cx = content_l;
+            let chip_w = 78.0f32;
+            for i in 0..5 {
+                layout.history_filter_chips[i] =
+                    theme::rect(cx, chip_y, (cx + chip_w).min(content_r), chip_y + 26.0);
+                cx += chip_w + 6.0;
+            }
+        }
+        // Browser Quick Inspector right-side overlay drawer
+        {
+            let insp_w = 276.0f32.min((content_r - content_l) * 0.42).max(200.0);
+            let insp_l = (content_r - insp_w).max(content_l + 120.0);
+            let insp_t = card_top;
+            let insp_b = content_bottom - 12.0;
+            layout.browser_inspector_panel = theme::rect(insp_l, insp_t, content_r, insp_b);
+            layout.browser_inspector_hash_btn =
+                theme::rect(insp_l + 12.0, insp_b - 42.0, insp_l + (insp_w - 30.0) * 0.5 + 12.0, insp_b - 12.0);
+            layout.browser_inspector_copy_btn =
+                theme::rect(layout.browser_inspector_hash_btn.right + 6.0, insp_b - 42.0, content_r - 12.0, insp_b - 12.0);
+        }
         let ez_cx = (ez.left + ez.right) * 0.5;
         let ez_cy = (ez.top + ez.bottom) * 0.5;
         let max_btn_band = ((ez.right - ez.left) - 32.0).max(180.0);
@@ -2533,6 +2765,22 @@ impl Layout {
             bx += rw3 + btn_gap;
             layout.fluent_empty_share_code = theme::rect(bx, row2_top, bx + rw4, row2_bottom);
         }
+        // Up to 3 quick recent/pinned destination chips below the empty dropzone buttons
+        {
+            let chip_top = (layout.fluent_empty_share_code.bottom + 18.0)
+                .min((ez.bottom - 34.0).max(ez.top + 8.0));
+            let chip_h = 26.0f32;
+            let chip_w = ((max_btn_band - 20.0) / 3.0).clamp(110.0, 210.0);
+            let total_chips_w = chip_w * 3.0 + 16.0;
+            let mut cx = ez_cx - total_chips_w * 0.5;
+            if chip_top + chip_h <= ez.bottom - 8.0 {
+                for i in 0..3 {
+                    layout.empty_recent_chips[i] =
+                        theme::rect(cx, chip_top, cx + chip_w, chip_top + chip_h);
+                    cx += chip_w + 8.0;
+                }
+            }
+        }
 
         // Composer page: the legacy form/list/rail are laid out for this rectangle and drawn with a
         // translation, so their geometry and hit-testing stay identical to the code they came from.
@@ -2547,11 +2795,27 @@ impl Layout {
         // Remote Sites workspace (`TAB_REMOTE_SITES = 4`) & LAN Transfer (`TAB_LAN_TRANSFER = 5`).
         let page_top = (layout.content_subtitle.bottom + 10.0).min(content_bottom - 120.0);
         let page_bottom = (content_bottom - 10.0).max(page_top + 120.0);
-        // Home page: 2x2 choice cards + a compact "receive a share code" button.
+        // Home page: KPI stats strip + 2x2 choice cards + quick actions + recent transfers.
         let home_gap = 12.0f32;
-        let home_card_w = (((content_r - content_l) - home_gap) * 0.5).max(140.0);
-        let home_card_h = 92.0f32;
-        let home_top = page_top + 8.0;
+        let home_w = (content_r - content_l).max(280.0);
+        // Customize Theme pill on top-right of Home header
+        layout.home_customize_theme_btn = theme::rect(
+            (content_r - 166.0).max(content_l + 180.0),
+            layout.content_title.top + 4.0,
+            content_r,
+            layout.content_title.top + 36.0,
+        );
+        // 3 live KPI stat cards
+        let stat_h = 54.0f32;
+        let stat_top = page_top + 2.0;
+        let stat_w = ((home_w - home_gap * 2.0) / 3.0).max(90.0);
+        for i in 0..3 {
+            let sl = content_l + (i as f32) * (stat_w + home_gap);
+            layout.home_stats_rects[i] = theme::rect(sl, stat_top, sl + stat_w, stat_top + stat_h);
+        }
+        let home_card_w = ((home_w - home_gap) * 0.5).max(140.0);
+        let home_card_h = 84.0f32;
+        let home_top = stat_top + stat_h + 12.0;
         let home_row2 = home_top + home_card_h + home_gap;
         layout.home_cards[0] =
             theme::rect(content_l, home_top, content_l + home_card_w, home_top + home_card_h);
@@ -2569,13 +2833,26 @@ impl Layout {
             content_r,
             home_row2 + home_card_h,
         );
-        let receive_top = (home_row2 + home_card_h + 14.0).min(page_bottom - 44.0);
+        let receive_top = (home_row2 + home_card_h + 12.0).min(page_bottom - 40.0);
         layout.home_receive_btn = theme::rect(
             content_l,
             receive_top,
-            content_l + 236.0,
-            receive_top + 36.0,
+            content_l + 220.0,
+            receive_top + 34.0,
         );
+        // Compact recent transfers list beneath quick actions when space permits
+        let recent_top = receive_top + 46.0;
+        if recent_top + 38.0 <= page_bottom {
+            let r_h = 34.0f32;
+            for i in 0..4 {
+                let ry = recent_top + (i as f32) * (r_h + 4.0);
+                if ry + r_h <= page_bottom {
+                    layout.home_recent_rows[i] = theme::rect(content_l, ry, content_r, ry + r_h);
+                    layout.home_recent_open[i] =
+                        theme::rect(content_r - 92.0, ry + 4.0, content_r - 8.0, ry + r_h - 4.0);
+                }
+            }
+        }
         // Jobs page: one list card over a footer action row.
         layout.jobs_list = theme::rect(
             content_l,
@@ -2783,6 +3060,37 @@ impl Layout {
             (layout.site_btn_test.left - gap_btn).max(detail_inner_l),
             act_y + 32.0,
         );
+        layout.site_recover_btn = theme::rect(
+            (layout.site_btn_save.left - 148.0).max(detail_inner_l),
+            act_y + 2.0,
+            (layout.site_btn_save.left - 8.0).max(detail_inner_l),
+            act_y + 30.0,
+        );
+        // Live mount-path suggestions dropdown anchored beneath `site_field_path`.
+        let sug_t = layout.site_field_path.bottom + 4.0;
+        let sug_w = theme::width(layout.site_field_path).max(260.0);
+        let sug_row_h = 28.0f32;
+        layout.site_suggest_popup = theme::rect(
+            layout.site_field_path.left,
+            sug_t,
+            layout.site_field_path.left + sug_w,
+            sug_t + 8.0 + sug_row_h * 7.0,
+        );
+        for i in 0..8 {
+            let ry = sug_t + 4.0 + (i as f32) * sug_row_h;
+            layout.site_suggest_rows[i] = theme::rect(
+                layout.site_field_path.left + 4.0,
+                ry,
+                layout.site_field_path.left + sug_w - 4.0,
+                ry + sug_row_h - 2.0,
+            );
+        }
+        layout.site_autocorrect_undo_btn = theme::rect(
+            (layout.site_field_path.right - 72.0).max(layout.site_field_path.left),
+            layout.site_field_path.bottom + 2.0,
+            layout.site_field_path.right,
+            layout.site_field_path.bottom + 22.0,
+        );
 
         // LAN Transfer workspace (`TAB_LAN_TRANSFER = 5`).
         layout.lan_status_banner =
@@ -2878,9 +3186,24 @@ impl Layout {
             layout.lan_peers_card.right - 10.0,
             mobile_row_bot,
         );
+        let cloud_row_top = page_bottom - 160.0;
+        let cloud_row_bot = page_bottom - 126.0;
+        let cloud_split = content_l + 10.0 + (mobile_inner_w * 0.50).floor();
+        layout.lan_btn_google_account = theme::rect(
+            content_l + 10.0,
+            cloud_row_top,
+            (cloud_split - 3.0).max(content_l + 50.0),
+            cloud_row_bot,
+        );
+        layout.lan_btn_quick_share_qr = theme::rect(
+            cloud_split + 3.0,
+            cloud_row_top,
+            layout.lan_peers_card.right - 10.0,
+            cloud_row_bot,
+        );
         let peer_row_top = lan_cols_top + 38.0;
         let peer_row_h = 36.0f32;
-        let peer_row_bottom = layout.lan_btn_mobile_share.top
+        let peer_row_bottom = layout.lan_btn_google_account.top
             - if crate::p2p::wireless_available() { 6.0 } else { 44.0 };
         for (idx, slot) in layout.lan_peer_rows.iter_mut().enumerate() {
             let rt = peer_row_top + idx as f32 * (peer_row_h + 3.0);

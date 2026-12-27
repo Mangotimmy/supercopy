@@ -233,6 +233,13 @@ pub enum SettingId {
     BackgroundImageBrowse,
     // 20 Custom Style / Color / Theme Settings (v1.0.33)
     ColorThemePreset,
+    SeasonalDecorationsEnabled,
+    SeasonalBackdropEnabled,
+    TitleAccessoryMode,
+    SeasonalAnimateUnfocused,
+    PreventSleepDuringTransfer,
+    EcoThrottleOnBattery,
+    AutoRetryTransientCount,
     CustomCanvasColor,
     CustomSurfaceColor,
     CustomSidebarColor,
@@ -267,6 +274,9 @@ pub enum SettingId {
     LanMobileShareQuickSave,
     LanLocalSendPort,
     LanMobileClearTrusted,
+    LanGoogleDriveFolder,
+    LanGoogleSyncName,
+    LanGoogleAccountManage,
     LanParallelStreams,
     LanUdpMtuPayload,
     LanUdpWindowSize,
@@ -600,6 +610,7 @@ pub struct SettingsViewSnapshot {
     pub toggle_anim: HashMap<SettingId, f32>,
     pub saved_flash_t: f32,
     pub status_text: String,
+    pub validation_toast: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -633,6 +644,7 @@ pub enum SettingsAction {
     ShellElevate,
     DownloadCloudflared,
     ClearMobileTrusted,
+    OpenGoogleAccount,
     OpenLegacyAdvanced,
     ReopenWelcomeWizard,
     BrowseDefaultDest,
@@ -658,6 +670,49 @@ pub struct ActiveScrub {
     pub dragged: bool,
     pub edit_rect: [f32; 4],
     pub initial_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchPanTarget {
+    None,
+    Content,
+    Dropdown,
+    Nav,
+    /// Pointer captured to dismiss an open popup or dispatch a tap inside a non-scrollable popup (e.g. color picker).
+    DismissOnly,
+}
+
+#[derive(Debug, Clone)]
+struct SettingsTouchPan {
+    active: bool,
+    pointer_id: u32,
+    target: TouchPanTarget,
+    start_x: f32,
+    start_y: f32,
+    last_y: f32,
+    last_time: std::time::Instant,
+    dragging: bool,
+    dismissed_popup: bool,
+    dd_accum_dip: f32,
+    vel_y: f32,
+}
+
+impl Default for SettingsTouchPan {
+    fn default() -> Self {
+        Self {
+            active: false,
+            pointer_id: 0,
+            target: TouchPanTarget::None,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_y: 0.0,
+            last_time: std::time::Instant::now(),
+            dragging: false,
+            dismissed_popup: false,
+            dd_accum_dip: 0.0,
+            vel_y: 0.0,
+        }
+    }
 }
 
 pub struct SettingsViewState {
@@ -688,6 +743,7 @@ pub struct SettingsViewState {
     pub toggle_anim: HashMap<SettingId, f32>,
     pub saved_flash_t: f32,
     pub status_text: String,
+    pub validation_toast: Option<String>,
     pub drive_entries: Vec<crate::platform::drives::DriveEntry>,
     pub selected_drives: Vec<char>,
     pub is_elevated: bool,
@@ -699,6 +755,12 @@ pub struct SettingsViewState {
     pub cf_status_detail: String,
     pub installed_fonts: Vec<String>,
     pub scrollbar_drag_offset: f32,
+    touch_pan: SettingsTouchPan,
+    /// Residual vertical inertial scroll velocity in DIPs/sec after a touch fling.
+    pub touch_vel_y: f32,
+    /// When `false` (default), seasonal pickers show only the current in-season surprise holiday(s).
+    /// Clicking the app title logo 5 times toggles this to reveal all 6 holiday packs.
+    pub seasonal_easter_egg_unlocked: bool,
     pub last_snapshot: SettingsViewSnapshot,
 }
 
@@ -731,6 +793,7 @@ impl Default for SettingsViewState {
             toggle_anim: HashMap::new(),
             saved_flash_t: 0.0,
             status_text: String::new(),
+            validation_toast: None,
             drive_entries: Vec::new(),
             selected_drives: Vec::new(),
             is_elevated: crate::platform::security::is_process_elevated(),
@@ -742,6 +805,9 @@ impl Default for SettingsViewState {
             cf_status_detail: String::new(),
             installed_fonts: Vec::new(),
             scrollbar_drag_offset: 0.0,
+            touch_pan: SettingsTouchPan::default(),
+            touch_vel_y: 0.0,
+            seasonal_easter_egg_unlocked: false,
             last_snapshot: SettingsViewSnapshot::default(),
         }
     }
@@ -962,6 +1028,228 @@ impl SettingsViewState {
         self.scroll_target = (self.scroll_target + delta_dip).clamp(0.0, self.scroll_max);
     }
 
+    /// True when inertial touch scrolling is still coasting.
+    pub fn has_touch_inertia(&self) -> bool {
+        self.touch_vel_y.abs() > 14.0
+    }
+
+    /// True when this `pointer_id` was claimed by `on_touch_down` and is actively tracked.
+    pub fn has_active_touch(&self, pointer_id: u32) -> bool {
+        self.touch_pan.active && self.touch_pan.pointer_id == pointer_id
+    }
+
+    fn scrollable_target_at(&self, dip_x: f32, dip_y: f32) -> TouchPanTarget {
+        if theme::contains(self.last_snapshot.content_viewport, dip_x, dip_y) {
+            // Do not hijack horizontal slider drags with vertical touch pan
+            let y_content = dip_y + self.scroll_current;
+            let on_slider = self.last_snapshot.rows.iter().any(|row| {
+                matches!(row.kind, SettingRowKind::Slider { .. })
+                    && theme::contains(row.control_rect, dip_x, y_content)
+            });
+            if on_slider {
+                TouchPanTarget::None
+            } else {
+                TouchPanTarget::Content
+            }
+        } else if theme::contains(self.last_snapshot.nav_panel_rect, dip_x, dip_y) {
+            TouchPanTarget::Nav
+        } else {
+            TouchPanTarget::None
+        }
+    }
+
+    /// Begins tracking a touch/pen contact inside the Settings surface.
+    /// Returns `true` when the contact is claimed by Settings (popup dismiss/interaction or scrollable region).
+    pub fn on_touch_down(&mut self, pointer_id: u32, dip_x: f32, dip_y: f32) -> bool {
+        self.touch_vel_y = 0.0;
+        let mut dismissed_popup = false;
+        let target = if let Some(cp) = self.open_color_picker.as_ref() {
+            let pop_rc = Self::color_picker_popup_rect(cp, self.last_snapshot.footer_rect.top);
+            if theme::contains(pop_rc, dip_x, dip_y) {
+                TouchPanTarget::DismissOnly
+            } else {
+                self.open_color_picker = None;
+                dismissed_popup = true;
+                match self.scrollable_target_at(dip_x, dip_y) {
+                    TouchPanTarget::None => TouchPanTarget::DismissOnly,
+                    scrollable => scrollable,
+                }
+            }
+        } else if let Some(dd) = self.open_dropdown.as_ref() {
+            let pop_rc = self.dropdown_popup_rect(dd);
+            if theme::contains(pop_rc, dip_x, dip_y) {
+                TouchPanTarget::Dropdown
+            } else {
+                self.open_dropdown = None;
+                self.dd_scroll_hovered = false;
+                self.dd_scroll_dragging = false;
+                dismissed_popup = true;
+                match self.scrollable_target_at(dip_x, dip_y) {
+                    TouchPanTarget::None => TouchPanTarget::DismissOnly,
+                    scrollable => scrollable,
+                }
+            }
+        } else {
+            self.scrollable_target_at(dip_x, dip_y)
+        };
+        if target == TouchPanTarget::None {
+            self.touch_pan.active = false;
+            self.touch_pan.dismissed_popup = false;
+            return false;
+        }
+        self.touch_pan = SettingsTouchPan {
+            active: true,
+            pointer_id,
+            target,
+            start_x: dip_x,
+            start_y: dip_y,
+            last_y: dip_y,
+            last_time: std::time::Instant::now(),
+            dragging: false,
+            dismissed_popup,
+            dd_accum_dip: 0.0,
+            vel_y: 0.0,
+        };
+        true
+    }
+
+    /// Updates an active touch/pen contact. Returns `true` once vertical pan dragging has engaged
+    /// (past the 8 DIP tap-vs-drag threshold) and scrolled the view.
+    pub fn on_touch_move(&mut self, pointer_id: u32, dip_x: f32, dip_y: f32) -> bool {
+        if !self.touch_pan.active || self.touch_pan.pointer_id != pointer_id {
+            return false;
+        }
+        if matches!(
+            self.touch_pan.target,
+            TouchPanTarget::None | TouchPanTarget::DismissOnly
+        ) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let dt = now
+            .duration_since(self.touch_pan.last_time)
+            .as_secs_f32()
+            .clamp(0.004, 0.12);
+        let dy = dip_y - self.touch_pan.last_y;
+        self.touch_pan.last_y = dip_y;
+        self.touch_pan.last_time = now;
+
+        if !self.touch_pan.dragging {
+            let total_dy = (dip_y - self.touch_pan.start_y).abs();
+            let total_dx = (dip_x - self.touch_pan.start_x).abs();
+            if total_dy >= 8.0 && total_dy >= total_dx * 0.75 {
+                self.touch_pan.dragging = true;
+                self.pressed_id = None;
+                self.active_scrub = None;
+            } else {
+                return false;
+            }
+        }
+
+        // Natural finger scroll: dragging finger upward (`dy < 0`) scrolls content downward (`+delta`).
+        let scroll_delta = -dy;
+        let inst_vel = (scroll_delta / dt).clamp(-2600.0, 2600.0);
+        self.touch_pan.vel_y = self.touch_pan.vel_y * 0.55 + inst_vel * 0.45;
+        self.apply_touch_pan_delta_for_target(self.touch_pan.target, scroll_delta);
+        true
+    }
+
+    fn apply_touch_pan_delta_for_target(&mut self, target: TouchPanTarget, scroll_delta_dip: f32) {
+        match target {
+            TouchPanTarget::Content | TouchPanTarget::Nav => {
+                if self.scroll_max > 0.5 {
+                    self.scroll_target =
+                        (self.scroll_target + scroll_delta_dip).clamp(0.0, self.scroll_max);
+                    self.scroll_current = self.scroll_target;
+                }
+            }
+            TouchPanTarget::Dropdown => {
+                self.touch_pan.dd_accum_dip += scroll_delta_dip;
+                const ROW_STEP: f32 = 28.0;
+                let steps = (self.touch_pan.dd_accum_dip / ROW_STEP).trunc() as i32;
+                if steps != 0 {
+                    self.touch_pan.dd_accum_dip -= (steps as f32) * ROW_STEP;
+                    if let Some(dd) = self.open_dropdown.as_mut() {
+                        let vis = dd.options.len().clamp(1, OpenDropdown::MAX_VISIBLE);
+                        let max_off = dd.options.len().saturating_sub(vis);
+                        let next = (dd.scroll_offset as i32 + steps).clamp(0, max_off as i32);
+                        dd.scroll_offset = next as usize;
+                    }
+                }
+            }
+            TouchPanTarget::None | TouchPanTarget::DismissOnly => {}
+        }
+    }
+
+    /// Direct incremental pan helper for Win7 `WM_GESTURE` (`GID_PAN`) events.
+    pub fn apply_gesture_pan(&mut self, dip_x: f32, dip_y: f32, delta_scroll_dip: f32) -> bool {
+        if delta_scroll_dip.abs() < 0.01 {
+            return false;
+        }
+        let target = if let Some(dd) = self.open_dropdown.as_ref() {
+            let pop_rc = self.dropdown_popup_rect(dd);
+            if theme::contains(pop_rc, dip_x, dip_y) {
+                TouchPanTarget::Dropdown
+            } else {
+                TouchPanTarget::Content
+            }
+        } else {
+            TouchPanTarget::Content
+        };
+        self.apply_touch_pan_delta_for_target(target, delta_scroll_dip);
+        true
+    }
+
+    /// Completes a touch/pen contact. Returns `(was_drag, action)`:
+    /// - If the finger moved `< 8 DIP` after dismissing an open popup, absorbs the tap cleanly so underlying controls are never accidentally toggled.
+    /// - If the finger moved `< 8 DIP` normally, dispatches a crisp tap (`on_mouse_down` + `on_mouse_up`).
+    /// - If the finger dragged `>= 8 DIP`, starts smooth inertial coasting (unless `reduced_motion`).
+    pub fn on_touch_up(
+        &mut self,
+        pointer_id: u32,
+        dip_x: f32,
+        dip_y: f32,
+        settings: &mut Settings,
+        reduced_motion: bool,
+    ) -> (bool, SettingsAction) {
+        if !self.touch_pan.active || self.touch_pan.pointer_id != pointer_id {
+            return (false, SettingsAction::None);
+        }
+        let was_drag = self.touch_pan.dragging;
+        let dismissed_popup = self.touch_pan.dismissed_popup;
+        let target = self.touch_pan.target;
+        let vel = self.touch_pan.vel_y;
+        self.touch_pan.active = false;
+        self.touch_pan.dragging = false;
+        self.touch_pan.dismissed_popup = false;
+
+        if was_drag {
+            if !reduced_motion && matches!(target, TouchPanTarget::Content | TouchPanTarget::Nav) && vel.abs() > 30.0 {
+                self.touch_vel_y = vel.clamp(-2400.0, 2400.0);
+            }
+            return (true, SettingsAction::None);
+        }
+        if dismissed_popup {
+            return (false, SettingsAction::None);
+        }
+        let act_down = self.on_mouse_down(dip_x, dip_y, settings, reduced_motion);
+        let act_up = self.on_mouse_up(settings);
+        let action = if !matches!(act_down, SettingsAction::None) {
+            act_down
+        } else {
+            act_up
+        };
+        (false, action)
+    }
+
+    /// Cancels any active touch gesture cleanly (e.g. on `WM_POINTERCAPTURECHANGED`).
+    pub fn on_touch_cancel(&mut self) {
+        self.touch_pan.active = false;
+        self.touch_pan.dragging = false;
+        self.touch_pan.dismissed_popup = false;
+        self.touch_vel_y = 0.0;
+    }
+
     pub fn tick_animations(&mut self, dt: f32, reduced_motion: bool, _settings: &Settings) -> bool {
         let mut active = false;
         let alpha = if reduced_motion {
@@ -969,6 +1257,23 @@ impl SettingsViewState {
         } else {
             (1.0 - (-16.0 * dt).exp()).clamp(0.05, 1.0)
         };
+
+        // Smooth inertial coasting after a touch fling
+        if !reduced_motion && self.touch_vel_y.abs() > 14.0 && self.scroll_max > 0.5 {
+            let next = self.scroll_target + self.touch_vel_y * dt;
+            if next <= 0.0 || next >= self.scroll_max {
+                self.scroll_target = next.clamp(0.0, self.scroll_max);
+                self.scroll_current = self.scroll_target;
+                self.touch_vel_y = 0.0;
+            } else {
+                self.scroll_target = next;
+                self.scroll_current = next;
+                self.touch_vel_y *= (-5.5 * dt).exp();
+                active = true;
+            }
+        } else if self.touch_vel_y.abs() > 0.0 {
+            self.touch_vel_y = 0.0;
+        }
 
         let sdiff = self.scroll_target - self.scroll_current;
         if sdiff.abs() > 0.35 {
@@ -1023,6 +1328,14 @@ impl SettingsViewState {
     }
 
     pub fn build_rows_for_page(page: usize, s: &Settings) -> Vec<SettingRowKind> {
+        Self::build_rows_for_page_ex(page, s, false)
+    }
+
+    pub fn build_rows_for_page_ex(
+        page: usize,
+        s: &Settings,
+        seasonal_easter_egg_unlocked: bool,
+    ) -> Vec<SettingRowKind> {
         let mut rows = Vec::new();
         match page {
             0 => {
@@ -1348,6 +1661,28 @@ impl SettingsViewState {
                     t("settings.desc.retry"),
                     s.retry_count.to_string(),
                     &["0", "1", "3", "5", "10"],
+                    None,
+                ));
+                rows.push(combo_row(
+                    SettingId::AutoRetryTransientCount,
+                    t("settings.engine.auto_retry"),
+                    "",
+                    s.auto_retry_transient_count.to_string(),
+                    &["0", "1", "2", "3", "5", "8", "10"],
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::PreventSleepDuringTransfer,
+                    t("settings.power.prevent_sleep"),
+                    "",
+                    s.prevent_sleep_during_transfer,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::EcoThrottleOnBattery,
+                    t("settings.power.eco_battery"),
+                    "",
+                    s.eco_throttle_on_battery,
                     None,
                 ));
                 rows.push(combo_row(
@@ -2502,8 +2837,20 @@ impl SettingsViewState {
                 // ---- 20 Custom Style, Color & Theme Controls ----
                 rows.push(SettingRowKind::Section(t("settings.style.sec_theme").to_owned()));
                 let is_dark_theme = !s.theme_mode.eq_ignore_ascii_case("light");
+                let active_month = theme::current_local_month();
+                let mut visible_seasonal = theme::visible_seasonal_themes(
+                    active_month,
+                    seasonal_easter_egg_unlocked,
+                );
+                if let Some(cur_st) = theme::SeasonalTheme::from_preset(&s.color_theme_preset) {
+                    if !visible_seasonal.contains(&cur_st) {
+                        visible_seasonal.push(cur_st);
+                    }
+                }
+                let effective_preset =
+                    theme::effective_color_theme_preset(&s.color_theme_preset, active_month);
                 let preset_colors =
-                    theme::preset_theme_colors(&s.color_theme_preset, is_dark_theme);
+                    theme::preset_theme_colors(effective_preset, is_dark_theme);
                 let show_or = |custom: &str, fallback_rgb: u32| -> String {
                     let trimmed = custom.trim();
                     if theme::parse_hex_rgb(trimmed).is_some() {
@@ -2515,36 +2862,106 @@ impl SettingsViewState {
                 let effective_accent_rgb = theme::parse_hex_rgb(&s.custom_accent_hex)
                     .or_else(|| theme::parse_hex_rgb(&s.accent_color))
                     .unwrap_or(preset_colors.accent);
+                let mut theme_opts = vec![
+                    "Fluent Default".to_owned(),
+                    "Nord".to_owned(),
+                    "Dracula".to_owned(),
+                    "Catppuccin Mocha".to_owned(),
+                    "Tokyo Night".to_owned(),
+                    "Rose Pine".to_owned(),
+                    "Forest".to_owned(),
+                    "Ocean".to_owned(),
+                    "Midnight OLED".to_owned(),
+                    "Solarized".to_owned(),
+                    t("settings.style.theme_custom").to_owned(),
+                    t("settings.style.theme_auto_seasonal").to_owned(),
+                ];
+                for st in &visible_seasonal {
+                    let mut label = t(st.i18n_key()).to_owned();
+                    if st.is_in_season(active_month) {
+                        label.push_str(" ★ ");
+                        label.push_str(t("theme.in_season"));
+                    }
+                    theme_opts.push(label);
+                }
+                let theme_selected = match s.color_theme_preset.as_str() {
+                    "nord" => 1,
+                    "dracula" => 2,
+                    "catppuccin" => 3,
+                    "tokyo_night" => 4,
+                    "rose_pine" => 5,
+                    "forest" => 6,
+                    "ocean" => 7,
+                    "midnight_oled" => 8,
+                    "solarized" => 9,
+                    "custom" => 10,
+                    "auto_seasonal" => 11,
+                    other => visible_seasonal
+                        .iter()
+                        .position(|st| st.id() == other)
+                        .map(|i| 12 + i)
+                        .unwrap_or(0),
+                };
                 rows.push(dropdown_row(
                     SettingId::ColorThemePreset,
                     t("settings.style.theme_preset"),
                     "",
-                    vec![
-                        "Fluent Default".to_owned(),
-                        "Nord".to_owned(),
-                        "Dracula".to_owned(),
-                        "Catppuccin Mocha".to_owned(),
-                        "Tokyo Night".to_owned(),
-                        "Rose Pine".to_owned(),
-                        "Forest".to_owned(),
-                        "Ocean".to_owned(),
-                        "Midnight OLED".to_owned(),
-                        "Solarized".to_owned(),
-                        t("settings.style.theme_custom").to_owned(),
-                    ],
-                    match s.color_theme_preset.as_str() {
-                        "nord" => 1,
-                        "dracula" => 2,
-                        "catppuccin" => 3,
-                        "tokyo_night" => 4,
-                        "rose_pine" => 5,
-                        "forest" => 6,
-                        "ocean" => 7,
-                        "midnight_oled" => 8,
-                        "solarized" => 9,
-                        "custom" => 10,
-                        _ => 0,
-                    },
+                    theme_opts,
+                    theme_selected,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::SeasonalDecorationsEnabled,
+                    t("theme.decorations_toggle"),
+                    "",
+                    s.seasonal_decorations_enabled,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::SeasonalBackdropEnabled,
+                    t("theme.backdrop_toggle"),
+                    "",
+                    s.seasonal_backdrop_enabled,
+                    None,
+                ));
+                let mut visible_hats = theme::visible_seasonal_themes(
+                    active_month,
+                    seasonal_easter_egg_unlocked,
+                );
+                if let Some(cur_hat) = theme::SeasonalTheme::from_preset(&s.title_accessory_mode) {
+                    if !visible_hats.contains(&cur_hat) {
+                        visible_hats.push(cur_hat);
+                    }
+                }
+                let mut hat_opts = vec![
+                    t("theme.hat_auto").to_owned(),
+                    t("theme.hat_none").to_owned(),
+                ];
+                for st in &visible_hats {
+                    hat_opts.push(t(st.i18n_key()).to_owned());
+                }
+                let hat_selected = match s.title_accessory_mode.as_str() {
+                    "none" => 1,
+                    "auto" | "" => 0,
+                    other => visible_hats
+                        .iter()
+                        .position(|st| st.id() == other)
+                        .map(|i| 2 + i)
+                        .unwrap_or(0),
+                };
+                rows.push(dropdown_row(
+                    SettingId::TitleAccessoryMode,
+                    t("theme.title_hat_label"),
+                    "",
+                    hat_opts,
+                    hat_selected,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::SeasonalAnimateUnfocused,
+                    t("theme.animate_unfocused"),
+                    "",
+                    s.seasonal_animate_unfocused,
                     None,
                 ));
                 rows.push(text_row(
@@ -2850,12 +3267,14 @@ impl SettingsViewState {
                     "",
                     vec![
                         t("settings.lan.mode_duplex").to_owned(),
+                        t("settings.lan.mode_hybrid").to_owned(),
                         t("settings.lan.mode_udp").to_owned(),
                         t("settings.lan.mode_tcp").to_owned(),
                     ],
                     match s.lan_transport_mode.as_str() {
-                        "udp" => 1,
-                        "tcp" => 2,
+                        "hybrid" => 1,
+                        "udp" => 2,
+                        "tcp" => 3,
                         _ => 0,
                     },
                     None,
@@ -2883,13 +3302,12 @@ impl SettingsViewState {
                     &["53319", "53320", "53321", "53330", "53350"],
                     None,
                 ));
-                let ps_vals = [1u32, 2, 4, 8, 16];
-                rows.push(dropdown_row(
+                rows.push(combo_row(
                     SettingId::LanParallelStreams,
                     t("settings.lan.parallel_streams"),
                     "",
-                    ps_vals.iter().map(|v| v.to_string()).collect(),
-                    ps_vals.iter().position(|&v| v == s.lan_parallel_streams).unwrap_or(2),
+                    s.lan_parallel_streams.to_string(),
+                    &["1", "2", "4", "8", "16", "32", "64", "128"],
                     None,
                 ));
                 rows.push(SettingRowKind::Section(
@@ -3110,6 +3528,31 @@ impl SettingsViewState {
                     accent: false,
                     disabled_reason: None,
                 });
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::LanGoogleAccountManage,
+                    label: t("settings.lan.google_manage").to_owned(),
+                    desc: crate::net_transfer::google_account::GoogleAccountStore::load_default()
+                        .profile()
+                        .map(|p| format!("{} ({})", p.name, p.email))
+                        .unwrap_or_default(),
+                    button_text: t("settings.lan.google_manage_btn").to_owned(),
+                    accent: false,
+                    disabled_reason: None,
+                });
+                rows.push(text_row(
+                    SettingId::LanGoogleDriveFolder,
+                    t("settings.lan.google_folder"),
+                    "",
+                    s.google_drive_folder_name.clone(),
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::LanGoogleSyncName,
+                    t("settings.lan.google_sync_name"),
+                    "",
+                    s.google_account_sync_name,
+                    None,
+                ));
                 let cf_ready = crate::net_transfer::tunnel::find_cloudflared_binary().is_some();
                 let bore_srv = if s.lan_relay_server.trim().is_empty() {
                     "bore.pub"
@@ -3359,7 +3802,11 @@ impl SettingsViewState {
             footer_rect.top - 6.0,
         );
 
-        let mut raw_rows = Self::build_rows_for_page(self.active_page, settings);
+        let mut raw_rows = Self::build_rows_for_page_ex(
+            self.active_page,
+            settings,
+            self.seasonal_easter_egg_unlocked,
+        );
         for row in &mut raw_rows {
             match row {
                 SettingRowKind::DrivePickerCard { drives, .. } => {
@@ -3937,7 +4384,12 @@ impl SettingsViewState {
             capturing_shortcut: self.capturing_shortcut,
             toggle_anim: self.toggle_anim.clone(),
             saved_flash_t: self.saved_flash_t,
-            status_text: self.status_text.clone(),
+            status_text: if let Some(ref err) = self.validation_toast {
+                err.clone()
+            } else {
+                self.status_text.clone()
+            },
+            validation_toast: self.validation_toast.clone(),
         };
         self.last_snapshot = snap.clone();
         snap
@@ -4146,6 +4598,7 @@ impl SettingsViewState {
             SettingId::IoUnitMiB => Some((1, 64, 1)),
             SettingId::OverlapIo => Some((1, 32, 1)),
             SettingId::RetryCount => Some((0, 100, 1)),
+            SettingId::AutoRetryTransientCount => Some((0, 10, 1)),
             SettingId::NetworkTimeout => Some((1, 3600, 5)),
             SettingId::DirectIoThreshold => Some((1, 1024, 4)),
             SettingId::SpeedLimit => Some((0, 10000, 10)),
@@ -4157,6 +4610,7 @@ impl SettingsViewState {
             SettingId::FontSizePt => Some((11, 20, 1)),
             SettingId::LanPort => Some((1024, 65000, 1)),
             SettingId::LanShareCodePort => Some((1024, 65000, 1)),
+            SettingId::LanParallelStreams => Some((1, 128, 1)),
             SettingId::LanLocalSendPort => Some((1024, 65535, 1)),
             SettingId::RemoteDefaultTimeout => Some((5, 600, 5)),
             SettingId::RemoteRetryCount => Some((0, 10, 1)),
@@ -4185,6 +4639,9 @@ impl SettingsViewState {
             SettingId::IoUnitMiB => settings.io_unit_mb = clamped as u32,
             SettingId::OverlapIo => settings.overlap_io_num = clamped as u32,
             SettingId::RetryCount => settings.retry_count = clamped as i32,
+            SettingId::AutoRetryTransientCount => {
+                settings.auto_retry_transient_count = clamped as u32;
+            }
             SettingId::DirectIoThreshold => {
                 settings.direct_io_threshold_bytes = (clamped as u64) * 1024 * 1024;
             }
@@ -4202,6 +4659,7 @@ impl SettingsViewState {
             }
             SettingId::LanPort => settings.lan_tcp_port = clamped as u16,
             SettingId::LanShareCodePort => settings.lan_share_code_port = clamped as u16,
+            SettingId::LanParallelStreams => settings.lan_parallel_streams = clamped as u32,
             SettingId::LanLocalSendPort => settings.localsend_port = clamped as u16,
             SettingId::RemoteDefaultTimeout => settings.remote_default_timeout_secs = clamped as u32,
             SettingId::RemoteRetryCount => settings.remote_retry_count = clamped as u32,
@@ -5278,8 +5736,28 @@ impl SettingsViewState {
             SettingId::IncludeFilter => settings.filter_include_files = trimmed.to_owned(),
             SettingId::ExcludeFiles => settings.filter_exclude_files = trimmed.to_owned(),
             SettingId::ExcludeFolders => settings.filter_exclude_folders = trimmed.to_owned(),
-            SettingId::FilterFromDate => settings.filter_from_date = trimmed.to_owned(),
-            SettingId::FilterToDate => settings.filter_to_date = trimmed.to_owned(),
+            SettingId::FilterFromDate => {
+                match crate::core::user_validation::validate_iso_date_input(trimmed) {
+                    Ok(v) => settings.filter_from_date = v,
+                    Err(err) => {
+                        self.validation_toast = Some(crate::ui::i18n::fill_template(
+                            crate::ui::i18n::t(err.i18n_key),
+                            &[&err.detail],
+                        ));
+                    }
+                }
+            }
+            SettingId::FilterToDate => {
+                match crate::core::user_validation::validate_iso_date_input(trimmed) {
+                    Ok(v) => settings.filter_to_date = v,
+                    Err(err) => {
+                        self.validation_toast = Some(crate::ui::i18n::fill_template(
+                            crate::ui::i18n::t(err.i18n_key),
+                            &[&err.detail],
+                        ));
+                    }
+                }
+            }
             SettingId::PostCommand => settings.post_command = trimmed.to_owned(),
             SettingId::WebhookUrl => settings.webhook_url = trimmed.to_owned(),
             SettingId::LogPath => settings.log_path = trimmed.to_owned(),
@@ -5308,10 +5786,15 @@ impl SettingsViewState {
                         settings.custom_accent_hex = theme::rgb_to_hex(acc_rgb);
                     }
                 }
-                let normalized = if trimmed.is_empty() {
-                    String::new()
-                } else {
-                    trimmed.to_ascii_uppercase()
+                let normalized = match crate::core::user_validation::validate_hex_color_input(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.validation_toast = Some(crate::ui::i18n::fill_template(
+                            crate::ui::i18n::t(err.i18n_key),
+                            &[&err.detail],
+                        ));
+                        return SettingsAction::None;
+                    }
                 };
                 match id {
                     SettingId::CustomCanvasColor => settings.custom_canvas_color = normalized,
@@ -5320,7 +5803,7 @@ impl SettingsViewState {
                     SettingId::CustomAccentHex => settings.custom_accent_hex = normalized,
                     _ => {}
                 }
-                if theme::parse_hex_rgb(trimmed).is_some() {
+                if !trimmed.is_empty() {
                     settings.color_theme_preset = "custom".to_owned();
                 }
                 theme_changed = true;
@@ -5340,7 +5823,18 @@ impl SettingsViewState {
                     || crate::p2p::validate_hotspot_password(trimmed).is_ok()
                 {
                     settings.hotspot_custom_password = trimmed.to_owned();
+                } else {
+                    self.validation_toast = Some(
+                        crate::ui::i18n::t("validation.err.hotspot_pw").to_owned(),
+                    );
                 }
+            }
+            SettingId::LanGoogleDriveFolder => {
+                settings.google_drive_folder_name = if trimmed.is_empty() {
+                    "SuperCopy".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
             }
             _ => return SettingsAction::None,
         }
@@ -5930,6 +6424,16 @@ impl SettingsViewState {
                 theme_changed = true;
             }
             SettingId::ColorThemePreset => {
+                let active_month = theme::current_local_month();
+                let mut visible_seasonal = theme::visible_seasonal_themes(
+                    active_month,
+                    self.seasonal_easter_egg_unlocked,
+                );
+                if let Some(cur_st) = theme::SeasonalTheme::from_preset(&settings.color_theme_preset) {
+                    if !visible_seasonal.contains(&cur_st) {
+                        visible_seasonal.push(cur_st);
+                    }
+                }
                 let next_preset = match choice {
                     1 => "nord",
                     2 => "dracula",
@@ -5941,6 +6445,11 @@ impl SettingsViewState {
                     8 => "midnight_oled",
                     9 => "solarized",
                     10 => "custom",
+                    11 => "auto_seasonal",
+                    idx if idx >= 12 => visible_seasonal
+                        .get(idx - 12)
+                        .map(|st| st.id())
+                        .unwrap_or("default"),
                     _ => "default",
                 };
                 if next_preset == "custom" {
@@ -5966,6 +6475,28 @@ impl SettingsViewState {
                     settings.custom_accent_hex.clear();
                 }
                 settings.color_theme_preset = next_preset.to_owned();
+                theme_changed = true;
+            }
+            SettingId::TitleAccessoryMode => {
+                let active_month = theme::current_local_month();
+                let mut visible_hats = theme::visible_seasonal_themes(
+                    active_month,
+                    self.seasonal_easter_egg_unlocked,
+                );
+                if let Some(cur_hat) = theme::SeasonalTheme::from_preset(&settings.title_accessory_mode) {
+                    if !visible_hats.contains(&cur_hat) {
+                        visible_hats.push(cur_hat);
+                    }
+                }
+                settings.title_accessory_mode = match choice {
+                    1 => "none",
+                    idx if idx >= 2 => visible_hats
+                        .get(idx - 2)
+                        .map(|st| st.id())
+                        .unwrap_or("auto"),
+                    _ => "auto",
+                }
+                .to_owned();
                 theme_changed = true;
             }
             SettingId::RemoteIpVersion => {
@@ -6075,14 +6606,15 @@ impl SettingsViewState {
             }
             SettingId::LanTransportMode => {
                 settings.lan_transport_mode = match choice {
-                    1 => "udp",
-                    2 => "tcp",
+                    1 => "hybrid",
+                    2 => "udp",
+                    3 => "tcp",
                     _ => "duplex",
                 }
                 .to_owned();
             }
             SettingId::LanParallelStreams => {
-                let vals = [1u32, 2, 4, 8, 16];
+                let vals = [1u32, 2, 4, 8, 16, 32, 64, 128];
                 if let Some(&v) = vals.get(choice) {
                     settings.lan_parallel_streams = v;
                 }
@@ -6300,6 +6832,7 @@ impl SettingsViewState {
             SettingId::ShellElevate => return SettingsAction::ShellElevate,
             SettingId::LanCloudflaredAction => return SettingsAction::DownloadCloudflared,
             SettingId::LanMobileClearTrusted => return SettingsAction::ClearMobileTrusted,
+            SettingId::LanGoogleAccountManage => return SettingsAction::OpenGoogleAccount,
             SettingId::OpenLegacyAdvanced => return SettingsAction::OpenLegacyAdvanced,
             SettingId::DriveRefresh => return SettingsAction::RefreshDrives,
             SettingId::DriveAddParallel => return SettingsAction::AddParallelDrives,
@@ -6507,6 +7040,9 @@ impl SettingsViewState {
             SettingId::LanMobileShareQuickSave => {
                 settings.mobile_share_quick_save = !settings.mobile_share_quick_save
             }
+            SettingId::LanGoogleSyncName => {
+                settings.google_account_sync_name = !settings.google_account_sync_name
+            }
             SettingId::ListZebraStriping => {
                 settings.list_zebra_striping = !settings.list_zebra_striping;
                 theme_changed = true;
@@ -6514,6 +7050,24 @@ impl SettingsViewState {
             SettingId::ProgressShimmer => {
                 settings.progress_shimmer = !settings.progress_shimmer;
                 theme_changed = true;
+            }
+            SettingId::SeasonalDecorationsEnabled => {
+                settings.seasonal_decorations_enabled = !settings.seasonal_decorations_enabled;
+                theme_changed = true;
+            }
+            SettingId::SeasonalBackdropEnabled => {
+                settings.seasonal_backdrop_enabled = !settings.seasonal_backdrop_enabled;
+                theme_changed = true;
+            }
+            SettingId::SeasonalAnimateUnfocused => {
+                settings.seasonal_animate_unfocused = !settings.seasonal_animate_unfocused;
+                theme_changed = true;
+            }
+            SettingId::PreventSleepDuringTransfer => {
+                settings.prevent_sleep_during_transfer = !settings.prevent_sleep_during_transfer;
+            }
+            SettingId::EcoThrottleOnBattery => {
+                settings.eco_throttle_on_battery = !settings.eco_throttle_on_battery;
             }
             SettingId::ResetCustomColors => {
                 settings.color_theme_preset = "default".to_owned();
@@ -6944,6 +7498,231 @@ mod tests {
             scroll_offset: 0,
         };
         assert!(view.dropdown_scrollbar_rects(&dd).is_some());
+    }
+
+    #[test]
+    fn touch_pan_respects_deadzone_scrolls_and_coasts_with_inertia() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 7; // Appearance page (tall, scrollable)
+        let client = theme::rect(0.0, 0.0, 1080.0, 620.0);
+        view.build_snapshot(client, &s);
+        assert!(view.scroll_max > 100.0, "Appearance page should be scrollable");
+        let cx = (view.last_snapshot.content_viewport.left + view.last_snapshot.content_viewport.right) * 0.5;
+        let cy = view.last_snapshot.content_viewport.top + 220.0;
+
+        // Small movement (< 8 DIP) must NOT trigger pan dragging (preserves tap accuracy)
+        assert!(view.on_touch_down(1, cx, cy));
+        assert!(!view.on_touch_move(1, cx, cy - 4.0));
+        let (was_drag, _) = view.on_touch_up(1, cx, cy - 4.0, &mut s, false);
+        assert!(!was_drag);
+
+        // Vertical swipe upward (>= 8 DIP) enters pan mode and scrolls content down
+        assert!(view.on_touch_down(2, cx, cy));
+        assert!(view.on_touch_move(2, cx, cy - 28.0));
+        assert!(view.on_touch_move(2, cx, cy - 76.0));
+        let after_drag = view.scroll_current;
+        assert!(after_drag > 40.0, "touch drag should scroll downward, got {after_drag}");
+
+        let (was_drag2, _) = view.on_touch_up(2, cx, cy - 76.0, &mut s, false);
+        assert!(was_drag2);
+        // Inertia should continue coasting forward smoothly and settle cleanly
+        assert!(view.has_touch_inertia());
+        for _ in 0..80 {
+            view.tick_animations(0.016, false, &s);
+        }
+        assert!(view.scroll_current >= after_drag);
+        assert!(!view.has_touch_inertia(), "inertia should damp to zero cleanly");
+    }
+
+    #[test]
+    fn seasonal_easter_egg_hides_out_of_season_themes_until_unlocked() {
+        let s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 7;
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+
+        let count_theme_opts = |v: &mut SettingsViewState| -> usize {
+            v.build_snapshot(client, &s);
+            v.last_snapshot
+                .rows
+                .iter()
+                .find_map(|r| match &r.kind {
+                    SettingRowKind::Dropdown {
+                        id: SettingId::ColorThemePreset,
+                        options,
+                        ..
+                    } => Some(options.len()),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+
+        view.seasonal_easter_egg_unlocked = false;
+        let locked_count = count_theme_opts(&mut view);
+        view.seasonal_easter_egg_unlocked = true;
+        let unlocked_count = count_theme_opts(&mut view);
+        // 12 base options + 6 holidays = 18 when unlocked; strictly fewer when locked
+        assert_eq!(unlocked_count, 18);
+        assert!(locked_count < unlocked_count);
+    }
+
+    #[test]
+    fn touch_outside_open_dropdown_dismisses_and_absorbs_tap() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 9; // Remote Sites page
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+        view.build_snapshot(client, &s);
+
+        let before_keepalive = s.remote_keepalive_enabled;
+        // Open a dropdown on the page
+        view.open_dropdown = Some(OpenDropdown {
+            id: SettingId::RemoteRetryCount,
+            anchor: theme::rect(620.0, 180.0, 920.0, 212.0),
+            options: vec!["0".into(), "1".into(), "3".into(), "5".into(), "10".into()],
+            selected: 2,
+            hovered_opt: None,
+            scroll_offset: 0,
+        });
+        // Find a toggle row to tap outside the dropdown
+        let toggle_pt = view
+            .last_snapshot
+            .rows
+            .iter()
+            .find_map(|r| match r.kind {
+                SettingRowKind::Toggle { .. } => Some((
+                    (r.control_rect.left + r.control_rect.right) * 0.5,
+                    (r.control_rect.top + r.control_rect.bottom) * 0.5 - view.scroll_current,
+                )),
+                _ => None,
+            })
+            .unwrap_or((300.0, 300.0));
+
+        assert!(view.on_touch_down(10, toggle_pt.0, toggle_pt.1));
+        assert!(view.open_dropdown.is_none(), "touching outside must immediately close dropdown");
+        assert!(view.has_active_touch(10));
+        let (was_drag, action) = view.on_touch_up(10, toggle_pt.0, toggle_pt.1, &mut s, false);
+        assert!(!was_drag);
+        assert!(matches!(action, SettingsAction::None), "dismiss tap must not activate underlying control");
+        assert_eq!(s.remote_keepalive_enabled, before_keepalive);
+    }
+
+    #[test]
+    fn touch_drag_outside_open_dropdown_dismisses_and_scrolls_settings_list() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 7; // Appearance page (scrollable)
+        let client = theme::rect(0.0, 0.0, 1080.0, 620.0);
+        view.build_snapshot(client, &s);
+        assert!(view.scroll_max > 80.0);
+
+        view.open_dropdown = Some(OpenDropdown {
+            id: SettingId::ColorThemePreset,
+            anchor: theme::rect(700.0, 120.0, 960.0, 152.0),
+            options: vec!["A".into(), "B".into(), "C".into()],
+            selected: 0,
+            hovered_opt: None,
+            scroll_offset: 0,
+        });
+        let cx = view.last_snapshot.content_viewport.left + 80.0;
+        let cy = view.last_snapshot.content_viewport.top + 240.0;
+
+        assert!(view.on_touch_down(11, cx, cy));
+        assert!(view.open_dropdown.is_none());
+        assert!(view.on_touch_move(11, cx, cy - 30.0));
+        assert!(view.on_touch_move(11, cx, cy - 70.0));
+        assert!(view.scroll_current > 30.0, "dragging outside open dropdown should scroll settings list");
+        let (was_drag, action) = view.on_touch_up(11, cx, cy - 70.0, &mut s, false);
+        assert!(was_drag);
+        assert!(matches!(action, SettingsAction::None));
+    }
+
+    #[test]
+    fn touch_tap_inside_open_dropdown_selects_option_and_closes() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 9;
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+        view.build_snapshot(client, &s);
+
+        let dd = OpenDropdown {
+            id: SettingId::RemoteRetryCount,
+            anchor: theme::rect(620.0, 180.0, 920.0, 212.0),
+            options: vec!["0".into(), "1".into(), "3".into(), "5".into(), "10".into()],
+            selected: 2,
+            hovered_opt: None,
+            scroll_offset: 0,
+        };
+        let pop_rc = view.dropdown_popup_rect(&dd);
+        view.open_dropdown = Some(dd);
+        // Tap option index 4 ("10")
+        let tx = (pop_rc.left + pop_rc.right) * 0.5;
+        let ty = pop_rc.top + 4.0 + 4.0 * 32.0 + 16.0;
+
+        assert!(view.on_touch_down(12, tx, ty));
+        assert!(view.open_dropdown.is_some(), "dropdown stays open until finger lifts for inside tap");
+        let (was_drag, action) = view.on_touch_up(12, tx, ty, &mut s, false);
+        assert!(!was_drag);
+        assert!(view.open_dropdown.is_none());
+        assert!(!matches!(action, SettingsAction::None));
+        assert_eq!(s.remote_retry_count, 10);
+    }
+
+    #[test]
+    fn touch_outside_open_color_picker_dismisses_and_absorbs_tap() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 7;
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+        view.build_snapshot(client, &s);
+
+        view.open_color_picker = Some(OpenColorPicker {
+            id: SettingId::AccentColor,
+            anchor: theme::rect(700.0, 180.0, 920.0, 212.0),
+            current_hex: "#0078D4".into(),
+            hovered_swatch: None,
+            hovered_more: false,
+            hovered_clear: false,
+        });
+        let ox = view.last_snapshot.content_viewport.left + 40.0;
+        let oy = view.last_snapshot.content_viewport.top + 40.0;
+
+        assert!(view.on_touch_down(13, ox, oy));
+        assert!(view.open_color_picker.is_none());
+        let (was_drag, action) = view.on_touch_up(13, ox, oy, &mut s, false);
+        assert!(!was_drag);
+        assert!(matches!(action, SettingsAction::None));
+    }
+
+    #[test]
+    fn lan_hybrid_mode_and_128_parallel_streams_combo_input_work() {
+        let mut s = Settings::defaults();
+        let mut view = SettingsViewState::default();
+        view.active_page = 8; // LAN / P2P page
+        let client = theme::rect(0.0, 0.0, 1080.0, 720.0);
+
+        // Select Hybrid TCP+UDP mode (index 1) and verify RUDP controls remain enabled
+        let _ = view.apply_dropdown_choice(SettingId::LanTransportMode, 1, &mut s);
+        assert_eq!(s.lan_transport_mode, "hybrid");
+        view.build_snapshot(client, &s);
+        let rudp_disabled = view.last_snapshot.rows.iter().any(|r| match &r.kind {
+            SettingRowKind::Dropdown {
+                id: SettingId::LanUdpMtuPayload,
+                disabled_reason,
+                ..
+            } => disabled_reason.is_some(),
+            _ => false,
+        });
+        assert!(!rudp_disabled, "RUDP controls must stay enabled in hybrid mode");
+
+        // Free numeric input up to 128 and clamping above 128
+        let _ = view.apply_numeric_value(SettingId::LanParallelStreams, 96, &mut s);
+        assert_eq!(s.lan_parallel_streams, 96);
+        let _ = view.apply_numeric_value(SettingId::LanParallelStreams, 256, &mut s);
+        assert_eq!(s.lan_parallel_streams, 128);
+        let _ = view.apply_dropdown_choice(SettingId::LanParallelStreams, 7, &mut s);
+        assert_eq!(s.lan_parallel_streams, 128);
     }
 }
 

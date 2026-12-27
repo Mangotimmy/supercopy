@@ -1,9 +1,12 @@
 //! Remote storage subsystem: Windows NFS UNC and FTP/FTPS client.
 
 pub mod browse;
+pub mod browser_pool;
 pub mod cloud;
 pub mod credentials;
+pub mod error;
 pub mod ftp;
+pub mod mount_path;
 pub mod nfs;
 pub mod session_pool;
 pub mod ssh;

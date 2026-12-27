@@ -276,6 +276,8 @@ const ID_LAN_HOTSPOT_PASSWORD: i32 = 1311;
 const ID_LAN_MOBILE_SHARE_AUTO: i32 = 1312;
 const ID_LAN_MOBILE_SHARE_QUICK_SAVE: i32 = 1313;
 const ID_LAN_LOCALSEND_PORT: i32 = 1314;
+const ID_LAN_GOOGLE_FOLDER: i32 = 1315;
+const ID_LAN_GOOGLE_SYNC_NAME: i32 = 1316;
 
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const CB_SHOWDROPDOWN_MSG: u32 = 0x014F;
@@ -893,6 +895,8 @@ struct DialogContext {
     lan_mobile_share_auto: HWND,
     lan_mobile_share_quick_save: HWND,
     lan_localsend_port: HWND,
+    lan_google_folder: HWND,
+    lan_google_sync_name: HWND,
     hud_overlay: HWND,
 }
 
@@ -1163,6 +1167,8 @@ impl DialogContext {
             lan_mobile_share_auto: HWND(std::ptr::null_mut()),
             lan_mobile_share_quick_save: HWND(std::ptr::null_mut()),
             lan_localsend_port: HWND(std::ptr::null_mut()),
+        lan_google_folder: HWND(std::ptr::null_mut()),
+        lan_google_sync_name: HWND(std::ptr::null_mut()),
             hud_overlay: HWND(std::ptr::null_mut()),
         }
     }
@@ -2636,6 +2642,8 @@ fn apply_to_controls(context: &mut DialogContext, settings: &Settings) {
     set_checked(context.lan_mobile_share_auto, settings.mobile_share_auto_start);
     set_checked(context.lan_mobile_share_quick_save, settings.mobile_share_quick_save);
     set_window_text(context.lan_localsend_port, &format!("{}", settings.localsend_port));
+    set_window_text(context.lan_google_folder, &settings.google_drive_folder_name);
+    set_checked(context.lan_google_sync_name, settings.google_account_sync_name);
 
     context.suppress_autosave = false;
 }
@@ -2812,6 +2820,7 @@ fn fill_lan_transport_mode_combo(combo: HWND, current_mode: &str) {
     }
     let items = [
         t("settings.lan.mode_duplex"),
+        t("settings.lan.mode_hybrid"),
         t("settings.lan.mode_auto"),
         t("settings.lan.mode_udp"),
         t("settings.lan.mode_tcp"),
@@ -2823,9 +2832,10 @@ fn fill_lan_transport_mode_combo(combo: HWND, current_mode: &str) {
             SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
         }
         let idx = match current_mode {
-            "auto" => 1,
-            "udp" => 2,
-            "tcp" => 3,
+            "hybrid" => 1,
+            "auto" => 2,
+            "udp" => 3,
+            "tcp" => 4,
             _ => 0,
         };
         SendMessageW(combo, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
@@ -3548,9 +3558,10 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
     // Phase 4: P2P LAN & RUDP 20 Detailed Settings (PAGE_LAN_P2P)
     if let Some(m_idx) = read_combo(context.lan_transport_mode) {
         result.lan_transport_mode = match m_idx {
-            1 => "auto".to_owned(),
-            2 => "udp".to_owned(),
-            3 => "tcp".to_owned(),
+            1 => "hybrid".to_owned(),
+            2 => "auto".to_owned(),
+            3 => "udp".to_owned(),
+            4 => "tcp".to_owned(),
             _ => "duplex".to_owned(),
         };
     }
@@ -3593,7 +3604,7 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
             context.lan_parallel_streams,
             "LAN Streams",
             1,
-            16,
+            128,
             result.lan_parallel_streams as i32,
         )
         .unwrap_or(result.lan_parallel_streams as i32) as u32;
@@ -3694,6 +3705,11 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
             result.localsend_port as i32,
         )
         .unwrap_or(result.localsend_port as i32) as u16;
+        result.google_drive_folder_name = read_text(
+            context.lan_google_folder,
+            result.google_drive_folder_name,
+        );
+        result.google_account_sync_name = is_checked(context.lan_google_sync_name);
     }
 
     // General page (Page 0) controls — must always be read even when lazy LAN P2P page hasn't been visited.
@@ -6324,8 +6340,11 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         ID_LAN_PARALLEL_STREAMS,
         200,
     );
-    populate_presets(context.lan_parallel_streams, &["1", "2", "4", "8", "16"]);
-    attach_numeric_subclass(context.lan_parallel_streams, 1, 16);
+    populate_presets(
+        context.lan_parallel_streams,
+        &["1", "2", "4", "8", "16", "32", "64", "128"],
+    );
+    attach_numeric_subclass(context.lan_parallel_streams, 1, 128);
 
     add_section(context, page, t("settings.lan.sec_rudp_tuning"), &mut y);
     context.lan_udp_mtu_payload = add_field_row(
@@ -6598,6 +6617,26 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     );
     populate_presets(context.lan_localsend_port, &["53317", "53316", "53327"]);
     attach_numeric_subclass(context.lan_localsend_port, 1024, 65535);
+    context.lan_google_folder = add_field_row_with_desc(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.google_folder"),
+        "",
+        "EDIT",
+        "",
+        WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+        180,
+        ID_LAN_GOOGLE_FOLDER,
+        200,
+    );
+    context.lan_google_sync_name = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.lan.google_sync_name"),
+        ID_LAN_GOOGLE_SYNC_NAME,
+    );
 
     context.page_content_bottom[PAGE_LAN_P2P as usize] = y + K_PAGE_PADDING_DIP;
     }

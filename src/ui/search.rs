@@ -368,11 +368,35 @@ pub fn default_commands() -> Vec<SearchCommand> {
         SearchCommand {
             label: format!("{} · {}", settings_label, t("settings.tab.advanced")),
             keywords: "settings advanced log update always on top hdd defender 進階 日誌 更新 置頂".to_string(),
-            detail: settings_label,
+            detail: settings_label.clone(),
             action: SearchAction::OpenSettingsPage {
                 page: 6,
                 control_id: 1013, // ID_LOG_PATH
             },
+        },
+        SearchCommand {
+            label: t("diag.title").to_string(),
+            keywords: "diagnostics troubleshooter crash hang fix log 診斷 疑難排解 當機 修復".to_string(),
+            detail: t("menu.tools").replace('&', ""),
+            action: SearchAction::MenuCommand(40195),
+        },
+        SearchCommand {
+            label: t("mini.toggle_tooltip").to_string(),
+            keywords: "mini mode compact pip floating always on top 迷你 精簡 懸浮".to_string(),
+            detail: t("menu.view").replace('&', ""),
+            action: SearchAction::MenuCommand(40196),
+        },
+        SearchCommand {
+            label: t("theme.popover_title").to_string(),
+            keywords: "theme holiday christmas cny easter sakura halloween mid autumn hat 主題 節日 聖誕 春節 帽子".to_string(),
+            detail: settings_label.clone(),
+            action: SearchAction::MenuCommand(40197),
+        },
+        SearchCommand {
+            label: t("shortcuts.title").to_string(),
+            keywords: "keyboard shortcuts hotkeys help 快捷鍵 說明".to_string(),
+            detail: t("menu.help").replace('&', ""),
+            action: SearchAction::MenuCommand(40207),
         },
     ]
 }

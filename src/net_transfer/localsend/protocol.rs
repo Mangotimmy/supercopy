@@ -108,6 +108,12 @@ impl JsonVal {
             _ => None,
         }
     }
+    pub fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
     pub fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_obj()?.get(key)
     }

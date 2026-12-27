@@ -178,6 +178,41 @@ fn sort_and_cap(mut entries: Vec<BrowserEntry>, limit: usize) -> (Vec<BrowserEnt
     }
 }
 
+/// Connects to `site` and lists `path`, using the 15-second TTL `RemoteBrowserCache` unless
+/// `force_refresh` is `true`. Returns `(resolved_path, entries, truncated)`.
+pub fn list_remote_cached(
+    site: &FtpSite,
+    path: &str,
+    limit: usize,
+    prompter: Option<Box<dyn HostKeyPrompter>>,
+    force_refresh: bool,
+) -> Result<(String, Vec<BrowserEntry>, bool), String> {
+    let site_key = format!(
+        "{}:{}:{}:{}",
+        site.protocol.to_ascii_lowercase(),
+        site.host.trim().to_ascii_lowercase(),
+        site.port,
+        site.user.trim().to_ascii_lowercase()
+    );
+    let cache = crate::core::remote::browser_pool::global_remote_browser_cache();
+    if force_refresh {
+        cache.invalidate_path(&site_key, path);
+    } else if let Some(hit) = cache.get(&site_key, path) {
+        return Ok((hit.path, hit.entries, hit.truncated));
+    }
+    let res = list_remote_with_resolved_path(site, path, limit, prompter)?;
+    cache.insert(
+        &site_key,
+        path,
+        crate::core::remote::browser_pool::CachedDirListing {
+            path: res.0.clone(),
+            entries: res.1.clone(),
+            truncated: res.2,
+        },
+    );
+    Ok(res)
+}
+
 /// Connects to `site` and lists `path`, returning `(entries, truncated)` with all errors password-masked.
 pub fn list_remote(
     site: &FtpSite,
@@ -200,7 +235,25 @@ pub fn list_remote_with_resolved_path(
 ) -> Result<(String, Vec<BrowserEntry>, bool), String> {
     let proto = site.protocol.to_ascii_lowercase();
     if proto == "unc" {
-        let local_path = if path.is_empty() { &site.remote_path } else { path };
+        let local_path = if path.is_empty() {
+            site.remote_path.trim()
+        } else {
+            path.trim()
+        };
+        if local_path.starts_with("\\\\") {
+            let pass = decrypt_password(&site.encrypted_password).unwrap_or_default();
+            let mode = if site.user.trim().is_empty() {
+                crate::platform::smb_discovery::SmbAuthMode::WindowsIntegrated
+            } else {
+                crate::platform::smb_discovery::SmbAuthMode::Custom {
+                    username: site.user.trim(),
+                    password: &pass,
+                }
+            };
+            crate::platform::smb_discovery::authenticate_and_verify_smb_share(
+                local_path, mode, false,
+            )?;
+        }
         return crate::core::browser::list_local_dir(local_path, limit)
             .map(|(entries, truncated)| (local_path.to_string(), entries, truncated));
     }
@@ -231,8 +284,11 @@ pub fn list_remote_with_resolved_path(
             let user = u_opt.ok_or_else(|| "SFTP requires a user name.".to_string())?;
             let ssh_options = sftp_options_from(&options, prompter);
             let port = if site.port == 0 { 22 } else { site.port };
+            // Pass `Some(&pass)` (including explicit empty password) so password-less accounts work
+            // and servers that require a password return a clear authentication error.
+            let sftp_pass = Some(pass.as_str());
             SftpClient::new()
-                .and_then(|c| c.connect_with_options(&site.host, port, user, p_opt, ssh_options))
+                .and_then(|c| c.connect_with_options(&site.host, port, user, sftp_pass, ssh_options))
                 .and_then(|mut session| {
                     let res = session.list_directory(&search_path);
                     session.disconnect("browse complete");
@@ -283,7 +339,17 @@ pub fn list_remote_with_resolved_path(
                     uid,
                     gid,
                 } => NfsClient::new()
-                    .and_then(|c| c.connect(&host, port, mount_port, &export, uid, gid))
+                    .and_then(|c| {
+                        c.connect_with_timeout(
+                            &host,
+                            port,
+                            mount_port,
+                            &export,
+                            uid,
+                            gid,
+                            u64::from(options.timeout_secs.max(5)),
+                        )
+                    })
                     .and_then(|mut session| {
                         let res = session.list_directory(&path);
                         session.disconnect("browse complete");
@@ -328,7 +394,7 @@ pub fn list_remote_with_resolved_path(
                 options.timeout_secs.max(10),
             )
             .and_then(|session| {
-                session.probe()?;
+                session.probe_path(&search_path)?;
                 session.list_directory(&search_path)
             })
             .map(|list| {
@@ -474,8 +540,11 @@ pub fn create_remote_dir(
             let user = u_opt.ok_or_else(|| "SFTP requires a user name.".to_string())?;
             let ssh_options = sftp_options_from(&options, prompter);
             let port = if site.port == 0 { 22 } else { site.port };
+            // Pass `Some(&pass)` (including explicit empty password) so password-less accounts work
+            // and servers that require a password return a clear authentication error.
+            let sftp_pass = Some(pass.as_str());
             SftpClient::new()
-                .and_then(|c| c.connect_with_options(&site.host, port, user, p_opt, ssh_options))
+                .and_then(|c| c.connect_with_options(&site.host, port, user, sftp_pass, ssh_options))
                 .and_then(|mut session| {
                     let r = session.create_directory(&target);
                     session.disconnect("mkdir complete");
@@ -494,7 +563,17 @@ pub fn create_remote_dir(
                     uid,
                     gid,
                 } => NfsClient::new()
-                    .and_then(|c| c.connect(&host, port, mount_port, &export, uid, gid))
+                    .and_then(|c| {
+                        c.connect_with_timeout(
+                            &host,
+                            port,
+                            mount_port,
+                            &export,
+                            uid,
+                            gid,
+                            u64::from(options.timeout_secs.max(5)),
+                        )
+                    })
                     .and_then(|mut session| {
                         let r = session.create_directory(&path);
                         session.disconnect("mkdir complete");
@@ -580,8 +659,11 @@ pub fn rename_remote_entry(
             let user = u_opt.ok_or_else(|| "SFTP requires a user name.".to_string())?;
             let ssh_options = sftp_options_from(&options, prompter);
             let port = if site.port == 0 { 22 } else { site.port };
+            // Pass `Some(&pass)` (including explicit empty password) so password-less accounts work
+            // and servers that require a password return a clear authentication error.
+            let sftp_pass = Some(pass.as_str());
             SftpClient::new()
-                .and_then(|c| c.connect_with_options(&site.host, port, user, p_opt, ssh_options))
+                .and_then(|c| c.connect_with_options(&site.host, port, user, sftp_pass, ssh_options))
                 .and_then(|mut session| {
                     let r = session.rename_file(&norm_old, &new_path);
                     session.disconnect("rename complete");
@@ -694,8 +776,11 @@ pub fn delete_remote_entry(
             let user = u_opt.ok_or_else(|| "SFTP requires a user name.".to_string())?;
             let ssh_options = sftp_options_from(&options, prompter);
             let port = if site.port == 0 { 22 } else { site.port };
+            // Pass `Some(&pass)` (including explicit empty password) so password-less accounts work
+            // and servers that require a password return a clear authentication error.
+            let sftp_pass = Some(pass.as_str());
             SftpClient::new()
-                .and_then(|c| c.connect_with_options(&site.host, port, user, p_opt, ssh_options))
+                .and_then(|c| c.connect_with_options(&site.host, port, user, sftp_pass, ssh_options))
                 .and_then(|mut session| {
                     let r = if is_dir {
                         session.remove_directory(&norm)

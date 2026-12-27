@@ -6,14 +6,14 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::core::remote::ssh::cng::random_bytes;
+use crate::core::remote::ssh::cng::{random_bytes, EcdsaP256KeyPair};
 use crate::net_transfer::quick_share::mdns::{
-    decode_endpoint_info, encode_endpoint_info, generate_endpoint_id, QuickShareDeviceType,
-    QuickShareMdns, QuickSharePeer,
+    base64url_encode, decode_endpoint_info, encode_endpoint_info, generate_endpoint_id,
+    QuickShareDeviceType, QuickShareMdns, QuickSharePeer,
 };
 use crate::net_transfer::quick_share::proto::{
     self, DecodedOfflineFrame, DecodedSharingFrame, QuickShareFileMeta, CHUNK_FLAG_LAST,
@@ -22,6 +22,40 @@ use crate::net_transfer::quick_share::proto::{
 use crate::net_transfer::quick_share::ukey2::{self, Ukey2Session};
 
 const FILE_CHUNK_SIZE: usize = 64 * 1024;
+/// Deterministic port range inside SuperCopy's pre-authorized Windows Defender Firewall allow
+/// rule (`53318-53350`) and non-overlapping with `WebRemoteServer` (`53320-53340`), preventing
+/// both silent inbound TCP firewall drops and wildcard/loopback port shadowing on Windows.
+pub const QUICK_SHARE_PORT_MIN: u16 = 53341;
+pub const QUICK_SHARE_PORT_MAX: u16 = 53350;
+
+/// Active ephemeral Quick Share QR pairing session (`https://quickshare.google/qrcode#key=...`).
+pub struct QuickShareQrSession {
+    pub keypair: Arc<EcdsaP256KeyPair>,
+    pub url: String,
+}
+
+impl QuickShareQrSession {
+    pub fn generate() -> Result<Self, String> {
+        let kp = EcdsaP256KeyPair::generate()?;
+        let compressed = kp.compressed_sec1_public_key();
+        let key_b64 = base64url_encode(&compressed);
+        let url = format!("https://quickshare.google/qrcode#key={key_b64}");
+        Ok(Self {
+            keypair: Arc::new(kp),
+            url,
+        })
+    }
+}
+
+/// Binds the Quick Share receiver inside `53320..=53349` (firewall-friendly), falling back to `:0`.
+pub fn bind_quick_share_listener(bind_ip: Ipv4Addr) -> Result<TcpListener, String> {
+    for port in QUICK_SHARE_PORT_MIN..=QUICK_SHARE_PORT_MAX {
+        if let Ok(l) = TcpListener::bind((bind_ip, port)) {
+            return Ok(l);
+        }
+    }
+    TcpListener::bind((bind_ip, 0)).map_err(|e| format!("Quick Share TCP bind failed: {e}"))
+}
 
 /// Summary of an incoming Quick Share offer presented to the approval callback.
 #[derive(Debug, Clone)]
@@ -155,25 +189,25 @@ pub struct QuickShareServer {
     pub endpoint_id: String,
     pub listen_addr: SocketAddr,
     mdns: Option<QuickShareMdns>,
+    qr_session: Arc<Mutex<Option<Arc<QuickShareQrSession>>>>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl QuickShareServer {
-    /// Starts the Quick Share receiver on `bind_ip:0` (port chosen by OS) and registers mDNS.
+    /// Starts the Quick Share receiver on `53320..=53349` (firewall-safe) and registers mDNS.
     /// Set `enable_mdns = false` in isolated loopback tests.
     pub fn start(
         device_name: String,
         receive_dir: PathBuf,
         bind_ip: Ipv4Addr,
-        extra_mdns_ips: &[Ipv4Addr],
+        advertise_ips: &[Ipv4Addr],
         enable_mdns: bool,
         approve: QuickShareApprovalFn,
         on_event: QuickShareEventFn,
     ) -> Result<Self, String> {
         let endpoint_id = generate_endpoint_id();
-        let listener = TcpListener::bind((bind_ip, 0))
-            .map_err(|e| format!("Quick Share TCP bind failed: {e}"))?;
+        let listener = bind_quick_share_listener(bind_ip)?;
         let listen_addr = listener
             .local_addr()
             .map_err(|e| format!("Quick Share local_addr failed: {e}"))?;
@@ -186,30 +220,53 @@ impl QuickShareServer {
                 &endpoint_id,
                 &device_name,
                 listen_addr.port(),
-                extra_mdns_ips,
+                advertise_ips,
             )?)
         } else {
             None
         };
+        let adv_list = advertise_ips
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::platform::console::log_event(
+            "QuickShare",
+            &format!(
+                "Receiver listening on {} (ep={}, advertised_ips=[{}])",
+                listen_addr, endpoint_id, adv_list
+            ),
+        );
 
+        let qr_session: Arc<Mutex<Option<Arc<QuickShareQrSession>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let qr_bg = Arc::clone(&qr_session);
         let accept_thread = thread::Builder::new()
             .name("sc-qs-accept".to_owned())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _peer_addr)) => {
+                        Ok((stream, peer_addr)) => {
+                            crate::platform::console::log_event(
+                                "QuickShare",
+                                &format!("Incoming TCP connection from {peer_addr}"),
+                            );
                             let dir = receive_dir.clone();
                             let appr = Arc::clone(&approve);
                             let ev = Arc::clone(&on_event);
                             let stop_conn = Arc::clone(&stop_bg);
+                            let qr_conn = Arc::clone(&qr_bg);
                             let _ = thread::Builder::new()
                                 .name("sc-qs-conn".to_owned())
                                 .spawn(move || {
-                                    if let Err(err) =
-                                        handle_incoming_connection(stream, &dir, appr, &ev, &stop_conn)
-                                    {
+                                    if let Err(err) = handle_incoming_connection(
+                                        stream, &dir, appr, &ev, &stop_conn, &qr_conn,
+                                    ) {
+                                        crate::platform::console::log_event(
+                                            "QuickShare",
+                                            &format!("Incoming session error ({peer_addr}): {err}"),
+                                        );
                                         ev(QuickShareEvent::Error(err));
                                     }
                                 });
@@ -229,9 +286,38 @@ impl QuickShareServer {
             endpoint_id,
             listen_addr,
             mdns,
+            qr_session,
             stop,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    pub fn update_advertise_ips(&mut self, advertise_ips: &[Ipv4Addr]) {
+        if let Some(m) = self.mdns.as_mut() {
+            m.update_addresses(advertise_ips);
+        }
+    }
+
+    pub fn generate_qr_session(&self) -> Result<String, String> {
+        let sess = Arc::new(QuickShareQrSession::generate()?);
+        let url = sess.url.clone();
+        if let Ok(mut g) = self.qr_session.lock() {
+            *g = Some(sess);
+        }
+        Ok(url)
+    }
+
+    pub fn qr_session_url(&self) -> Option<String> {
+        self.qr_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.url.clone()))
+    }
+
+    pub fn clear_qr_session(&self) {
+        if let Ok(mut g) = self.qr_session.lock() {
+            *g = None;
+        }
     }
 
     pub fn discovered_peers(&self) -> Vec<QuickSharePeer> {
@@ -284,12 +370,29 @@ fn next_payload_id() -> i64 {
     (i64::from_le_bytes(b) & 0x7FFF_FFFF_FFFF_FFFF).max(1)
 }
 
+fn read_peer_connection_response(stream: &mut TcpStream) -> Result<(), String> {
+    for _ in 0..8 {
+        let peer_resp_raw = proto::read_length_prefixed(stream)?;
+        match proto::decode_offline_frame(&peer_resp_raw)? {
+            DecodedOfflineFrame::ConnectionResponse { accepted: true } => return Ok(()),
+            DecodedOfflineFrame::KeepAlive { ack } => {
+                if !ack {
+                    let _ = proto::write_length_prefixed(stream, &proto::encode_keep_alive(true));
+                }
+            }
+            other => return Err(format!("Peer did not accept Nearby connection: {other:?}")),
+        }
+    }
+    Err("Timed out waiting for Nearby ConnectionResponse".to_owned())
+}
+
 fn handle_incoming_connection(
     mut stream: TcpStream,
     receive_dir: &Path,
     approve: QuickShareApprovalFn,
     on_event: &QuickShareEventFn,
     stop: &AtomicBool,
+    qr_session: &Arc<Mutex<Option<Arc<QuickShareQrSession>>>>,
 ) -> Result<(), String> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -320,15 +423,18 @@ fn handle_incoming_connection(
 
     // 2. UKEY2 P-256 handshake
     let mut session = ukey2::handshake_server(&mut stream)?;
+    crate::platform::console::log_event(
+        "QuickShare",
+        &format!(
+            "UKEY2 handshake OK from '{}' (ep={}, PIN={})",
+            sender_name, sender_id, session.auth_pin
+        ),
+    );
 
     // 3. Plaintext OfflineFrame ConnectionResponse exchange
     let resp_ok = proto::encode_connection_response(true);
     proto::write_length_prefixed(&mut stream, &resp_ok)?;
-    let peer_resp_raw = proto::read_length_prefixed(&mut stream)?;
-    match proto::decode_offline_frame(&peer_resp_raw)? {
-        DecodedOfflineFrame::ConnectionResponse { accepted: true } => {}
-        other => return Err(format!("Peer did not accept Nearby connection: {other:?}")),
-    }
+    read_peer_connection_response(&mut stream)?;
 
     // 4. Encrypted Quick Share protocol loop
     let mut bytes_reassembly: HashMap<i64, Vec<u8>> = HashMap::new();
@@ -408,16 +514,26 @@ fn handle_incoming_connection(
                     }
 
                     match proto::decode_sharing_frame(&full)? {
-                        DecodedSharingFrame::PairedKeyEncryption => {
+                        DecodedSharingFrame::PairedKeyEncryption { .. } => {
                             if !paired_key_sent {
                                 paired_key_sent = true;
                                 let mut dummy_sig = [0u8; 72];
                                 let mut dummy_hash = [0u8; 6];
                                 let _ = random_bytes(&mut dummy_sig);
                                 let _ = random_bytes(&mut dummy_hash);
-                                let pke = proto::encode_sharing_paired_key_encryption(
+                                let qr_sig = qr_session
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .and_then(|qs| {
+                                        qs.keypair
+                                            .sign_ieee_p1363_sha256(&session.auth_string)
+                                            .ok()
+                                    });
+                                let pke = proto::encode_sharing_paired_key_encryption_with_qr(
                                     &dummy_sig,
                                     &dummy_hash,
+                                    qr_sig.as_ref().map(|s| s.as_slice()),
                                 );
                                 send_encrypted_sharing_bytes(
                                     &mut session,
@@ -437,6 +553,16 @@ fn handle_incoming_connection(
                         DecodedSharingFrame::PairedKeyResult { .. } => {}
                         DecodedSharingFrame::Introduction { files, texts } => {
                             total_expected_bytes = files.iter().map(|f| f.size).sum();
+                            crate::platform::console::log_event(
+                                "QuickShare",
+                                &format!(
+                                    "Introduction from '{}': {} file(s), {} text(s), {} bytes",
+                                    sender_name,
+                                    files.len(),
+                                    texts.len(),
+                                    total_expected_bytes
+                                ),
+                            );
                             let offer = QuickShareIncomingOffer {
                                 sender_id: sender_id.clone(),
                                 sender_name: sender_name.clone(),
@@ -444,7 +570,67 @@ fn handle_incoming_connection(
                                 files: files.clone(),
                                 total_bytes: total_expected_bytes,
                             };
-                            let accepted = approve(&offer);
+                            let (tx_appr, rx_appr) = mpsc::channel::<bool>();
+                            let appr_cb = Arc::clone(&approve);
+                            let offer_bg = offer.clone();
+                            let _ = thread::Builder::new()
+                                .name("sc-qs-approve".to_owned())
+                                .spawn(move || {
+                                    let _ = tx_appr.send(appr_cb(&offer_bg));
+                                });
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                            let mut peer_aborted = false;
+                            let accepted = loop {
+                                if stop.load(Ordering::Acquire) {
+                                    break false;
+                                }
+                                match rx_appr.try_recv() {
+                                    Ok(dec) => break dec,
+                                    Err(mpsc::TryRecvError::Disconnected) => break false,
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                }
+                                let mut peek_b = [0u8; 1];
+                                match stream.peek(&mut peek_b) {
+                                    Ok(0) => {
+                                        peer_aborted = true;
+                                        break false;
+                                    }
+                                    Ok(_) => {
+                                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                                        if let Ok(p) = session.read_encrypted(&mut stream) {
+                                            match proto::decode_offline_frame(&p) {
+                                                Ok(DecodedOfflineFrame::KeepAlive { ack }) => {
+                                                    if !ack {
+                                                        let _ = session.write_encrypted(
+                                                            &mut stream,
+                                                            &proto::encode_keep_alive(true),
+                                                        );
+                                                    }
+                                                }
+                                                Ok(DecodedOfflineFrame::Disconnection) => {
+                                                    peer_aborted = true;
+                                                    break false;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        let _ =
+                                            stream.set_read_timeout(Some(Duration::from_millis(250)));
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                    Err(_) => {
+                                        peer_aborted = true;
+                                        break false;
+                                    }
+                                }
+                            };
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                            if peer_aborted {
+                                cleanup_parts(&mut open_parts);
+                                return Ok(());
+                            }
                             let resp = proto::encode_sharing_response(if accepted {
                                 SHARING_RESP_ACCEPT
                             } else {
@@ -612,11 +798,7 @@ pub fn send_files_to_quick_share_peer(
     // 3. Plaintext Nearby ConnectionResponse exchange
     let resp_ok = proto::encode_connection_response(true);
     proto::write_length_prefixed(&mut stream, &resp_ok)?;
-    let peer_resp_raw = proto::read_length_prefixed(&mut stream)?;
-    match proto::decode_offline_frame(&peer_resp_raw)? {
-        DecodedOfflineFrame::ConnectionResponse { accepted: true } => {}
-        other => return Err(format!("Android peer rejected connection: {other:?}")),
-    }
+    read_peer_connection_response(&mut stream)?;
 
     // 4. Send PairedKeyEncryption (public/non-contact handshake)
     let mut dummy_sig = [0u8; 72];
@@ -626,8 +808,10 @@ pub fn send_files_to_quick_share_peer(
     let pke = proto::encode_sharing_paired_key_encryption(&dummy_sig, &dummy_hash);
     send_encrypted_sharing_bytes(&mut session, &mut stream, next_payload_id(), &pke)?;
 
-    // Wait for peer's PairedKeyEncryption / PairedKeyResult before sending IntroductionFrame
+    // Wait for BOTH peer's PairedKeyEncryption and PairedKeyResult before sending IntroductionFrame
     let mut bytes_acc: HashMap<i64, Vec<u8>> = HashMap::new();
+    let mut got_peer_pke = false;
+    let mut got_peer_pkr = false;
     let mut sent_intro = false;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -663,7 +847,8 @@ pub fn send_files_to_quick_share_peer(
                 }
                 let full = bytes_acc.remove(&payload_id).unwrap_or_default();
                 match proto::decode_sharing_frame(&full)? {
-                    DecodedSharingFrame::PairedKeyEncryption => {
+                    DecodedSharingFrame::PairedKeyEncryption { .. } => {
+                        got_peer_pke = true;
                         let pkr = proto::encode_sharing_paired_key_result(3);
                         send_encrypted_sharing_bytes(
                             &mut session,
@@ -671,9 +856,20 @@ pub fn send_files_to_quick_share_peer(
                             next_payload_id(),
                             &pkr,
                         )?;
+                        if got_peer_pkr && !sent_intro {
+                            sent_intro = true;
+                            let intro = proto::encode_sharing_introduction(&file_metas);
+                            send_encrypted_sharing_bytes(
+                                &mut session,
+                                &mut stream,
+                                next_payload_id(),
+                                &intro,
+                            )?;
+                        }
                     }
                     DecodedSharingFrame::PairedKeyResult { .. } => {
-                        if !sent_intro {
+                        got_peer_pkr = true;
+                        if got_peer_pke && !sent_intro {
                             sent_intro = true;
                             let intro = proto::encode_sharing_introduction(&file_metas);
                             send_encrypted_sharing_bytes(
@@ -706,9 +902,10 @@ pub fn send_files_to_quick_share_peer(
         }
     }
 
-    // 5. Stream file payloads
+    // 5. Stream file payloads (periodically polling KeepAlive / Cancel so large files never drop)
     let mut sent_total: u64 = 0;
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut chunk_counter: u32 = 0;
     for (path, meta) in files.iter().zip(file_metas.iter()) {
         let mut f = File::open(path).map_err(|e| format!("Open '{}' failed: {e}", path.display()))?;
         let mut offset: u64 = 0;
@@ -721,6 +918,29 @@ pub fn send_files_to_quick_share_peer(
                     &proto::encode_sharing_cancel(),
                 );
                 return Err("Transfer cancelled".to_owned());
+            }
+            chunk_counter = chunk_counter.wrapping_add(1);
+            if (chunk_counter & 0x0F) == 0 {
+                let _ = stream.set_nonblocking(true);
+                let mut peek_b = [0u8; 1];
+                let has_data = matches!(stream.peek(&mut peek_b), Ok(n) if n > 0);
+                let _ = stream.set_nonblocking(false);
+                if has_data {
+                    if let Ok(plain) = session.read_encrypted(&mut stream) {
+                        match proto::decode_offline_frame(&plain) {
+                            Ok(DecodedOfflineFrame::KeepAlive { ack }) => {
+                                if !ack {
+                                    let _ = session
+                                        .write_encrypted(&mut stream, &proto::encode_keep_alive(true));
+                                }
+                            }
+                            Ok(DecodedOfflineFrame::Disconnection) => {
+                                return Err("Recipient disconnected during transfer".to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             let n = f
                 .read(&mut buf)

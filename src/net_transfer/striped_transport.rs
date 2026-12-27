@@ -43,8 +43,8 @@ pub const HIGH_BDP_IO_SLICE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_STRIPE_CHUNK_BYTES: usize = 1024 * 1024;
 /// Unlimited-mode large-file stripe chunk size (`2 MiB`).
 pub const UNLIMITED_STRIPE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum parallel TCP stripe streams per session.
-pub const MAX_STRIPE_STREAMS: usize = 8;
+/// Maximum parallel TCP stripe streams per session (supports up to 128 simultaneous lanes).
+pub const MAX_STRIPE_STREAMS: usize = 128;
 
 /// First & last window prioritized for streamable media containers (`4 MiB` head + `4 MiB` tail)
 /// so MP4 `moov` / MKV `Cues` index atoms arrive at ~2% progress and players (VLC/PotPlayer)
@@ -327,13 +327,18 @@ pub fn send_file_striped_3stage(
     if streams.is_empty() {
         return Err("At least one TCP stream is required for striped send".to_string());
     }
+    let stream_count = streams.len().min(MAX_STRIPE_STREAMS);
+    let scaled_buf: i32 = crate::net_transfer::udp_transport::scaled_socket_buf_bytes(
+        stream_count,
+        DEFAULT_HIGH_BDP_SOCKET_BUF_BYTES,
+        256 * 1024,
+    );
     for (stream, _) in &streams {
         let _ = stream.set_nodelay(true);
         unsafe {
             let raw = SOCKET(stream.as_raw_socket() as usize);
-            let buf_val: i32 = DEFAULT_HIGH_BDP_SOCKET_BUF_BYTES;
             let buf_bytes = core::slice::from_raw_parts(
-                &buf_val as *const i32 as *const u8,
+                &scaled_buf as *const i32 as *const u8,
                 core::mem::size_of::<i32>(),
             );
             let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(buf_bytes));
@@ -341,17 +346,17 @@ pub fn send_file_striped_3stage(
         }
     }
     let chunk_cap = chunk_size.clamp(64 * 1024, MAX_DATA_CHUNK_LEN.min(2 * 1024 * 1024));
-    let stream_count = streams.len().min(MAX_STRIPE_STREAMS);
     let skip_ext = !enable_compression || should_skip_extension(src_path);
 
-    // Bounded channels + reusable buffer pool (zero per-chunk heap churn in Stage 1)
-    let pool_size = (stream_count * 2).clamp(4, 16);
+    // Bounded channels + reusable buffer pool (cap at 32 chunks so 128 streams stay memory-safe)
+    let pool_size = (stream_count * 2).clamp(4, 32);
     let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(pool_size);
     for _ in 0..pool_size {
         let _ = free_tx.send(vec![0u8; chunk_cap]);
     }
     let (stage1_tx, stage1_rx) = mpsc::sync_channel::<RawDiskChunk>(4);
-    let (stage2_tx, stage2_rx) = mpsc::sync_channel::<PreparedStripeChunk>(stream_count * 2);
+    let (stage2_tx, stage2_rx) =
+        mpsc::sync_channel::<PreparedStripeChunk>((stream_count * 2).clamp(8, 128));
 
     let cancel_s1 = Arc::clone(cancel);
     let src_owned = src_path.to_path_buf();

@@ -2094,7 +2094,6 @@ mod tests {
         let a_recv_dir = dir_a.join("recv");
         let a_done_ev = Arc::clone(&a_done);
         let a_clip_ev = Arc::clone(&a_clip_got);
-        let cancel_a_ev = Arc::clone(&cancel_a);
         let cancel_a_run = Arc::clone(&cancel_a);
 
         let t_a = std::thread::spawn(move || {
@@ -2129,7 +2128,6 @@ mod tests {
                         }
                         if out_d.load(Ordering::SeqCst) && in_d.load(Ordering::SeqCst) {
                             a_done_ev.store(true, Ordering::SeqCst);
-                            cancel_a_ev.store(true, Ordering::SeqCst);
                         }
                     }
                     DuplexEvent::ClipboardReceived { payload } => {
@@ -2143,7 +2141,6 @@ mod tests {
         let b_recv_dir = dir_b.join("recv");
         let b_done_ev = Arc::clone(&b_done);
         let b_clip_ev = Arc::clone(&b_clip_got);
-        let cancel_b_ev = Arc::clone(&cancel_b);
         let cancel_b_run = Arc::clone(&cancel_b);
         let t_b = std::thread::spawn(move || {
             let stream = TcpStream::connect(addr).unwrap();
@@ -2177,7 +2174,6 @@ mod tests {
                         }
                         if out_d.load(Ordering::SeqCst) && in_d.load(Ordering::SeqCst) {
                             b_done_ev.store(true, Ordering::SeqCst);
-                            cancel_b_ev.store(true, Ordering::SeqCst);
                         }
                     }
                     DuplexEvent::ClipboardReceived { payload } => {
@@ -2205,6 +2201,23 @@ mod tests {
         clip_b_tx
             .send(ClipboardPayload::Text("clip-from-B".to_string()))
             .unwrap();
+
+        // Wait until BOTH peers finish sending, receiving, and exchanging clipboards before
+        // shutting down the shared socket — otherwise the faster peer's Shutdown::Both can
+        // abort the slower peer before it processes the final ACK/clipboard frame.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if a_done.load(Ordering::SeqCst)
+                && b_done.load(Ordering::SeqCst)
+                && !a_clip_got.lock().unwrap().is_empty()
+                && !b_clip_got.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel_a.store(true, Ordering::SeqCst);
+        cancel_b.store(true, Ordering::SeqCst);
 
         let _ = t_a.join().unwrap();
         let _ = t_b.join().unwrap();
@@ -2265,8 +2278,10 @@ mod tests {
         let b_recv = dir_b.join("recv");
         let ca = Arc::clone(&cancel_a);
         let cb = Arc::clone(&cancel_b);
-        let ca_ev = Arc::clone(&cancel_a);
-        let cb_ev = Arc::clone(&cancel_b);
+        let a_done = Arc::new(AtomicBool::new(false));
+        let b_done = Arc::new(AtomicBool::new(false));
+        let a_done_ev = Arc::clone(&a_done);
+        let b_done_ev = Arc::clone(&b_done);
 
         let ta = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -2296,7 +2311,7 @@ mod tests {
                             id2.store(true, Ordering::SeqCst);
                         }
                         if od2.load(Ordering::SeqCst) && id2.load(Ordering::SeqCst) {
-                            ca_ev.store(true, Ordering::SeqCst);
+                            a_done_ev.store(true, Ordering::SeqCst);
                         }
                     }
                 }),
@@ -2331,7 +2346,7 @@ mod tests {
                             id2.store(true, Ordering::SeqCst);
                         }
                         if od2.load(Ordering::SeqCst) && id2.load(Ordering::SeqCst) {
-                            cb_ev.store(true, Ordering::SeqCst);
+                            b_done_ev.store(true, Ordering::SeqCst);
                         }
                     }
                 }),
@@ -2345,8 +2360,21 @@ mod tests {
             .send(vec![dir_b.join("src").join("lan_b.dat")])
             .unwrap();
 
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if a_done.load(Ordering::SeqCst) && b_done.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel_a.store(true, Ordering::SeqCst);
+        cancel_b.store(true, Ordering::SeqCst);
+
         let _ = ta.join().unwrap();
         let _ = tb.join().unwrap();
+
+        assert!(a_done.load(Ordering::SeqCst));
+        assert!(b_done.load(Ordering::SeqCst));
 
         assert_eq!(std::fs::read(dir_b.join("recv").join("lan_a.dat")).unwrap(), payload_a);
         assert_eq!(std::fs::read(dir_a.join("recv").join("lan_b.dat")).unwrap(), payload_b);

@@ -570,7 +570,9 @@ pub fn draw_puppet_on_target(
 
     // 2. Character portrait placement: anchored to right-center, full height with slight overscan
     //    so shoulders stay grounded at the bottom edge and the face remains clear beside left UI.
-    let body_bmp = set.layers[2].as_ref().unwrap();
+    let Some(body_bmp) = set.layers[2].as_ref() else {
+        return false;
+    };
     let psz = unsafe { body_bmp.GetSize() };
     let aspect = if psz.height > 1.0 {
         psz.width / psz.height

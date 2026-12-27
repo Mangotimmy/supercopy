@@ -566,6 +566,33 @@ pub fn parse_mount_reply(body: &[u8]) -> Result<MountResult, String> {
     Ok(MountResult { root, auth_flavors })
 }
 
+/// Parses a `MOUNTPROC3_EXPORT` (RFC 1813 §5.2.5) linked list reply into export directory paths.
+pub fn parse_export_reply(body: &[u8]) -> Result<Vec<String>, String> {
+    let mut reader = Reader::new(body);
+    let mut exports = Vec::new();
+    for _ in 0..256 {
+        let value_follows = reader.u32()?;
+        if value_follows == 0 {
+            break;
+        }
+        let dir = reader.string()?;
+        // Skip the `groups` linked list for this export node.
+        for _ in 0..256 {
+            let group_follows = reader.u32()?;
+            if group_follows == 0 {
+                break;
+            }
+            let _group = reader.string()?;
+        }
+        if !dir.is_empty() {
+            exports.push(dir);
+        }
+    }
+    exports.sort();
+    exports.dedup();
+    Ok(exports)
+}
+
 /// Parses a `GETATTR` reply.
 pub fn parse_getattr_reply(body: &[u8]) -> Result<NfsAttrs, String> {
     let mut reader = Reader::new(body);

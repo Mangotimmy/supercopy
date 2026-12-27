@@ -366,7 +366,7 @@ fn bind_reusable_multicast(port: u16) -> Result<UdpSocket, String> {
             let _ = windows::Win32::Networking::WinSock::closesocket(raw);
             return Err(format!("LocalSend UDP bind :{port} failed ({rc})"));
         }
-        let sock = UdpSocket::from_raw_socket(raw.0 as u64);
+        let sock = UdpSocket::from_raw_socket(raw.0 as std::os::windows::io::RawSocket);
         let interfaces = enumerate_ipv4_interfaces_with_mode(true);
         if interfaces.is_empty() {
             let _ = sock.join_multicast_v4(&LOCALSEND_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);

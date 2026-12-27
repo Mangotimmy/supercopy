@@ -464,6 +464,16 @@ pub fn run_console_viewer(pipe_name: &str) -> u8 {
     0
 }
 
+/// Returns up to the newest `limit` buffered console log lines for crash/diagnostic snapshots.
+pub fn recent_lines(limit: usize) -> Vec<String> {
+    let all = get_recent_events();
+    if all.len() <= limit {
+        all
+    } else {
+        all[all.len() - limit..].to_vec()
+    }
+}
+
 fn write_to_own_console(msg: &str) {
     unsafe {
         if let Ok(h_out) = GetStdHandle(STD_OUTPUT_HANDLE) {

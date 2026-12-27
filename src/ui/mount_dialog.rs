@@ -976,6 +976,28 @@ unsafe fn handle_mount_dlg_msg(
                 };
                 let save_site = state.save_checked;
 
+                let corr = crate::core::remote::mount_path::autocorrect_mount_input(
+                    proto,
+                    &path,
+                    &host,
+                );
+                let path = if corr.corrected_path.is_empty() {
+                    path
+                } else {
+                    corr.corrected_path
+                };
+                let host = if host.is_empty() {
+                    corr.detected_host.unwrap_or_default()
+                } else {
+                    host
+                };
+                let user = if user.is_empty() {
+                    corr.detected_user.unwrap_or_default()
+                } else {
+                    user
+                };
+                let port = corr.detected_port.unwrap_or(port);
+
                 if proto == "unc" {
                     if !path.starts_with("\\\\") {
                         let _ = crate::ui::fluent_dialog::show_message_themed(
@@ -996,7 +1018,8 @@ unsafe fn handle_mount_dlg_msg(
                     return LRESULT(0);
                 }
 
-                let encrypted_password = if pass.is_empty() || !vis.show_credentials {
+                let keep_creds = vis.show_credentials || (proto == "unc" && !user.is_empty());
+                let encrypted_password = if pass.is_empty() || !keep_creds {
                     String::new()
                 } else {
                     encrypt_password(&pass).unwrap_or_default()
@@ -1014,7 +1037,7 @@ unsafe fn handle_mount_dlg_msg(
                     protocol: proto.to_string(),
                     host,
                     port,
-                    user: if vis.show_credentials {
+                    user: if keep_creds {
                         user
                     } else {
                         String::new()

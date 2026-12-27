@@ -375,8 +375,10 @@ pub fn encode_secure_message_header_and_body(iv: &[u8; 16], ciphertext: &[u8]) -
     let mut header = Vec::with_capacity(48);
     put_varint(1, 1, &mut header); // signature_scheme = HMAC_SHA256 (1)
     put_varint(2, 2, &mut header); // encryption_scheme = AES_256_CBC (2)
-    put_bytes(4, iv, &mut header);
-    put_bytes(5, &meta, &mut header);
+    // Official securemessage.proto Header: field 3 = verification_key_id,
+    // field 4 = decryption_key_id, field 5 = iv (16 bytes), field 6 = public_metadata.
+    put_bytes(5, iv, &mut header);
+    put_bytes(6, &meta, &mut header);
 
     let mut hab = Vec::with_capacity(header.len() + ciphertext.len() + 16);
     put_bytes(1, &header, &mut hab);
@@ -423,7 +425,7 @@ pub fn decode_header_and_body(hab: &[u8]) -> Result<([u8; 16], Vec<u8>), String>
     let mut hr = WireReader::new(h);
     let mut iv_vec = Vec::new();
     while let Some((f, v)) = hr.next_field()? {
-        if let (4, WireValue::Bytes(b)) = (f, v) {
+        if let (5, WireValue::Bytes(b)) = (f, v) {
             iv_vec = b.to_vec();
         }
     }
@@ -746,7 +748,9 @@ pub enum DecodedSharingFrame {
     Response {
         status: u64,
     },
-    PairedKeyEncryption,
+    PairedKeyEncryption {
+        qr_handshake_data: Option<Vec<u8>>,
+    },
     PairedKeyResult {
         status: u64,
     },
@@ -767,9 +771,27 @@ fn wrap_sharing_v1(frame_type: u64, field: u32, inner: &[u8]) -> Vec<u8> {
 }
 
 pub fn encode_sharing_paired_key_encryption(signed_data: &[u8], secret_id_hash: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(signed_data.len() + secret_id_hash.len() + 8);
+    encode_sharing_paired_key_encryption_with_qr(signed_data, secret_id_hash, None)
+}
+
+pub fn encode_sharing_paired_key_encryption_with_qr(
+    signed_data: &[u8],
+    secret_id_hash: &[u8],
+    qr_handshake_data: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(
+        signed_data.len()
+            + secret_id_hash.len()
+            + qr_handshake_data.map_or(0, |q| q.len())
+            + 16,
+    );
     put_bytes(1, signed_data, &mut body);
     put_bytes(2, secret_id_hash, &mut body);
+    if let Some(qr_sig) = qr_handshake_data {
+        if !qr_sig.is_empty() {
+            put_bytes(4, qr_sig, &mut body);
+        }
+    }
     wrap_sharing_v1(SHARING_V1_PAIRED_KEY_ENCRYPTION, 4, &body)
 }
 
@@ -817,12 +839,14 @@ pub fn decode_sharing_frame(raw: &[u8]) -> Result<DecodedSharingFrame, String> {
     let mut ftype = 0u64;
     let mut intro_raw: Option<&[u8]> = None;
     let mut resp_raw: Option<&[u8]> = None;
+    let mut pke_raw: Option<&[u8]> = None;
     let mut pk_res_raw: Option<&[u8]> = None;
     while let Some((f, v)) = vr.next_field()? {
         match (f, v) {
             (1, WireValue::Varint(t)) => ftype = t,
             (2, WireValue::Bytes(b)) => intro_raw = Some(b),
             (3, WireValue::Bytes(b)) => resp_raw = Some(b),
+            (4, WireValue::Bytes(b)) => pke_raw = Some(b),
             (5, WireValue::Bytes(b)) => pk_res_raw = Some(b),
             _ => {}
         }
@@ -901,7 +925,20 @@ pub fn decode_sharing_frame(raw: &[u8]) -> Result<DecodedSharingFrame, String> {
             }
             Ok(DecodedSharingFrame::Response { status })
         }
-        SHARING_V1_PAIRED_KEY_ENCRYPTION => Ok(DecodedSharingFrame::PairedKeyEncryption),
+        SHARING_V1_PAIRED_KEY_ENCRYPTION => {
+            let mut qr_handshake_data = None;
+            if let Some(pke) = pke_raw {
+                let mut pr = WireReader::new(pke);
+                while let Some((f, v)) = pr.next_field()? {
+                    if let (4, WireValue::Bytes(b)) = (f, v) {
+                        if !b.is_empty() {
+                            qr_handshake_data = Some(b.to_vec());
+                        }
+                    }
+                }
+            }
+            Ok(DecodedSharingFrame::PairedKeyEncryption { qr_handshake_data })
+        }
         SHARING_V1_PAIRED_KEY_RESULT => {
             let mut status = 0u64;
             if let Some(pk) = pk_res_raw {

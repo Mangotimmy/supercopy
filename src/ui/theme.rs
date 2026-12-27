@@ -537,6 +537,212 @@ pub fn to_d2d1(color: Color) -> D2D1_COLOR_F {
 // Built-in Color Theme Presets & WCAG 2.1 AA Accessible Contrast Engine
 // ---------------------------------------------------------------------------------------------
 
+/// Year-round selectable holiday themes with Nano Banana 3D art packs, palettes, and animations.
+/// Discriminant / `pack_index()` order matches `assets/seasonal_decor.scpak` (`0..=5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeasonalTheme {
+    /// January & February — lacquer crimson/imperial gold palette with swaying lanterns and gold sparks.
+    ChineseNewYear,
+    /// March & April — pastel spring lavender/mint palette with floating Easter eggs and blossom petals.
+    Easter,
+    /// Spring (March–May) — cherry blossom rose/blush palette with fluttering sakura petals.
+    Sakura,
+    /// September & October — midnight indigo & harvest moon gold palette with sky lanterns and jade rabbits.
+    MidAutumn,
+    /// October — mystic obsidian & pumpkin ember/violet palette with cute ghosts, bats, and pumpkins.
+    Halloween,
+    /// December — festive pine/crimson palette with drifting snowflakes and twinkling lights.
+    Christmas,
+}
+
+impl SeasonalTheme {
+    /// Canonical index in `assets/seasonal_decor.scpak` (`0..=5`).
+    pub const fn pack_index(self) -> usize {
+        match self {
+            Self::ChineseNewYear => 0,
+            Self::Easter => 1,
+            Self::Sakura => 2,
+            Self::MidAutumn => 3,
+            Self::Halloween => 4,
+            Self::Christmas => 5,
+        }
+    }
+
+    /// Canonical persisted preset id in `Settings::color_theme_preset`.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ChineseNewYear => "cny",
+            Self::Easter => "easter",
+            Self::Sakura => "sakura",
+            Self::MidAutumn => "mid_autumn",
+            Self::Halloween => "halloween",
+            Self::Christmas => "christmas",
+        }
+    }
+
+    /// Translation key for the localized display name.
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::ChineseNewYear => "settings.style.theme_cny",
+            Self::Easter => "settings.style.theme_easter",
+            Self::Sakura => "settings.style.theme_sakura",
+            Self::MidAutumn => "settings.style.theme_mid_autumn",
+            Self::Halloween => "settings.style.theme_halloween",
+            Self::Christmas => "settings.style.theme_christmas",
+        }
+    }
+
+    /// Accent shimmer colors `(primary, secondary)` for branded title highlights and glow accents.
+    pub const fn accent_shimmer_colors(self) -> (u32, u32) {
+        match self {
+            Self::ChineseNewYear => (0xF5C542, 0xE63946),
+            Self::Easter => (0xC8A2FF, 0x7CE6C3),
+            Self::Sakura => (0xFF9EB5, 0xFFD1DC),
+            Self::MidAutumn => (0xF6C453, 0x8BA6FF),
+            Self::Halloween => (0xFF8C32, 0xB378FF),
+            Self::Christmas => (0xFF5A5F, 0x62D99B),
+        }
+    }
+
+    /// Parses a preset id into a `SeasonalTheme` if it is a holiday preset.
+    pub fn from_preset(preset: &str) -> Option<Self> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "christmas" => Some(Self::Christmas),
+            "cny" => Some(Self::ChineseNewYear),
+            "easter" => Some(Self::Easter),
+            "sakura" => Some(Self::Sakura),
+            "mid_autumn" => Some(Self::MidAutumn),
+            "halloween" => Some(Self::Halloween),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this holiday theme is currently in its traditional calendar season
+    /// (used for the `"In Season"` badge and `"auto_seasonal"` resolution — users can still select
+    /// any of the 6 holiday themes year-round!).
+    pub const fn is_in_season(self, month: u16) -> bool {
+        match self {
+            Self::ChineseNewYear => month == 1 || month == 2,
+            Self::Easter => month == 3 || month == 4,
+            Self::Sakura => month == 3 || month == 4 || month == 5,
+            Self::MidAutumn => month == 9 || month == 10,
+            Self::Halloween => month == 10,
+            Self::Christmas => month == 12,
+        }
+    }
+
+    /// Alias kept for callers checking whether a holiday is in season for `month`.
+    pub const fn is_active_in_month(self, month: u16) -> bool {
+        self.is_in_season(month)
+    }
+
+    /// All 6 holiday themes in canonical pack order.
+    pub const ALL: [SeasonalTheme; 6] = [
+        Self::ChineseNewYear,
+        Self::Easter,
+        Self::Sakura,
+        Self::MidAutumn,
+        Self::Halloween,
+        Self::Christmas,
+    ];
+}
+
+/// Returns the current local 1-based month (`1..=12`), honoring `SUPERCOPY_SEASONAL_MONTH` if set to `1..=12`.
+pub fn current_local_month() -> u16 {
+    if let Ok(val) = std::env::var("SUPERCOPY_SEASONAL_MONTH") {
+        if let Ok(m) = val.trim().parse::<u16>() {
+            if (1..=12).contains(&m) {
+                return m;
+            }
+        }
+    }
+    // SAFETY: `GetLocalTime` is a pure Win32 wall-clock query with no preconditions.
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    st.wMonth.clamp(1, 12)
+}
+
+/// Returns the primary holiday theme recommended for `"auto_seasonal"` in `month` (if any).
+pub fn auto_seasonal_for_month(month: u16) -> Option<SeasonalTheme> {
+    match month {
+        1 | 2 => Some(SeasonalTheme::ChineseNewYear),
+        3 => Some(SeasonalTheme::Sakura),
+        4 => Some(SeasonalTheme::Easter),
+        5 => Some(SeasonalTheme::Sakura),
+        9 => Some(SeasonalTheme::MidAutumn),
+        10 => Some(SeasonalTheme::Halloween),
+        12 => Some(SeasonalTheme::Christmas),
+        _ => None,
+    }
+}
+
+/// Returns all holiday themes whose traditional season includes `month`.
+pub fn seasonal_themes_for_month(month: u16) -> Vec<SeasonalTheme> {
+    SeasonalTheme::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_in_season(month))
+        .collect()
+}
+
+/// Returns all 6 holiday themes (all selectable year-round).
+pub fn all_seasonal_themes() -> &'static [SeasonalTheme] {
+    &SeasonalTheme::ALL
+}
+
+/// Returns the holiday themes visible to the user in pickers:
+/// - Default (`easter_egg_unlocked == false`): ONLY the currently in-season holiday surprise(s).
+/// - Unlocked (`easter_egg_unlocked == true`): all 6 holiday themes for previewing/mix-and-match.
+pub fn visible_seasonal_themes(month: u16, easter_egg_unlocked: bool) -> Vec<SeasonalTheme> {
+    if easter_egg_unlocked {
+        SeasonalTheme::ALL.to_vec()
+    } else {
+        seasonal_themes_for_month(month)
+    }
+}
+
+/// Returns all holiday themes currently in season.
+pub fn current_seasonal_themes() -> Vec<SeasonalTheme> {
+    seasonal_themes_for_month(current_local_month())
+}
+
+/// Resolves the active `SeasonalTheme` for `preset` in `month`.
+/// All 6 holiday presets work year-round; `"auto_seasonal"` maps to `auto_seasonal_for_month(month)`.
+pub fn active_seasonal_theme_for_month(preset: &str, month: u16) -> Option<SeasonalTheme> {
+    if preset.trim().eq_ignore_ascii_case("auto_seasonal") {
+        return auto_seasonal_for_month(month);
+    }
+    SeasonalTheme::from_preset(preset)
+}
+
+/// Resolves the active `SeasonalTheme` for `preset` right now (year-round for explicit holiday presets).
+pub fn active_seasonal_theme(preset: &str) -> Option<SeasonalTheme> {
+    active_seasonal_theme_for_month(preset, current_local_month())
+}
+
+/// Resolves the title bar accessory (`hat` + `charm`) theme from `title_accessory_mode` and the
+/// active `color_theme_preset`. Supports mix-and-match on ANY theme (e.g. Santa Hat on Dracula!).
+pub fn resolve_title_accessory_theme(
+    title_accessory_mode: &str,
+    color_theme_preset: &str,
+) -> Option<SeasonalTheme> {
+    match title_accessory_mode.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => None,
+        "" | "auto" => active_seasonal_theme(color_theme_preset),
+        other => SeasonalTheme::from_preset(other),
+    }
+}
+
+/// Resolves `preset` for the given `month`: `"auto_seasonal"` expands to the current month's
+/// holiday theme (or `"default"` off-season), while explicit holiday presets always stay active.
+pub fn effective_color_theme_preset<'a>(preset: &'a str, month: u16) -> &'a str {
+    if preset.trim().eq_ignore_ascii_case("auto_seasonal") {
+        return auto_seasonal_for_month(month)
+            .map(|t| t.id())
+            .unwrap_or("default");
+    }
+    preset
+}
+
 /// Concrete 0xRRGGBB colors for one built-in theme preset (shared by `renderer.rs` and `settings_view.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePresetColors {
@@ -629,6 +835,102 @@ pub fn preset_theme_colors(preset: &str, dark: bool) -> ThemePresetColors {
             sidebar: 0x050507,
             border: 0x27272A,
             accent: 0x0EA5E9,
+        },
+        "christmas" if dark => ThemePresetColors {
+            canvas: 0x0E1A16,
+            surface: 0x162621,
+            surface_raised: 0x1E332C,
+            sidebar: 0x0A1310,
+            border: 0x2B463C,
+            accent: 0xD9383A,
+        },
+        "christmas" => ThemePresetColors {
+            canvas: 0xF4F8F5,
+            surface: 0xFFFFFF,
+            surface_raised: 0xF8FBF9,
+            sidebar: 0xE7F1EB,
+            border: 0xC9DDD2,
+            accent: 0xC42B2E,
+        },
+        "cny" if dark => ThemePresetColors {
+            canvas: 0x1B0D0F,
+            surface: 0x291417,
+            surface_raised: 0x361B1F,
+            sidebar: 0x14090B,
+            border: 0x4D262B,
+            accent: 0xE8B931,
+        },
+        "cny" => ThemePresetColors {
+            canvas: 0xFCF6EE,
+            surface: 0xFFFDF9,
+            surface_raised: 0xFFF8EC,
+            sidebar: 0xF5E7DC,
+            border: 0xE6CEBE,
+            accent: 0xC81D25,
+        },
+        "easter" if dark => ThemePresetColors {
+            canvas: 0x191726,
+            surface: 0x232036,
+            surface_raised: 0x2E2A45,
+            sidebar: 0x14121F,
+            border: 0x3E3859,
+            accent: 0xD88CE8,
+        },
+        "easter" => ThemePresetColors {
+            canvas: 0xF7F5FC,
+            surface: 0xFFFFFF,
+            surface_raised: 0xFAF8FF,
+            sidebar: 0xEFEAF8,
+            border: 0xDBD2EF,
+            accent: 0x8E5CD9,
+        },
+        "sakura" if dark => ThemePresetColors {
+            canvas: 0x1D141B,
+            surface: 0x2B1E28,
+            surface_raised: 0x362632,
+            sidebar: 0x160F15,
+            border: 0x4E3647,
+            accent: 0xFF8FB1,
+        },
+        "sakura" => ThemePresetColors {
+            canvas: 0xFFF5F8,
+            surface: 0xFFFFFF,
+            surface_raised: 0xFFF9FB,
+            sidebar: 0xF9E8EE,
+            border: 0xECCAD7,
+            accent: 0xD64B7B,
+        },
+        "mid_autumn" if dark => ThemePresetColors {
+            canvas: 0x111728,
+            surface: 0x1A2238,
+            surface_raised: 0x222D48,
+            sidebar: 0x0C111E,
+            border: 0x344366,
+            accent: 0xF4C152,
+        },
+        "mid_autumn" => ThemePresetColors {
+            canvas: 0xF5F6FA,
+            surface: 0xFFFFFF,
+            surface_raised: 0xFAF9F2,
+            sidebar: 0xE8ECF6,
+            border: 0xCBD3E6,
+            accent: 0xB87A14,
+        },
+        "halloween" if dark => ThemePresetColors {
+            canvas: 0x17121E,
+            surface: 0x231B2E,
+            surface_raised: 0x2E243C,
+            sidebar: 0x110D16,
+            border: 0x45355B,
+            accent: 0xFF852B,
+        },
+        "halloween" => ThemePresetColors {
+            canvas: 0xFAF5F0,
+            surface: 0xFFFFFF,
+            surface_raised: 0xFFF8F2,
+            sidebar: 0xF2E7DF,
+            border: 0xDFCCBF,
+            accent: 0xCC5500,
         },
         "solarized" => ThemePresetColors {
             canvas: 0x002B36,
@@ -2042,5 +2344,61 @@ mod tests {
             crate::ui::i18n::Language::TraditionalChineseTw
         )
         .is_empty());
+    }
+
+    #[test]
+    fn seasonal_themes_are_year_round_and_in_season_badges_match_calendar() {
+        assert_eq!(seasonal_themes_for_month(1), vec![SeasonalTheme::ChineseNewYear]);
+        assert_eq!(seasonal_themes_for_month(2), vec![SeasonalTheme::ChineseNewYear]);
+        assert_eq!(
+            seasonal_themes_for_month(3),
+            vec![SeasonalTheme::Easter, SeasonalTheme::Sakura]
+        );
+        assert_eq!(
+            seasonal_themes_for_month(4),
+            vec![SeasonalTheme::Easter, SeasonalTheme::Sakura]
+        );
+        assert_eq!(seasonal_themes_for_month(5), vec![SeasonalTheme::Sakura]);
+        for m in 6..=8 {
+            assert!(seasonal_themes_for_month(m).is_empty(), "month {m} has no holiday badge");
+        }
+        assert_eq!(seasonal_themes_for_month(9), vec![SeasonalTheme::MidAutumn]);
+        assert_eq!(
+            seasonal_themes_for_month(10),
+            vec![SeasonalTheme::MidAutumn, SeasonalTheme::Halloween]
+        );
+        assert!(seasonal_themes_for_month(11).is_empty());
+        assert_eq!(seasonal_themes_for_month(12), vec![SeasonalTheme::Christmas]);
+
+        // Year-round explicit selection works in any month
+        for id in ["christmas", "cny", "easter", "sakura", "mid_autumn", "halloween"] {
+            assert_eq!(effective_color_theme_preset(id, 6), id);
+            assert!(active_seasonal_theme_for_month(id, 6).is_some());
+            let dark = preset_theme_colors(id, true);
+            let light = preset_theme_colors(id, false);
+            assert_ne!(dark.canvas, light.canvas, "{id} dark/light canvas should differ");
+        }
+        // Auto-seasonal resolves dynamically by calendar month
+        assert_eq!(effective_color_theme_preset("auto_seasonal", 12), "christmas");
+        assert_eq!(effective_color_theme_preset("auto_seasonal", 1), "cny");
+        assert_eq!(effective_color_theme_preset("auto_seasonal", 10), "halloween");
+        assert_eq!(effective_color_theme_preset("auto_seasonal", 7), "default");
+        assert_eq!(effective_color_theme_preset("dracula", 6), "dracula");
+
+        // Easter Egg surprise mode hides out-of-season holidays until unlocked
+        assert_eq!(visible_seasonal_themes(12, false), vec![SeasonalTheme::Christmas]);
+        assert!(visible_seasonal_themes(7, false).is_empty());
+        assert_eq!(visible_seasonal_themes(7, true).len(), 6);
+
+        // Mix-and-match title hat works on non-seasonal themes
+        assert_eq!(
+            resolve_title_accessory_theme("christmas", "dracula"),
+            Some(SeasonalTheme::Christmas)
+        );
+        assert_eq!(resolve_title_accessory_theme("none", "christmas"), None);
+        assert_eq!(
+            resolve_title_accessory_theme("auto", "sakura"),
+            Some(SeasonalTheme::Sakura)
+        );
     }
 }

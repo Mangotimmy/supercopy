@@ -15,8 +15,10 @@ pub mod ukey2;
 
 pub use ble::QuickShareBleWake;
 pub use mdns::{QuickShareDeviceType, QuickSharePeer};
+pub use proto::guess_mime_type as guess_mime_type_compat;
 pub use transfer::{
-    safe_unique_dest_path, sanitize_incoming_filename, send_files_to_quick_share_peer,
-    QuickShareApprovalFn, QuickShareEvent, QuickShareEventFn, QuickShareIncomingOffer,
-    QuickShareServer,
+    bind_quick_share_listener, safe_unique_dest_path, sanitize_incoming_filename,
+    send_files_to_quick_share_peer, QuickShareApprovalFn, QuickShareEvent, QuickShareEventFn,
+    QuickShareIncomingOffer, QuickShareQrSession, QuickShareServer, QUICK_SHARE_PORT_MAX,
+    QUICK_SHARE_PORT_MIN,
 };

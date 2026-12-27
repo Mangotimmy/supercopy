@@ -594,7 +594,7 @@ fn lan_candidate_interfaces(
     interfaces
 }
 
-fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
+pub fn lan_candidate_addresses(filter_virtual: bool) -> Vec<Ipv4Addr> {
     Self::lan_candidate_interfaces(filter_virtual)
         .into_iter()
         .map(|iface| iface.ip)
@@ -1439,7 +1439,10 @@ fn handle_incoming_tcp_stream(
 
             let accept = ManifestAccept {
                 session_token: offer.session_token.clone(),
-                worker_streams: (cfg.parallel_streams.clamp(1, 16)) as u8,
+                worker_streams: (cfg
+                    .parallel_streams
+                    .clamp(1, crate::net_transfer::udp_transport::MAX_PARALLEL_STREAMS))
+                    as u8,
                 resume_offsets,
             };
             let acc_bytes = accept.to_json().into_bytes();
@@ -1449,7 +1452,9 @@ fn handle_incoming_tcp_stream(
                 return;
             }
 
-            let incoming_mode = if offer.transport_mode.eq_ignore_ascii_case("udp") {
+            let incoming_mode = if offer.transport_mode.eq_ignore_ascii_case("hybrid") {
+                "hybrid"
+            } else if offer.transport_mode.eq_ignore_ascii_case("udp") {
                 "udp"
             } else {
                 "tcp"
@@ -2473,7 +2478,9 @@ fn run_outgoing_transfer(
     }
 
     // Peer accepted (manually or via Trusted auto-accept): report actual transport mode & replace banner.
-    let initial_mode = if cfg.transport_mode.eq_ignore_ascii_case("udp") {
+    let initial_mode = if cfg.is_hybrid() {
+        "hybrid"
+    } else if cfg.transport_mode.eq_ignore_ascii_case("udp") {
         "udp"
     } else {
         "tcp"
@@ -2520,8 +2527,9 @@ fn run_outgoing_transfer(
         },
     );
 
-    let desired_workers = (cfg.parallel_streams.clamp(1, 16) as usize)
-        .min(accept.worker_streams.clamp(1, 16) as usize);
+    let max_streams = crate::net_transfer::udp_transport::MAX_PARALLEL_STREAMS;
+    let desired_workers = (cfg.parallel_streams.clamp(1, max_streams) as usize)
+        .min((accept.worker_streams as u32).clamp(1, max_streams) as usize);
     let worker_count = desired_workers.min(files_with_paths.len().max(1));
     let queue = Arc::new(Mutex::new(files_with_paths));
     let resume_arc = Arc::new(resume_map);
@@ -2530,7 +2538,7 @@ fn run_outgoing_transfer(
     let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
+    for worker_idx in 0..worker_count {
         let q = Arc::clone(&queue);
         let rmap = Arc::clone(&resume_arc);
         let bsent = Arc::clone(&bytes_sent);
@@ -2542,6 +2550,7 @@ fn run_outgoing_transfer(
 
         handles.push(thread::spawn(move || {
             let mut stream_opt: Option<TcpStream> = None;
+            let mut lane_prefers_udp = cfg_w.prefers_udp_for_worker(worker_idx);
             loop {
                 if stop_w.load(Ordering::Relaxed) {
                     break;
@@ -2594,6 +2603,7 @@ fn run_outgoing_transfer(
                         total_bytes,
                         transfer_id,
                         &cfg_w,
+                        &mut lane_prefers_udp,
                         &bsent,
                         started_at,
                         &tx_w,
@@ -2691,6 +2701,7 @@ fn send_single_file_over_stream(
     total_bytes: u64,
     transfer_id: u64,
     cfg: &LanTransferConfig,
+    lane_prefers_udp: &mut bool,
     bytes_sent: &AtomicU64,
     started_at: Instant,
     tx: &mpsc::Sender<LanEvent>,
@@ -2721,9 +2732,9 @@ fn send_single_file_over_stream(
 
     let mut remaining = entry.size.saturating_sub(start_offset);
 
-    // Attempt RUDP high-speed transport if preferred (`"udp"` or `"auto"`) and remaining > 0
+    // Attempt RUDP high-speed transport if this worker lane prefers UDP and remaining > 0
     let mut sent_via_udp = false;
-    if cfg.prefers_udp() && remaining > 0 {
+    if *lane_prefers_udp && remaining > 0 {
         let udp_offer = PacketHeader::new(MsgType::UdpStreamOffer, entry.file_id, 0);
         if udp_offer.write_to(stream).is_ok() && stream.flush().is_ok() {
             if let Ok(port_hdr) = PacketHeader::read_from(stream) {
@@ -2818,18 +2829,25 @@ fn send_single_file_over_stream(
             }
         }
 
-        if !sent_via_udp && !cfg.udp_fallback_tcp && cfg.transport_mode == "udp" {
+        if !sent_via_udp && !cfg.is_hybrid() && !cfg.udp_fallback_tcp && cfg.transport_mode == "udp"
+        {
             return Err("UDP (RUDP) 通道無法連通，且已停用自動降級回 TCP".to_string());
         }
         if !sent_via_udp {
-            send_ui_event(
-                tx,
-                notify_hwnd_raw,
-                notify_msg,
-                LanEvent::SessionModeActive {
-                    mode: "tcp".to_string(),
-                },
-            );
+            // In Hybrid mode, if a UDP lane is blocked by firewall, seamlessly promote this lane
+            // to TCP for subsequent work-stealing items so all N connections stay at full speed.
+            if cfg.is_hybrid() {
+                *lane_prefers_udp = false;
+            } else {
+                send_ui_event(
+                    tx,
+                    notify_hwnd_raw,
+                    notify_msg,
+                    LanEvent::SessionModeActive {
+                        mode: "tcp".to_string(),
+                    },
+                );
+            }
         }
     }
 

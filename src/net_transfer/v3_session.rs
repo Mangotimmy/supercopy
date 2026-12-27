@@ -1027,7 +1027,8 @@ fn serve_v3_encrypted_peer_inner(
             };
             if negotiated_extra > 0 {
                 let mut collected: Vec<AcceptedDataStream> = Vec::with_capacity(negotiated_extra);
-                let deadline = Instant::now() + Duration::from_secs(3);
+                let accept_timeout_secs = if negotiated_extra > 16 { 5 } else { 3 };
+                let deadline = Instant::now() + Duration::from_secs(accept_timeout_secs);
                 while collected.len() < negotiated_extra {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {

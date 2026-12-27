@@ -417,20 +417,125 @@ pub fn extract_unc_share_root(unc_path: &str) -> Option<String> {
     Some(format!("\\\\{server}\\{share}"))
 }
 
-/// Authenticates an SMB/UNC share using explicit credentials via `mpr.dll!WNetAddConnection2W`.
+/// Extracts the server name (`server`) from a UNC path like `\\server\share\sub`.
+pub fn extract_unc_server(unc_path: &str) -> Option<String> {
+    let trimmed = unc_path.trim().trim_end_matches('\\');
+    let rest = trimmed.strip_prefix("\\\\")?;
+    let server = rest.split('\\').find(|p| !p.is_empty())?;
+    Some(server.to_string())
+}
+
+/// Explicit authentication mode for Windows SMB/UNC shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmbAuthMode<'a> {
+    /// Use the current Windows logon session credentials (`lpUsername = NULL, lpPassword = NULL`).
+    WindowsIntegrated,
+    /// Authenticate with explicit credentials (`username` required; empty `password` sends `L""`).
+    Custom { username: &'a str, password: &'a str },
+}
+
+/// Translates common Windows SMB/network error codes into clear diagnostic strings.
+pub fn format_smb_win32_error(rc: u32, is_custom_auth: bool) -> String {
+    match rc {
+        5 => {
+            if is_custom_auth {
+                "Access denied (Windows error 5): this account does not have permission to access the share.".to_string()
+            } else {
+                "Access denied (Windows error 5): current Windows login cannot access this share. Enable custom username/password login.".to_string()
+            }
+        }
+        53 | 1231 => format!(
+            "Network host unreachable (Windows error {rc}): check the server address and SMB port 445."
+        ),
+        67 => "Share not found (Windows error 67): check the shared folder name on the server."
+            .to_string(),
+        86 | 1326 | 2202 => format!(
+            "Wrong username or password (Windows error {rc}: logon failure)."
+        ),
+        1219 => "Windows already has an active connection to this server with different credentials (error 1219). Close other Explorer/app sessions to this server or clear SMB cache.".to_string(),
+        1272 => "Windows blocked unauthenticated guest SMB login (error 1272). Enable custom username/password login.".to_string(),
+        1327 => "Server rejected empty password or restricted account (Windows error 1327). Provide a valid password.".to_string(),
+        other => format!("Windows error code {other}"),
+    }
+}
+
+/// Cancels any existing Windows SMB session to the target share and its server `IPC$` share
+/// via `mpr.dll!WNetCancelConnection2W`. Returns `true` if at least one session was cancelled.
+pub fn disconnect_smb_target(unc_path: &str) -> bool {
+    type WNetCancelConnection2WFn =
+        unsafe extern "system" fn(lp_name: *const u16, dw_flags: u32, f_force: i32) -> u32;
+
+    let mut targets = Vec::new();
+    if let Some(root) = extract_unc_share_root(unc_path) {
+        targets.push(root);
+    }
+    if let Some(server) = extract_unc_server(unc_path) {
+        targets.push(format!(r"\\{server}\IPC$"));
+        targets.push(format!(r"\\{server}"));
+    }
+    if targets.is_empty() {
+        return false;
+    }
+
+    let mut cancelled_any = false;
+    unsafe {
+        let Ok(hmod) = windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("mpr.dll")) else {
+            return false;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            hmod,
+            windows::core::s!("WNetCancelConnection2W"),
+        ) else {
+            return false;
+        };
+        let wnet_cancel: WNetCancelConnection2WFn = std::mem::transmute(proc);
+        for target in targets {
+            let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+            let rc = wnet_cancel(wide.as_ptr(), 0, 1);
+            if rc == 0 {
+                cancelled_any = true;
+            }
+        }
+    }
+    cancelled_any
+}
+
+/// Authenticates and verifies live directory access on an SMB/UNC share.
 ///
-/// When `username` is empty, returns `Ok(())` immediately so Windows uses the current user's
-/// default session credentials.
-pub fn connect_smb_share(unc_path: &str, username: &str, password: &str) -> Result<(), String> {
-    let user = username.trim();
-    if user.is_empty() {
-        return Ok(());
+/// - Rejects empty username in [`SmbAuthMode::Custom`] immediately instead of silently succeeding.
+/// - Clears stale Windows SMB sessions (`force_reauth` or error `85`/`1219`) and retries so a wrong
+///   password never falsely succeeds against a cached Windows session and switching users avoids 1219.
+/// - Verifies directory readability via `std::fs::read_dir` and translates Win32 OS error codes.
+pub fn authenticate_and_verify_smb_share(
+    unc_path: &str,
+    mode: SmbAuthMode<'_>,
+    force_reauth: bool,
+) -> Result<(), String> {
+    let trimmed = unc_path.trim().trim_end_matches('\\');
+    if !trimmed.starts_with("\\\\") {
+        return Err("Invalid UNC path (must start with \\\\server\\share).".to_string());
     }
-    let remote = extract_unc_share_root(unc_path)
-        .unwrap_or_else(|| unc_path.trim().trim_end_matches('\\').to_string());
-    if !remote.starts_with("\\\\") {
-        return Err("Invalid UNC path".to_string());
-    }
+    let Some(remote) = extract_unc_share_root(trimmed) else {
+        return Err("UNC path must include both server and share name (e.g. \\\\server\\share).".to_string());
+    };
+
+    let (is_custom, user_w_opt, pass_w_opt) = match mode {
+        SmbAuthMode::WindowsIntegrated => (false, None, None),
+        SmbAuthMode::Custom { username, password } => {
+            let u = username.trim();
+            if u.is_empty() {
+                return Err(
+                    "Empty username: enter a username or uncheck custom login to use current Windows credentials."
+                        .to_string(),
+                );
+            }
+            let uw: Vec<u16> = u.encode_utf16().chain(std::iter::once(0)).collect();
+            // Always pass a valid NUL-terminated buffer (`L""` for blank password) so Win32 sends
+            // an explicit empty password instead of falling back to the current Windows password.
+            let pw: Vec<u16> = password.encode_utf16().chain(std::iter::once(0)).collect();
+            (true, Some(uw), Some(pw))
+        }
+    };
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -454,9 +559,17 @@ pub fn connect_smb_share(unc_path: &str, username: &str, password: &str) -> Resu
 
     const RESOURCETYPE_DISK: u32 = 1;
 
+    if force_reauth {
+        let _ = disconnect_smb_target(&remote);
+    }
+
     let mut remote_w: Vec<u16> = remote.encode_utf16().chain(std::iter::once(0)).collect();
-    let user_w: Vec<u16> = user.encode_utf16().chain(std::iter::once(0)).collect();
-    let pass_w: Vec<u16> = password.encode_utf16().chain(std::iter::once(0)).collect();
+    let user_ptr = user_w_opt
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+    let pass_ptr = pass_w_opt
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
 
     unsafe {
         let hmod = windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("mpr.dll"))
@@ -479,16 +592,73 @@ pub fn connect_smb_share(unc_path: &str, username: &str, password: &str) -> Resu
             lpComment: std::ptr::null_mut(),
             lpProvider: std::ptr::null_mut(),
         };
-        let rc = wnet_add(&nr, pass_w.as_ptr(), user_w.as_ptr(), 0);
-        // 0 = NO_ERROR, 85 = ERROR_ALREADY_ASSIGNED, 1219 = ERROR_SESSION_CREDENTIAL_CONFLICT
-        if rc == 0 || rc == 85 {
-            Ok(())
-        } else if rc == 1219 {
-            Err("Windows already has an active connection to this server with different credentials (error 1219).".to_string())
-        } else {
-            Err(format!("Windows error code {rc}"))
+
+        let mut rc = wnet_add(&nr, pass_ptr, user_ptr, 0);
+        // If Windows reports an existing/conflicting session (85 = ALREADY_ASSIGNED,
+        // 1219 = SESSION_CREDENTIAL_CONFLICT), drop the stale session and re-authenticate cleanly
+        // so wrong credentials are never masked and credential switches succeed.
+        if rc == 85 || rc == 1219 {
+            let _ = disconnect_smb_target(&remote);
+            rc = wnet_add(&nr, pass_ptr, user_ptr, 0);
+        }
+        if rc != 0 {
+            return Err(format_smb_win32_error(rc, is_custom));
         }
     }
+
+    // Verify the exact requested UNC path (which may include subdirectories below the share root).
+    let extended = crate::core::path_utils::to_extended_path(trimmed);
+    if let Err(err) = std::fs::read_dir(&extended).or_else(|_| std::fs::read_dir(trimmed)) {
+        if let Some(code) = err.raw_os_error() {
+            return Err(format_smb_win32_error(code as u32, is_custom));
+        }
+        return Err(format!("Cannot access '{trimmed}': {err}"));
+    }
+    Ok(())
+}
+
+/// Authenticates an SMB/UNC share using explicit credentials (or current Windows login when
+/// `username` is empty) via [`authenticate_and_verify_smb_share`].
+pub fn connect_smb_share(unc_path: &str, username: &str, password: &str) -> Result<(), String> {
+    let user = username.trim();
+    if user.is_empty() {
+        authenticate_and_verify_smb_share(unc_path, SmbAuthMode::WindowsIntegrated, false)
+    } else {
+        authenticate_and_verify_smb_share(
+            unc_path,
+            SmbAuthMode::Custom {
+                username: user,
+                password,
+            },
+            false,
+        )
+    }
+}
+
+/// Enumerates up to 40 immediate subdirectories under an accessible UNC path for live suggestions.
+pub fn enumerate_smb_subdirectories(unc_path: &str) -> Vec<String> {
+    let trimmed = unc_path.trim().trim_end_matches('\\');
+    if extract_unc_share_root(trimmed).is_none() {
+        return Vec::new();
+    }
+    let extended = crate::core::path_utils::to_extended_path(trimmed);
+    let Ok(rd) = std::fs::read_dir(&extended).or_else(|_| std::fs::read_dir(trimmed)) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in rd.flatten() {
+        if dirs.len() >= 40 {
+            break;
+        }
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.is_empty() && !name.starts_with('.') {
+                dirs.push(format!(r"{trimmed}\{name}"));
+            }
+        }
+    }
+    dirs.sort_by_key(|s| s.to_ascii_lowercase());
+    dirs
 }
 
 #[cfg(test)]

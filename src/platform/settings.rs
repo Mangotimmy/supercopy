@@ -349,8 +349,26 @@ pub struct Settings {
     pub background_color: String,
     // ---- v1.0.33: 20 Custom Style, Color & Theme Settings ----
     /// 1. Built-in color theme preset: "default", "nord", "dracula", "catppuccin", "tokyo_night",
-    ///    "rose_pine", "forest", "ocean", "midnight_oled", "solarized".
+    ///    "rose_pine", "forest", "ocean", "midnight_oled", "solarized", "auto_seasonal",
+    ///    "cny", "easter", "sakura", "mid_autumn", "halloween", "christmas", "custom".
     pub color_theme_preset: String,
+    /// Enable floating holiday decorations & corner ornaments when a holiday theme is active.
+    pub seasonal_decorations_enabled: bool,
+    /// Enable subtle Nano Banana holiday backdrop blending when a holiday theme is active.
+    pub seasonal_backdrop_enabled: bool,
+    /// Branded title bar hat/charm override: "auto" (match seasonal theme), "none", or any of
+    /// "cny", "easter", "sakura", "mid_autumn", "halloween", "christmas" (mix-and-match on any theme).
+    pub title_accessory_mode: String,
+    /// Keep holiday particles animating at full rate while the window is unfocused (default false = low-FPS power save).
+    pub seasonal_animate_unfocused: bool,
+    /// Prevent Windows display/system sleep (`SetThreadExecutionState`) while a transfer is active.
+    pub prevent_sleep_during_transfer: bool,
+    /// Automatically apply gentle eco-throttling when the PC is running on battery power.
+    pub eco_throttle_on_battery: bool,
+    /// Automatic exponential-backoff retry attempts for transient network/sharing/I/O errors (0..=10).
+    pub auto_retry_transient_count: u32,
+    /// User-pinned favorite destination folders (max 6) shown in Sidebar and Composer for 1-click targeting.
+    pub pinned_destinations: Vec<String>,
     /// 2. Optional custom canvas hex color (`#RRGGBB` or empty for preset default).
     pub custom_canvas_color: String,
     /// 3. Optional custom card surface hex color (`#RRGGBB` or empty).
@@ -410,6 +428,10 @@ pub struct Settings {
     pub mobile_share_quick_save: bool,
     /// LocalSend v2 TCP/UDP port (default 53317).
     pub localsend_port: u16,
+    /// Google Drive folder name used by Google Account Mode (`"SuperCopy"` by default).
+    pub google_drive_folder_name: String,
+    /// When signed into Google Account Mode, sync Google display name as default mobile share alias.
+    pub google_account_sync_name: bool,
     /// 4. Number of parallel worker streams for P2P LAN transfers (1, 2, 4, 8, 16; default 4).
     pub lan_parallel_streams: u32,
     /// 5. RUDP single packet payload size in bytes (1200, 1400, 4096, 8192; default 1400).
@@ -771,6 +793,14 @@ impl Default for Settings {
             accent_color: "system".to_owned(),
             background_color: "default".to_owned(),
             color_theme_preset: "default".to_owned(),
+            seasonal_decorations_enabled: true,
+            seasonal_backdrop_enabled: true,
+            title_accessory_mode: "auto".to_owned(),
+            seasonal_animate_unfocused: false,
+            prevent_sleep_during_transfer: true,
+            eco_throttle_on_battery: false,
+            auto_retry_transient_count: 3,
+            pinned_destinations: Vec::new(),
             custom_canvas_color: String::new(),
             custom_surface_color: String::new(),
             custom_sidebar_color: String::new(),
@@ -799,6 +829,8 @@ impl Default for Settings {
             mobile_share_auto_start: false,
             mobile_share_quick_save: false,
             localsend_port: 53317,
+            google_drive_folder_name: "SuperCopy".to_owned(),
+            google_account_sync_name: true,
             lan_parallel_streams: 4,
             lan_udp_mtu_payload: 1400,
             lan_udp_window_size: 64,
@@ -988,12 +1020,47 @@ impl Settings {
             "ocean",
             "midnight_oled",
             "solarized",
+            "auto_seasonal",
+            "christmas",
+            "cny",
+            "easter",
+            "sakura",
+            "mid_autumn",
+            "halloween",
             "custom",
         ]
         .contains(&self.color_theme_preset.as_str())
         {
             self.color_theme_preset = "default".to_owned();
         }
+        if ![
+            "auto",
+            "none",
+            "cny",
+            "easter",
+            "sakura",
+            "mid_autumn",
+            "halloween",
+            "christmas",
+        ]
+        .contains(&self.title_accessory_mode.as_str())
+        {
+            self.title_accessory_mode = "auto".to_owned();
+        }
+        self.auto_retry_transient_count = self.auto_retry_transient_count.clamp(0, 10);
+        self.pinned_destinations
+            .retain(|p| !p.trim().is_empty() && !p.contains('\0'));
+        let mut seen_pins: Vec<String> = Vec::new();
+        self.pinned_destinations.retain(|p| {
+            let norm = p.trim().to_ascii_lowercase();
+            if seen_pins.contains(&norm) {
+                false
+            } else {
+                seen_pins.push(norm);
+                true
+            }
+        });
+        self.pinned_destinations.truncate(6);
         self.remote_default_timeout_secs = self.remote_default_timeout_secs.clamp(5, 600);
         self.remote_retry_count = self.remote_retry_count.clamp(0, 10);
         self.remote_keepalive_secs = self.remote_keepalive_secs.clamp(5, 300);
@@ -1043,6 +1110,10 @@ impl Settings {
         self.lan_tcp_port = self.lan_tcp_port.clamp(1024, 65000);
         self.lan_share_code_port = self.lan_share_code_port.clamp(1024, 65000);
         self.localsend_port = self.localsend_port.clamp(1024, 65535);
+        self.google_drive_folder_name = self.google_drive_folder_name.trim().to_owned();
+        if self.google_drive_folder_name.is_empty() {
+            self.google_drive_folder_name = "SuperCopy".to_owned();
+        }
         if self.hotspot_custom_password.len() > 63 {
             self.hotspot_custom_password.truncate(63);
         }
@@ -1054,7 +1125,7 @@ impl Settings {
                 1024
             };
         }
-        self.lan_parallel_streams = self.lan_parallel_streams.clamp(1, 16);
+        self.lan_parallel_streams = self.lan_parallel_streams.clamp(1, 128);
         self.lan_udp_mtu_payload = self.lan_udp_mtu_payload.clamp(512, 8192);
         self.lan_udp_window_size = self.lan_udp_window_size.clamp(8, 256);
         self.lan_udp_socket_buf_mb = self.lan_udp_socket_buf_mb.clamp(1, 64);
@@ -1439,6 +1510,40 @@ impl Settings {
         fields.push(("accentColor", escape_json_string(&copy.accent_color)));
         fields.push(("backgroundColor", escape_json_string(&copy.background_color)));
         fields.push(("colorThemePreset", escape_json_string(&copy.color_theme_preset)));
+        fields.push((
+            "seasonalDecorationsEnabled",
+            if copy.seasonal_decorations_enabled { "true" } else { "false" }.to_owned(),
+        ));
+        fields.push((
+            "seasonalBackdropEnabled",
+            if copy.seasonal_backdrop_enabled { "true" } else { "false" }.to_owned(),
+        ));
+        fields.push(("titleAccessoryMode", escape_json_string(&copy.title_accessory_mode)));
+        fields.push((
+            "seasonalAnimateUnfocused",
+            if copy.seasonal_animate_unfocused { "true" } else { "false" }.to_owned(),
+        ));
+        fields.push((
+            "preventSleepDuringTransfer",
+            if copy.prevent_sleep_during_transfer { "true" } else { "false" }.to_owned(),
+        ));
+        fields.push((
+            "ecoThrottleOnBattery",
+            if copy.eco_throttle_on_battery { "true" } else { "false" }.to_owned(),
+        ));
+        fields.push((
+            "autoRetryTransientCount",
+            copy.auto_retry_transient_count.to_string(),
+        ));
+        let pinned_json = format!(
+            "[{}]",
+            copy.pinned_destinations
+                .iter()
+                .map(|p| escape_json_string(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        fields.push(("pinnedDestinations", pinned_json));
         fields.push(("customCanvasColor", escape_json_string(&copy.custom_canvas_color)));
         fields.push(("customSurfaceColor", escape_json_string(&copy.custom_surface_color)));
         fields.push(("customSidebarColor", escape_json_string(&copy.custom_sidebar_color)));
@@ -1467,6 +1572,8 @@ impl Settings {
         fields.push(("mobileShareAutoStart", if copy.mobile_share_auto_start { "true" } else { "false" }.to_owned()));
         fields.push(("mobileShareQuickSave", if copy.mobile_share_quick_save { "true" } else { "false" }.to_owned()));
         fields.push(("localsendPort", copy.localsend_port.to_string()));
+        fields.push(("googleDriveFolderName", escape_json_string(&copy.google_drive_folder_name)));
+        fields.push(("googleAccountSyncName", if copy.google_account_sync_name { "true" } else { "false" }.to_owned()));
         fields.push(("lanParallelStreams", copy.lan_parallel_streams.to_string()));
         fields.push(("lanUdpMtuPayload", copy.lan_udp_mtu_payload.to_string()));
         fields.push(("lanUdpWindowSize", copy.lan_udp_window_size.to_string()));
@@ -2048,6 +2155,30 @@ impl Settings {
                 "colorThemePreset" => {
                     parsed.color_theme_preset = r.read_string_no_nul(key)?;
                 }
+                "seasonalDecorationsEnabled" => {
+                    parsed.seasonal_decorations_enabled = r.read_bool(key)?;
+                }
+                "seasonalBackdropEnabled" => {
+                    parsed.seasonal_backdrop_enabled = r.read_bool(key)?;
+                }
+                "titleAccessoryMode" => {
+                    parsed.title_accessory_mode = r.read_string_no_nul(key)?;
+                }
+                "seasonalAnimateUnfocused" => {
+                    parsed.seasonal_animate_unfocused = r.read_bool(key)?;
+                }
+                "preventSleepDuringTransfer" => {
+                    parsed.prevent_sleep_during_transfer = r.read_bool(key)?;
+                }
+                "ecoThrottleOnBattery" => {
+                    parsed.eco_throttle_on_battery = r.read_bool(key)?;
+                }
+                "autoRetryTransientCount" => {
+                    parsed.auto_retry_transient_count = r.read_u64(key, 0, 10)? as u32;
+                }
+                "pinnedDestinations" => {
+                    parsed.pinned_destinations = r.read_string_array(key)?;
+                }
                 "customCanvasColor" => {
                     parsed.custom_canvas_color = r.read_string_no_nul(key)?;
                 }
@@ -2134,8 +2265,14 @@ impl Settings {
                 "localsendPort" => {
                     parsed.localsend_port = r.read_u64(key, 1024, 65535)? as u16;
                 }
+                "googleDriveFolderName" => {
+                    parsed.google_drive_folder_name = r.read_string_no_nul(key)?;
+                }
+                "googleAccountSyncName" => {
+                    parsed.google_account_sync_name = r.read_bool(key)?;
+                }
                 "lanParallelStreams" => {
-                    parsed.lan_parallel_streams = r.read_u64(key, 1, 64)? as u32;
+                    parsed.lan_parallel_streams = r.read_u64(key, 1, 128)? as u32;
                 }
                 "lanUdpMtuPayload" => {
                     parsed.lan_udp_mtu_payload = r.read_u64(key, 256, 65535)? as u32;
@@ -3125,6 +3262,33 @@ impl<'a> JsonReader<'a> {
             ));
         }
         Ok(s)
+    }
+
+    fn read_string_array(&mut self, key: &str) -> SettingsResult<Vec<String>> {
+        self.skip_whitespace();
+        if !self.consume(b'[') {
+            return Err(format!("settings: field '{key}' must be a JSON array"));
+        }
+        let mut out = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.consume(b']') {
+                break;
+            }
+            let item = self.read_string_no_nul(key)?;
+            out.push(item);
+            self.skip_whitespace();
+            if self.consume(b',') {
+                continue;
+            }
+            if self.consume(b']') {
+                break;
+            }
+            return Err(format!(
+                "settings: field '{key}' expected ',' or ']' in array"
+            ));
+        }
+        Ok(out)
     }
 
     fn read_policy(&mut self, key: &str) -> SettingsResult<ConflictPolicy> {

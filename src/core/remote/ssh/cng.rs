@@ -1262,6 +1262,15 @@ impl EcdsaPublicKey {
         Ok(())
     }
 
+    /// Verifies a raw 64-byte IEEE P1363 (`r || s`) ECDSA-SHA256 signature over `message`.
+    pub fn verify_raw_ieee_p1363_sha256(&self, message: &[u8], sig64: &[u8]) -> Result<(), String> {
+        if sig64.len() != 64 {
+            return Err(format!("ECDSA P-256 P1363 signature length {} != 64", sig64.len()));
+        }
+        let digest = sha256(&[message])?;
+        self.verify_raw(&digest, sig64)
+    }
+
     /// Verifies `<string r><string s>`-encoded ECDSA signature data against a SHA-256 digest.
     /// Raw `r‖s` is tried first (this build); DER is the documented fallback for older CNG.
     pub fn verify_ssh_signature(&self, digest: &[u8], signature: &[u8]) -> Result<(), String> {
@@ -1497,6 +1506,112 @@ impl PrivateSigner {
 }
 
 impl Drop for PrivateSigner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptDestroyKey(key(self.key));
+        }
+    }
+}
+
+/// Ephemeral ECDSA P-256 keypair backed by Windows CNG (`BCRYPT_ECDSA_P256_ALGORITHM`).
+/// Exports compressed 33-byte SEC1 public keys and signs 64-byte IEEE P1363 signatures for
+/// Android Quick Share QR code handshakes (`qr_code_handshake_data`).
+pub struct EcdsaP256KeyPair {
+    _provider: AlgProvider,
+    key: usize,
+    pub_x: [u8; 32],
+    pub_y: [u8; 32],
+}
+
+// SAFETY: CNG ECDSA key handles are thread-safe for concurrent signing/export and destroyed once on Drop.
+unsafe impl Send for EcdsaP256KeyPair {}
+unsafe impl Sync for EcdsaP256KeyPair {}
+
+impl EcdsaP256KeyPair {
+    pub fn generate() -> Result<Self, String> {
+        let provider = AlgProvider::open(BCRYPT_ECDSA_P256_ALGORITHM, 0)?;
+        let mut handle = BCRYPT_KEY_HANDLE::default();
+        let st_gen = unsafe { BCryptGenerateKeyPair(alg(provider.raw), &mut handle, 256, 0) };
+        if !nt_ok(st_gen) {
+            return Err(nt_err("BCryptGenerateKeyPair(ECDSA_P256) failed", st_gen));
+        }
+        let st_fin = unsafe { BCryptFinalizeKeyPair(handle, 0) };
+        if !nt_ok(st_fin) {
+            unsafe {
+                let _ = BCryptDestroyKey(handle);
+            }
+            return Err(nt_err("BCryptFinalizeKeyPair(ECDSA_P256) failed", st_fin));
+        }
+        let mut blob = [0u8; 72];
+        let mut out_len = 0u32;
+        let st_exp = unsafe {
+            BCryptExportKey(
+                handle,
+                BCRYPT_KEY_HANDLE::default(),
+                BCRYPT_ECCPUBLIC_BLOB,
+                Some(&mut blob),
+                &mut out_len,
+                0,
+            )
+        };
+        if !nt_ok(st_exp) || out_len < 72 {
+            unsafe {
+                let _ = BCryptDestroyKey(handle);
+            }
+            return Err(nt_err("BCryptExportKey(ECDSA_P256) failed", st_exp));
+        }
+        let mut pub_x = [0u8; 32];
+        let mut pub_y = [0u8; 32];
+        pub_x.copy_from_slice(&blob[8..40]);
+        pub_y.copy_from_slice(&blob[40..72]);
+        Ok(Self {
+            _provider: provider,
+            key: handle.0 as usize,
+            pub_x,
+            pub_y,
+        })
+    }
+
+    /// Returns the uncompressed 65-byte SEC1 public key (`0x04 || X || Y`).
+    pub fn uncompressed_sec1_public_key(&self) -> [u8; 65] {
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&self.pub_x);
+        out[33..65].copy_from_slice(&self.pub_y);
+        out
+    }
+
+    /// Returns the compressed 33-byte SEC1 public key (`(0x02 | (Y[31] & 1)) || X`).
+    pub fn compressed_sec1_public_key(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
+        out[0] = if (self.pub_y[31] & 1) == 0 { 0x02 } else { 0x03 };
+        out[1..33].copy_from_slice(&self.pub_x);
+        out
+    }
+
+    /// Signs `SHA-256(message)` and returns a fixed 64-byte IEEE P1363 (`r || s`) signature.
+    pub fn sign_ieee_p1363_sha256(&self, message: &[u8]) -> Result<[u8; 64], String> {
+        let digest = sha256(&[message])?;
+        let mut sig = [0u8; 64];
+        let mut len = 0u32;
+        let st = unsafe {
+            BCryptSignHash(
+                key(self.key),
+                None,
+                &digest,
+                Some(&mut sig),
+                &mut len,
+                BCRYPT_FLAGS(0),
+            )
+        };
+        if !nt_ok(st) || len != 64 {
+            return Err(nt_err("BCryptSignHash(ECDSA_P256) failed", st));
+        }
+        Ok(sig)
+    }
+}
+
+impl Drop for EcdsaP256KeyPair {
     fn drop(&mut self) {
         unsafe {
             let _ = BCryptDestroyKey(key(self.key));

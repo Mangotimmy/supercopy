@@ -8,8 +8,8 @@ Verified **2026-12-23** against the working tree, after P0 fixes, M1/M4/M5/M6/M8
 Counts, re-verified in the same pass:
 
 ```powershell
-(Select-String -Path src\platform\settings.rs  -Pattern '^\s*pub \w+:').Count                  # Settings fields = 227
-(Select-String -Path src\ui\settings_dialog.rs -Pattern '^\s*const ID_\w+: i32 = \d+;').Count   # dialog ids      = 192
+(Select-String -Path src\platform\settings.rs  -Pattern '^\s*pub \w+:').Count                  # Settings fields = 229
+(Select-String -Path src\ui\settings_dialog.rs -Pattern '^\s*const ID_\w+: i32 = \d+;').Count   # dialog ids      = 194
 (Select-String -Path src\ui\main_window\mod.rs -Pattern '^\s*const MENU_\w+: u32 = \d+;').Count # menu commands   = 69
 ```
 

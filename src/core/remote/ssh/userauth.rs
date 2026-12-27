@@ -196,8 +196,77 @@ fn publickey_auth(
     read_auth_result(transport)
 }
 
+const MSG_USERAUTH_INFO_REQUEST: u8 = 60;
+const MSG_USERAUTH_INFO_RESPONSE: u8 = 61;
+
+fn keyboard_interactive_auth(
+    transport: &mut Transport,
+    user: &str,
+    password: &str,
+) -> Result<(), String> {
+    let mut request = Vec::new();
+    wire::put_str(&mut request, user);
+    wire::put_str(&mut request, "ssh-connection");
+    wire::put_str(&mut request, "keyboard-interactive");
+    wire::put_str(&mut request, "");
+    wire::put_str(&mut request, "");
+    transport.write_message(MSG_USERAUTH_REQUEST, &request)?;
+
+    let mut rounds = 0u8;
+    loop {
+        let (id, body) = transport.read_message()?;
+        match id {
+            MSG_USERAUTH_SUCCESS => return Ok(()),
+            MSG_USERAUTH_FAILURE => {
+                let (methods, partial) = parse_failure(&body)?;
+                let offered = if methods.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    methods.join(", ")
+                };
+                return Err(format!(
+                    "SSH authentication failed{}. Server accepts: {}",
+                    if partial { " (partial)" } else { "" },
+                    offered
+                ));
+            }
+            MSG_USERAUTH_INFO_REQUEST => {
+                rounds = rounds.saturating_add(1);
+                if rounds > 4 {
+                    return Err(
+                        "SSH keyboard-interactive exceeded maximum challenge rounds.".to_string(),
+                    );
+                }
+                let mut reader = Reader::new(&body);
+                let _name = reader.utf8()?;
+                let _instruction = reader.utf8()?;
+                let _lang = reader.utf8()?;
+                let num_prompts = reader.u32()?;
+                let mut resp = Vec::new();
+                wire::put_u32(&mut resp, num_prompts);
+                for _ in 0..num_prompts {
+                    let _prompt = reader.utf8()?;
+                    let _echo = reader.bool_()?;
+                    wire::put_str(&mut resp, password);
+                }
+                transport.write_message(MSG_USERAUTH_INFO_RESPONSE, &resp)?;
+            }
+            MSG_USERAUTH_BANNER
+            | super::MSG_EXT_INFO
+            | super::MSG_IGNORE
+            | super::MSG_DEBUG => continue,
+            other => {
+                return Err(format!(
+                    "Unexpected message {} during SSH keyboard-interactive authentication.",
+                    other
+                ));
+            }
+        }
+    }
+}
+
 /// Authenticates `user`. A configured key is preferred when the server offers `publickey`;
-/// otherwise the password is used when offered. Returns the method that succeeded.
+/// otherwise `password` or RFC 4256 `keyboard-interactive` is used when offered.
 pub fn authenticate(
     transport: &mut Transport,
     session_id: &[u8],
@@ -221,21 +290,32 @@ pub fn authenticate(
     }
     if let Some(password) = password {
         if methods.iter().any(|method| method == "password") {
-            password_auth(transport, user, password)?;
+            match password_auth(transport, user, password) {
+                Ok(()) => return Ok(AuthMethod::Password),
+                Err(pw_err) => {
+                    if methods.iter().any(|method| method == "keyboard-interactive") {
+                        if keyboard_interactive_auth(transport, user, password).is_ok() {
+                            return Ok(AuthMethod::Password);
+                        }
+                    }
+                    return Err(pw_err);
+                }
+            }
+        }
+        if methods.iter().any(|method| method == "keyboard-interactive") {
+            keyboard_interactive_auth(transport, user, password)?;
             return Ok(AuthMethod::Password);
         }
     }
     let offered = methods.join(", ");
     let wanted = match (key.is_some(), password.is_some()) {
-        (true, true) => "publickey 或 password",
+        (true, true) => "publickey or password",
         (true, false) => "publickey",
         (false, true) => "password",
-        (false, false) => "publickey/password（尚未設定任何認證）",
+        (false, false) => "publickey/password (none configured)",
     };
     Err(format!(
-        "伺服器不接受可用的認證方式：需要 {}，但伺服器提供 {}。\n\
-         (The server does not accept the configured method; wanted {}, server offers {})",
-        wanted, offered, wanted, offered
+        "SSH server does not accept the configured authentication method (wanted: {wanted}, server offers: {offered})."
     ))
 }
 

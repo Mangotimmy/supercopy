@@ -7,16 +7,25 @@ use windows::Devices::Bluetooth::Advertisement::{
 };
 use windows::Storage::Streams::DataWriter;
 
+use crate::core::remote::ssh::cng::random_bytes;
+
 /// GAP AD Type `0x16`: Service Data - 16-bit UUID.
 const GAP_AD_TYPE_SERVICE_DATA_16: u8 = 0x16;
 
-/// Google Nearby Fast Initiation BLE payload (`0xFE2C` little-endian + Nearby Share trigger bytes).
-pub fn fast_initiation_service_data() -> [u8; 12] {
-    [
-        0x2C, 0xFE, // 16-bit UUID 0xFE2C (little-endian)
-        0xFC, 0x12, 0x8E, 0x01, // Nearby Share Fast Initiation version/type (Notify)
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Adjusted Tx power & metadata padding
-    ]
+/// Google Nearby Fast Initiation BLE payload (`0xFE2C` little-endian + 24-byte Nearby Share
+/// Fast Initiation service data: `FC 12 8E 01 42` + 9 zero bytes + 10 random ephemeral bytes).
+pub fn fast_initiation_service_data() -> [u8; 26] {
+    let mut out = [0u8; 26];
+    out[0] = 0x2C; // 16-bit UUID 0xFE2C (little-endian)
+    out[1] = 0xFE;
+    out[2] = 0xFC; // Google Nearby Fast Initiation magic header
+    out[3] = 0x12;
+    out[4] = 0x8E;
+    out[5] = 0x01; // Version / Notify trigger
+    out[6] = 0x42; // Fast Initiation type (0x42)
+    // out[7..16] remain zero-padded reserved bytes
+    let _ = random_bytes(&mut out[16..26]);
+    out
 }
 
 /// Active WinRT BLE `0xFE2C` wake beacon; stops broadcasting automatically when dropped.

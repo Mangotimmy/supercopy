@@ -411,7 +411,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if lock.as_bool() {
             LOCKED.fetch_add(1, Ordering::AcqRel);
         } else {
-            let _ = LOCKED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            let _ = LOCKED.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_sub(1)
             });
         }

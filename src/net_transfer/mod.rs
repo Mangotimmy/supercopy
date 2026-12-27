@@ -18,6 +18,8 @@ pub(crate) mod transfer_archive;
 mod remote_sources;
 pub mod engine;
 pub mod firewall;
+pub mod google_account;
+pub mod google_drive;
 pub mod http_fallback;
 pub mod local_tls;
 pub mod localsend;

@@ -32,6 +32,7 @@ pub mod puppet;
 pub mod remote_folder_picker;
 pub mod remote_protocol_ui;
 pub mod renderer;
+pub mod seasonal_decor;
 mod win_compat;
 pub mod search;
 pub mod settings_dialog;

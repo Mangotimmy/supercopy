@@ -45,10 +45,30 @@ pub const SACK_FLAG_ACK: u8 = 0x01;
 pub const SACK_FLAG_EOF_ACK: u8 = 0x02;
 pub const SACK_FLAG_PROBE_ACK: u8 = 0x04;
 
+/// Maximum parallel worker connections supported across TCP, UDP (RUDP), and Hybrid TCP+UDP modes.
+pub const MAX_PARALLEL_STREAMS: u32 = 128;
+/// Aggregate kernel socket buffer budget across all concurrent streams (`64 MiB`) to prevent
+/// exhausting Windows non-paged pool (`WSAENOBUFS`) when running up to 128 parallel sockets.
+pub const MAX_AGGREGATE_SOCKET_BUF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes a safe per-socket `SO_SNDBUF` / `SO_RCVBUF` size (in bytes) for `stream_count`
+/// concurrent sockets while respecting the `64 MiB` aggregate kernel buffer budget.
+pub fn scaled_socket_buf_bytes(
+    stream_count: usize,
+    requested_per_stream: i32,
+    min_per_stream: i32,
+) -> i32 {
+    let n = stream_count.max(1);
+    let min_b = min_per_stream.max(64 * 1024);
+    let req_b = requested_per_stream.max(min_b);
+    let budget_per_stream = (MAX_AGGREGATE_SOCKET_BUF_BYTES / n).min(i32::MAX as usize) as i32;
+    budget_per_stream.min(req_b).max(min_b)
+}
+
 /// Runtime configuration for P2P LAN & RUDP transfers, mapped from the 20 settings in `Settings`.
 #[derive(Debug, Clone)]
 pub struct LanTransferConfig {
-    /// 1. `"auto"` (UDP preferred with fallback), `"udp"`, or `"tcp"`.
+    /// 1. `"auto"`, `"duplex"`, `"hybrid"` (simultaneous TCP+UDP), `"udp"`, or `"tcp"`.
     pub transport_mode: String,
     /// 2. Fall back to multi-stream TCP automatically when UDP is blocked.
     pub udp_fallback_tcp: bool,
@@ -56,7 +76,7 @@ pub struct LanTransferConfig {
     pub base_port: u16,
     /// Fixed WAN share-code port reserved by the LAN listener (never bound by it).
     pub share_code_port: u16,
-    /// 4. Number of parallel worker streams (`1..=16`).
+    /// 4. Number of parallel worker streams (`1..=128`).
     pub parallel_streams: u32,
     /// 5. RUDP MTU payload size in bytes (`1200..=8192`, default `1400`).
     pub udp_mtu_payload: u32,
@@ -107,7 +127,7 @@ impl LanTransferConfig {
             udp_fallback_tcp: s.lan_udp_fallback_tcp,
             base_port: s.lan_tcp_port.clamp(1024, 65000),
             share_code_port: s.lan_share_code_port.clamp(1024, 65000),
-            parallel_streams: s.lan_parallel_streams.clamp(1, 16),
+            parallel_streams: s.lan_parallel_streams.clamp(1, MAX_PARALLEL_STREAMS),
             udp_mtu_payload: s.lan_udp_mtu_payload.clamp(512, 8192),
             udp_window_size: s.lan_udp_window_size.clamp(8, 128),
             udp_socket_buf_mb: s.lan_udp_socket_buf_mb.clamp(1, 64),
@@ -128,8 +148,24 @@ impl LanTransferConfig {
         }
     }
 
+    pub fn is_hybrid(&self) -> bool {
+        self.transport_mode.eq_ignore_ascii_case("hybrid")
+    }
+
     pub fn prefers_udp(&self) -> bool {
-        matches!(self.transport_mode.as_str(), "udp" | "auto")
+        matches!(self.transport_mode.as_str(), "udp" | "auto" | "hybrid")
+    }
+
+    /// Returns whether worker lane `worker_idx` should attempt RUDP (UDP) before TCP.
+    /// In `"hybrid"` mode, even lanes (`0, 2, 4, ...`) stream over RUDP while odd lanes
+    /// (`1, 3, 5, ...`) stream simultaneously over TCP from the shared work-stealing queue;
+    /// if UDP is blocked on any even lane, that lane seamlessly falls back to TCP.
+    pub fn prefers_udp_for_worker(&self, worker_idx: usize) -> bool {
+        if self.is_hybrid() {
+            worker_idx % 2 == 0
+        } else {
+            matches!(self.transport_mode.as_str(), "udp" | "auto")
+        }
     }
 }
 
@@ -238,9 +274,11 @@ impl UdpSackPacket {
     }
 }
 
-/// Configures kernel `SO_RCVBUF` and `SO_SNDBUF` on a `UdpSocket` to prevent micro-burst drops.
-pub fn configure_udp_socket_buffers(sock: &UdpSocket, buf_mb: u32) {
-    let bytes_val: i32 = (buf_mb.clamp(1, 64) as i32) * 1024 * 1024;
+/// Configures kernel `SO_RCVBUF` and `SO_SNDBUF` on a `UdpSocket` to prevent micro-burst drops,
+/// automatically scaling per-socket buffers when many parallel streams are active.
+pub fn configure_udp_socket_buffers_scaled(sock: &UdpSocket, buf_mb: u32, stream_count: usize) {
+    let requested: i32 = (buf_mb.clamp(1, 64) as i32) * 1024 * 1024;
+    let bytes_val = scaled_socket_buf_bytes(stream_count, requested, 256 * 1024);
     unsafe {
         let raw = SOCKET(sock.as_raw_socket() as usize);
         let opt_bytes = std::slice::from_raw_parts(
@@ -250,6 +288,11 @@ pub fn configure_udp_socket_buffers(sock: &UdpSocket, buf_mb: u32) {
         let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(opt_bytes));
         let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(opt_bytes));
     }
+}
+
+/// Configures kernel `SO_RCVBUF` and `SO_SNDBUF` on a `UdpSocket` to prevent micro-burst drops.
+pub fn configure_udp_socket_buffers(sock: &UdpSocket, buf_mb: u32) {
+    configure_udp_socket_buffers_scaled(sock, buf_mb, 1);
 }
 
 /// Statistics returned by an RUDP file transfer.
@@ -309,7 +352,7 @@ where
     R: Read,
     F: FnMut(u64),
 {
-    configure_udp_socket_buffers(sock, cfg.udp_socket_buf_mb);
+    configure_udp_socket_buffers_scaled(sock, cfg.udp_socket_buf_mb, cfg.parallel_streams as usize);
     let mtu = (cfg.udp_mtu_payload.clamp(512, 8192)) as usize;
     let window_cap = (cfg.udp_window_size.clamp(8, 64)) as usize;
     let rto = Duration::from_millis(cfg.udp_sack_timeout_ms.clamp(5, 500) as u64);
@@ -498,7 +541,7 @@ where
     W: Write,
     F: FnMut(u64),
 {
-    configure_udp_socket_buffers(sock, cfg.udp_socket_buf_mb);
+    configure_udp_socket_buffers_scaled(sock, cfg.udp_socket_buf_mb, cfg.parallel_streams as usize);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
 
     let mut base_seq: u32 = 0;
@@ -737,5 +780,36 @@ mod tests {
             stats.packets_retransmitted >= 1,
             "expected at least 1 selective retransmission for dropped seq #7"
         );
+    }
+
+    #[test]
+    fn scaled_socket_buf_caps_aggregate_budget_up_to_128_streams() {
+        // Low stream counts preserve full requested buffer
+        assert_eq!(
+            scaled_socket_buf_bytes(1, 16 * 1024 * 1024, 256 * 1024),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            scaled_socket_buf_bytes(4, 8 * 1024 * 1024, 256 * 1024),
+            8 * 1024 * 1024
+        );
+        // 128 streams scale cleanly to 512 KiB/socket (total <= 64 MiB aggregate)
+        let per_128 = scaled_socket_buf_bytes(128, 16 * 1024 * 1024, 256 * 1024);
+        assert_eq!(per_128, 512 * 1024);
+        assert!((per_128 as usize) * 128 <= MAX_AGGREGATE_SOCKET_BUF_BYTES);
+    }
+
+    #[test]
+    fn hybrid_mode_splits_lanes_50_50_between_udp_and_tcp_up_to_128() {
+        let mut s = Settings::defaults();
+        s.lan_transport_mode = "hybrid".to_string();
+        s.lan_parallel_streams = 128;
+        let cfg = LanTransferConfig::from_settings(&s);
+        assert_eq!(cfg.parallel_streams, 128);
+        assert!(cfg.is_hybrid());
+        let udp_lanes = (0..128).filter(|&i| cfg.prefers_udp_for_worker(i)).count();
+        let tcp_lanes = (0..128).filter(|&i| !cfg.prefers_udp_for_worker(i)).count();
+        assert_eq!(udp_lanes, 64);
+        assert_eq!(tcp_lanes, 64);
     }
 }

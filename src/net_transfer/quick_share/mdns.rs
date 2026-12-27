@@ -94,39 +94,41 @@ pub fn encode_endpoint_info(device_name: &str, device_type: QuickShareDeviceType
     }
     let mut out = Vec::with_capacity(18 + name_bytes.len());
     out.push(header);
-    // 2-byte salt + 14-byte zeroed encrypted tag (public visibility)
-    out.extend_from_slice(&[0u8; 16]);
+    // 2-byte random salt + 14-byte random metadata key (matches NearDrop/rquickshare public mode)
+    let mut salt_and_key = [0u8; 16];
+    if random_bytes(&mut salt_and_key).is_err() || salt_and_key.iter().all(|&b| b == 0) {
+        salt_and_key = [
+            0x53, 0x43, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+    }
+    out.extend_from_slice(&salt_and_key);
     out.push(name_bytes.len() as u8);
     out.extend_from_slice(name_bytes);
     out
 }
 
 /// Decodes `(device_type, display_name)` from a raw Nearby Share `endpoint_info` byte slice.
+/// Accepts both the standard 18+-byte payload with embedded UTF-8 name AND Samsung One UI's
+/// 17-byte header-only payload (returning an empty name so callers can fall back to the mDNS host).
 pub fn decode_endpoint_info(raw: &[u8]) -> Option<(QuickShareDeviceType, String)> {
-    if raw.len() < 18 {
+    if raw.len() < 17 {
         return None;
     }
     let header = raw[0];
     let device_type = QuickShareDeviceType::from_u8((header >> 1) & 0x07);
-    let name_absent = (header & 0x10) != 0;
+    let name_absent = (header & 0x10) != 0 || raw.len() == 17;
     if name_absent {
-        return Some((device_type, "Android Device".to_owned()));
+        return Some((device_type, String::new()));
     }
     let name_len = raw[17] as usize;
     if raw.len() < 18 + name_len {
-        return None;
+        return Some((device_type, String::new()));
     }
     let name = String::from_utf8_lossy(&raw[18..18 + name_len])
         .trim()
         .to_owned();
-    Some((
-        device_type,
-        if name.is_empty() {
-            "Android Device".to_owned()
-        } else {
-            name
-        },
-    ))
+    Some((device_type, name))
 }
 
 pub fn encode_txt_n_record(device_name: &str, device_type: QuickShareDeviceType) -> String {
@@ -141,48 +143,41 @@ pub fn decode_txt_n_record(txt_n: &str) -> Option<(QuickShareDeviceType, String)
 /// Manages mDNS registration and peer discovery for Quick Share (`_FC9F5ED42C8A._tcp.local.`).
 pub struct QuickShareMdns {
     daemon: ServiceDaemon,
+    endpoint_id: String,
+    device_name: String,
+    listen_port: u16,
     registered_fullname: Option<String>,
+    advertised_ips: Vec<Ipv4Addr>,
     peers: Arc<Mutex<HashMap<String, QuickSharePeer>>>,
 }
 
 impl QuickShareMdns {
-    pub fn start(
+    fn build_service_info(
         endpoint_id: &str,
         device_name: &str,
         listen_port: u16,
-        extra_ips: &[Ipv4Addr],
-    ) -> Result<Self, String> {
-        let daemon =
-            ServiceDaemon::new().map_err(|e| format!("Quick Share mDNS daemon failed: {e}"))?;
-        let peers: Arc<Mutex<HashMap<String, QuickSharePeer>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
+        advertise_ips: &[Ipv4Addr],
+    ) -> Result<ServiceInfo, String> {
         let instance = encode_instance_name(endpoint_id);
-        let host_label: String = device_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(24)
-            .collect();
-        let host_fqdn = format!(
-            "{}.local.",
-            if host_label.is_empty() {
-                "SuperCopy"
-            } else {
-                &host_label
-            }
-        );
+        // Use an endpoint-scoped `.local.` hostname so Windows' built-in mDNSResponder
+        // (`dnscache`) never collides with our A-records on the machine's OS hostname.
+        let host_fqdn = format!("sc-{}.local.", endpoint_id.to_ascii_lowercase());
         let txt_n = encode_txt_n_record(device_name, QuickShareDeviceType::Laptop);
         let props = [("n", txt_n.as_str())];
 
-        let ip_str = if extra_ips.is_empty() {
-            String::new()
-        } else {
-            extra_ips
-                .iter()
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        };
+        let mut clean_ips: Vec<Ipv4Addr> = advertise_ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
+            .collect();
+        clean_ips.sort();
+        clean_ips.dedup();
+        let ip_str = clean_ips
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
         let mut info = ServiceInfo::new(
             QUICK_SHARE_MDNS_TYPE,
             &instance,
@@ -192,9 +187,24 @@ impl QuickShareMdns {
             &props[..],
         )
         .map_err(|e| format!("Quick Share mDNS ServiceInfo failed: {e}"))?;
-        if extra_ips.is_empty() {
+        if clean_ips.is_empty() {
             info = info.enable_addr_auto();
         }
+        Ok(info)
+    }
+
+    pub fn start(
+        endpoint_id: &str,
+        device_name: &str,
+        listen_port: u16,
+        advertise_ips: &[Ipv4Addr],
+    ) -> Result<Self, String> {
+        let daemon =
+            ServiceDaemon::new().map_err(|e| format!("Quick Share mDNS daemon failed: {e}"))?;
+        let peers: Arc<Mutex<HashMap<String, QuickSharePeer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let info = Self::build_service_info(endpoint_id, device_name, listen_port, advertise_ips)?;
         let fullname = info.get_fullname().to_owned();
         daemon
             .register(info)
@@ -229,14 +239,24 @@ impl QuickShareMdns {
                             else {
                                 continue;
                             };
-                            let (device_type, display_name) = info
+                            let host_fallback = info
+                                .get_hostname()
+                                .trim_end_matches('.')
+                                .trim_end_matches(".local")
+                                .trim()
+                                .to_owned();
+                            let (device_type, parsed_name) = info
                                 .get_properties()
                                 .get_property_val_str("n")
                                 .and_then(decode_txt_n_record)
-                                .unwrap_or((
-                                    QuickShareDeviceType::Phone,
-                                    format!("Android ({ep_id})"),
-                                ));
+                                .unwrap_or((QuickShareDeviceType::Phone, String::new()));
+                            let display_name = if !parsed_name.is_empty() {
+                                parsed_name
+                            } else if !host_fallback.is_empty() {
+                                host_fallback
+                            } else {
+                                format!("Android ({ep_id})")
+                            };
                             let peer = QuickSharePeer {
                                 endpoint_id: ep_id.clone(),
                                 display_name,
@@ -263,9 +283,43 @@ impl QuickShareMdns {
 
         Ok(Self {
             daemon,
+            endpoint_id: endpoint_id.to_owned(),
+            device_name: device_name.to_owned(),
+            listen_port,
             registered_fullname: Some(fullname),
+            advertised_ips: advertise_ips.to_vec(),
             peers,
         })
+    }
+
+    /// Re-registers the mDNS service record when the machine's LAN or Hotspot IPv4 addresses change.
+    pub fn update_addresses(&mut self, advertise_ips: &[Ipv4Addr]) {
+        let mut clean: Vec<Ipv4Addr> = advertise_ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local())
+            .collect();
+        clean.sort();
+        clean.dedup();
+        if clean == self.advertised_ips {
+            return;
+        }
+        if let Ok(info) = Self::build_service_info(
+            &self.endpoint_id,
+            &self.device_name,
+            self.listen_port,
+            &clean,
+        ) {
+            let fullname = info.get_fullname().to_owned();
+            if self.daemon.register(info).is_ok() {
+                self.registered_fullname = Some(fullname);
+                self.advertised_ips = clean;
+            }
+        }
+    }
+
+    pub fn advertised_ips(&self) -> &[Ipv4Addr] {
+        &self.advertised_ips
     }
 
     pub fn snapshot(&self) -> Vec<QuickSharePeer> {
