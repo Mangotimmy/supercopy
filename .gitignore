@@ -49,3 +49,4 @@ node_modules/
 
 # Local reference material / scratch
 ui_setting_reffernce/
+scripts/manual/__pycache__/verify-manual.cpython-312.pyc
