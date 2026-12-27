@@ -2,6 +2,21 @@
 
 All notable changes to SuperCopy are documented in this file.
 
+## [v1.0.38] - 2026-12-27
+
+### Added
+- **TCP + UDP Hybrid Parallel Streaming (Up to 128 Connections)**: Added simultaneous `TCP + UDP Hybrid` transport mode with dynamic work-stealing across up to 128 parallel connections for LAN P2P and WAN Share Code V3 striped transfers, automatic TCP fallback if UDP is blocked, and a 64 MiB aggregate kernel socket buffer budget to prevent `WSAENOBUFS`.
+- **Seasonal Themes, Decorations & Easter Egg Mode**: Added 6 seasonal themes (CNY, Easter, Sakura, Mid-Autumn, Halloween, Christmas) with Nano Banana 3D sprites/backdrops packed into `seasonal_decor.scpak`, festive title-bar hats, and 5-click title-logo Easter egg unlock.
+- **Touch & Pen Scrolling in Settings**: Added native `WM_POINTER*` (Win8+) and `WM_GESTURE` (Win7) touch panning with inertial coasting across Settings and main workspaces.
+- **Crash Guard & Windows Diagnostics Troubleshooter**: Added crash log capture, hang diagnostics, and a built-in Windows diagnostics troubleshooter.
+- **Mount Path Autocorrect & Suggestions**: Added smart mount path normalization, autocomplete suggestions, and structured remote protocol error diagnostics (SMB/UNC, FTP/FTPS, SFTP, WebDAV, NFS).
+
+### Fixed
+- **Settings Touch Dropdown & Popover Dismissal**: Tapping outside an open dropdown or color picker in Settings now dismisses it immediately without accidentally toggling underlying controls, and swiping outside closes and scrolls smoothly.
+- **Quick Theme Popover Click-Through**: Blocked clicks, hover leaks, and wheel events from reaching underlying controls while the Quick Theme Popover is open.
+- **Windows Login Auth & Empty Credential Handling**: Fixed SMB/UNC credential validation for empty or wrong passwords and ensured remote protocol exceptions surface cleanly to the UI.
+- **32-bit (x86) & Compiler Cleanliness**: Fixed `RawSocket` width mismatch on `i686-pc-windows-msvc` and eliminated all `fetch_update` deprecated, strict-provenance, and `LNK4104` warnings across the workspace.
+
 ## [v1.0.33]
 
 ### Added

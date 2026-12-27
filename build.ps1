@@ -45,8 +45,19 @@ if (-not $NoBump) {
     [System.IO.File]::WriteAllText($cargoPath, $cargoUpdated, [System.Text.UTF8Encoding]::new($false))
     $lockPath = Join-Path $PSScriptRoot 'Cargo.lock'
     $lockText = Get-Content -LiteralPath $lockPath -Raw
-    $lockVersion = [regex]::new('(?m)(^name = "supercopy"\r?\nversion = ")[0-9]+\.[0-9]+\.[0-9]+(")')
-    Set-Content -LiteralPath $lockPath -Value ($lockVersion.Replace($lockText, '${1}' + $newVer + '${2}', 1)) -NoNewline
+    foreach ($crateRel in @('crates\supercopy-peer\Cargo.toml', 'crates\supercopy-app\Cargo.toml')) {
+      $cratePath = Join-Path $PSScriptRoot $crateRel
+      if (Test-Path $cratePath) {
+        $crateRaw = Get-Content $cratePath -Raw -Encoding UTF8
+        $crateUpdated = $packageVersion.Replace($crateRaw, "version = `"$newVer`"", 1)
+        [System.IO.File]::WriteAllText($cratePath, $crateUpdated, [System.Text.UTF8Encoding]::new($false))
+      }
+    }
+    foreach ($pkgName in @('supercopy', 'supercopy-peer', 'supercopy-app')) {
+      $lockVersion = [regex]::new("(?m)(^name = `"$pkgName`"\r?\nversion = `")[0-9]+\.[0-9]+\.[0-9]+(`")")
+      $lockText = $lockVersion.Replace($lockText, '${1}' + $newVer + '${2}', 1)
+    }
+    Set-Content -LiteralPath $lockPath -Value $lockText -NoNewline
     Write-Host "== Version bumped to v$newVer ==" -ForegroundColor Magenta
     $issPath = Join-Path $PSScriptRoot 'installer\SuperCopy.iss'
     if (Test-Path $issPath) {

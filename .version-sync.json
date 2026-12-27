@@ -1,0 +1,16 @@
+{
+  "cargo_toml": [
+    "Cargo.toml",
+    "crates/supercopy-peer/Cargo.toml",
+    "crates/supercopy-app/Cargo.toml"
+  ],
+  "cargo_lock_packages": [
+    "supercopy",
+    "supercopy-peer",
+    "supercopy-app"
+  ],
+  "inno_iss": [
+    "installer/SuperCopy.iss"
+  ],
+  "changelog_md": "CHANGELOG.md"
+}

@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "supercopy-app"
-version = "1.0.35"
+version = "1.0.38"
 dependencies = [
  "blake3",
  "eframe",
@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "supercopy-peer"
-version = "1.0.35"
+version = "1.0.38"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
