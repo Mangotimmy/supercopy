@@ -1,25 +1,234 @@
 <!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>跨裝置檔案傳輸｜SuperCopy</title><meta name="description" content="SuperCopy Windows 檔案傳輸工具的功能介紹、下載與使用指南。"><link rel="stylesheet" href="styles.css"><script defer src="motion.js"></script></head><body><a class="skip" href="#main">跳至主要內容</a><header><nav class="frame" aria-label="主要導覽"><a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a><div class="links"><a href="./#features">功能</a><a href="requirements.html">系統需求</a><a href="troubleshooting.html">故障排解</a><a href="donate.html">贊助</a><a class="nav-dl" href="./#download">下載 ↓</a></div></nav></header><main id="main"><section class="hero"><div class="frame hero-grid"><div><p class="eyebrow">SuperCopy for Windows</p><h1>從這台電腦，<br><em>傳到下一站。</em></h1><p class="lead">從桌面的資料夾到另一台電腦、手機或遠端站點，在同一個工作區安排傳輸。</p><div class="actions"><a class="button primary" href="#download">下載 Windows 版 ↓</a><a class="button secondary" href="#features">探索功能</a></div></div><figure class="hero-figure"><div class="folder" aria-hidden="true"><i></i><i></i><b>⇄</b></div><img src="images/transfer-actions.png" width="1272" height="272" alt="傳輸頁可加入檔案、資料夾、遠端站點或輸入分享碼"></figure></div></section>
-<section id="features" class="frame story"><div class="reveal"><p class="eyebrow">本機與遠端</p><h2>整個資料夾，<br>一次加入。</h2><p>選好來源與目的地，將大量小檔案排進同一批工作。執行時查看逐檔進度，完成後再到結果清單核對。</p></div><figure class="screen reveal"><img loading="lazy" src="images/new-transfer.png" alt="新增傳輸視窗中的檔案、資料夾與目的地選擇"></figure></section>
-<section class="soft"><div class="frame story reverse"><div class="reveal"><p class="eyebrow">工作區外觀</p><h2>讓進度清楚，<br>也讓桌面透光。</h2><p>從「外觀與字體」選擇適合螢幕的材質。Liquid Glass 強調卡片邊緣的光影；Acrylic 在支援的環境中模糊視窗後方的桌面。</p></div><figure class="screen reveal"><img loading="lazy" src="images/appearance.png" alt="外觀設定中的背景材質選單，已選擇 Acrylic 桌面模糊"></figure></div></section>
-<section class="frame section"><h2>傳輸功能</h2>      <div class="feature-grid">
-        <article><span class="feature-icon" aria-hidden="true">▤</span><h3>大量小檔案</h3><p>把整個資料夾加入傳輸，從進行中與已完成清單查看每個檔案的去向。</p><details><summary>使用說明<span class="sr-only"> · 大量小檔案</span></summary><p>再次執行同一批工作時，可依大小與日期略過既有檔案。需要逐檔核對內容時，可在設定中啟用雜湊驗證。</p></details></article>
-        <article><span class="feature-icon" aria-hidden="true">⇄</span><h3>兩部電腦雙向互傳</h3><p>選擇附近電腦或輸入對方的分享碼。連線後，雙方都能加入檔案並傳送。</p><details><summary>使用說明<span class="sr-only"> · 兩部電腦雙向互傳</span></summary><p>小檔案會分批送出，等候一批確認時仍可傳送下一批。傳輸畫面分別顯示準備進度、目前檔案與已完成項目。</p></details></article>
-        <article><span class="feature-icon" aria-hidden="true">↓</span><h3>手機瀏覽器下載</h3><p>在一般網頁分享模式開啟下載網址，手機即可透過瀏覽器取用分享的檔案。</p><details><summary>使用說明<span class="sr-only"> · 手機瀏覽器下載</span></summary><p>選取多個檔案時，可選 ZIP 或 7-Zip 打包下載。選 ZIP 方便使用系統內建解壓縮工具，選 7-Zip 則需相容的解壓縮程式。</p></details></article>
-        <article><span class="feature-icon" aria-hidden="true">⌘</span><h3>遠端站點之間複製</h3><p>在雙窗格分別開啟來源與目的站點，選取檔案或資料夾後執行複製。</p><details><summary>使用說明<span class="sr-only"> · 遠端站點之間複製</span></summary><p>可在不同站點之間透過 SuperCopy 中繼傳輸。傳給已連線的電腦時，來源會先暫存到本機，請預留磁碟空間。</p></details></article>
-        <article><span class="feature-icon" aria-hidden="true">▥</span><h3>傳送時打包與解壓縮</h3><p>在雙向傳輸中，可選擇把來源資料夾打包成 ZIP，方便對方整批保存。</p><details><summary>使用說明<span class="sr-only"> · 傳送時打包與解壓縮</span></summary><p>想直接使用資料夾內容時，可選擇在接收端解壓縮到目的地。開始傳輸前，先確認目的資料夾與可用空間。</p></details></article>
-        <article><span class="feature-icon" aria-hidden="true">↳</span><h3>檔案總管右鍵拖曳</h3><p>安裝 x64 版本並啟用檔案總管整合，即可從原本的資料夾開始複製。</p><details><summary>使用說明<span class="sr-only"> · 檔案總管右鍵拖曳</span></summary><p>按住滑鼠右鍵把檔案拖到目的資料夾，放開後選擇「Copy here with SuperCopy」。安裝程式已內含所需的 Shell DLL。</p></details></article>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SuperCopy v1.0.39｜跨裝置高速檔案傳輸工具</title>
+  <meta name="description" content="SuperCopy v1.0.39 原生 Windows 7–11 檔案傳輸工具：128 連線 TCP+UDP 混合 P2P、手機互傳、Liquid Glass 與 6 套互動節慶主題。">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="motion.js"></script>
+  <script defer src="i18n.js"></script>
+</head>
+<body data-page="idx">
+  <a class="skip" href="#main" data-i18n="nav.skip">跳至主要內容</a>
+  <header>
+    <nav class="frame" aria-label="主要導覽">
+      <a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a>
+      <div class="links">
+        <a href="./#features" data-i18n="nav.features">功能</a>
+        <a href="requirements.html" data-i18n="nav.requirements">系統需求</a>
+        <a href="troubleshooting.html" data-i18n="nav.troubleshooting">故障排解</a>
+        <a href="donate.html" data-i18n="nav.donate">贊助</a>
+        <a class="nav-dl" href="./#download" data-i18n="nav.download">下載 ↓</a>
+        <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch to English">English</button>
       </div>
-</section>    <section class="section download-section" id="download" aria-labelledby="download-title">
-      <div class="frame">
-        <h2 id="download-title">下載 SuperCopy</h2>
-        <p class="download-note">v1.0.33 適用於 Intel 與 AMD 的 x64 電腦，安裝程式內含檔案總管右鍵拖曳擴充功能。可直接從本站下載。</p>
-        <div class="actions">
-          <a class="button primary" href="./downloads/v1.0.33/SuperCopy-Setup-win-x64.exe">下載 x64 安裝程式 ↓</a>
-          <a class="button secondary" href="./downloads/v1.0.33/SHA256SUMS.txt">SHA-256 校驗檔</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="frame hero-grid">
+        <div class="hero-entrance">
+          <p class="eyebrow">
+            <span data-i18n="idx.eyebrow">SuperCopy for Windows · macOS · Linux</span>
+            <span class="version-pill">v1.0.39</span>
+          </p>
+          <h1 data-i18n-html="idx.hero_h1">從這台電腦，<br><em>傳到下一站。</em></h1>
+          <p class="lead" data-i18n="idx.hero_lead">從十萬個零碎小檔案的本機複製、128 連線 TCP+UDP 混合高速雙向互傳，到手機快傳與遠端站點管理，都在同一個原生 Liquid Glass 工作區完成。</p>
+          <div class="actions">
+            <a class="button primary" href="#download" data-i18n="idx.cta_dl">下載 v1.0.39 ↓</a>
+            <a class="button secondary" href="#features" data-i18n="idx.cta_explore">探索功能</a>
+          </div>
+          <div class="hero-badges">
+            <span data-i18n="idx.badge_win">Win 7 SP1 → Win 11 原生執行檔</span>
+            <span data-i18n="idx.badge_p2p">128 連線 TCP+UDP 混合串流</span>
+            <span data-i18n="idx.badge_daily">開機啟動 · 系統匣 · 全域快捷鍵</span>
+            <span data-i18n="idx.badge_xplat">Windows · macOS · Linux</span>
+          </div>
         </div>
-        <details><summary>如何核對下載的安裝程式？</summary><p>在下載資料夾開啟 PowerShell，執行下列指令。輸出的雜湊值應與校驗檔中的 64 位十六進位值相同。</p><code>Get-FileHash .\SuperCopy-Setup-win-x64.exe -Algorithm SHA256</code></details>
-        <div class="release-links"><a href="https://github.com/Mangotimmy/supercopy/releases/tag/v1.0.33">GitHub 版本說明（限專案成員）↗</a><a href="https://github.com/Mangotimmy/supercopy/releases">歷史版本（限專案成員）↗</a></div>
+        <figure class="hero-figure">
+          <img class="hero-art" src="images/hero-fluent-transfer.jpg" width="1280" height="720" fetchpriority="high" decoding="async" alt="SuperCopy Liquid Glass 3D 檔案高速串流視覺圖">
+          <img class="hero-strip" src="images/transfer-actions.png" width="1272" height="272" decoding="async" alt="傳輸頁可加入檔案、資料夾、遠端站點或輸入分享碼">
+        </figure>
       </div>
     </section>
-</main><footer class="frame"><a class="brand" href="./">SuperCopy</a><span>Windows 檔案傳輸工具</span><a href="./#download">下載與校驗檔 ↗</a></footer></body></html>
+
+    <section class="frame story">
+      <div class="reveal">
+        <p class="eyebrow" data-i18n="idx.story1_eye">本機與遠端佇列</p>
+        <h2 data-i18n-html="idx.story1_h2">整個資料夾，<br>一次加入。</h2>
+        <p data-i18n="idx.story1_p">拖放整個資料夾、按 Ctrl+V 直接貼上檔案總管已複製的檔案，或一鍵選取常用目的地。傳輸時查看逐檔速率，完成後自動開啟目的地資料夾，並可啟用 BLAKE3 / SHA-256 校驗。</p>
+      </div>
+      <figure class="screen reveal">
+        <img loading="lazy" decoding="async" src="images/new-transfer.png" alt="新增傳輸視窗中的檔案、資料夾與目的地選擇">
+      </figure>
+    </section>
+
+    <section class="soft">
+      <div class="frame story reverse">
+        <div class="reveal">
+          <p class="eyebrow" data-i18n="idx.story2_eye">128 連線 P2P 與手機互傳</p>
+          <h2 data-i18n-html="idx.story2_h2">區網、跨網與手機，<br>全雙工極速串流。</h2>
+          <p data-i18n="idx.story2_p">全新 TCP + UDP Hybrid 混合並行串流最高支援 128 條動態分工連線，UDP 受阻時自動無縫退回 TCP。可透過區網探索、WAN 分享碼，或 Android Quick Share、LocalSend v2 與手機瀏覽器 ZIP/7z 下載互傳檔案。</p>
+        </div>
+        <figure class="screen reveal">
+          <img loading="lazy" decoding="async" src="images/p2p-hybrid-stream.jpg" width="1280" height="720" alt="桌機、筆電與手機之間的 TCP+UDP 混合雙向高速 P2P 檔案串流">
+        </figure>
+      </div>
+    </section>
+
+    <section class="frame story">
+      <div class="reveal">
+        <p class="eyebrow" data-i18n="idx.story3_eye">Liquid Glass 與 6 套互動節慶主題</p>
+        <h2 data-i18n-html="idx.story3_h2">進度清晰透光，<br>節日更有驚喜。</h2>
+        <p data-i18n="idx.story3_p">自由切換 Liquid Glass、Windows 11 Mica、Mica Alt 與 Acrylic 材質，並支援觸控與手寫筆慣性捲動。內建春節、復活節、櫻花季、中秋、萬聖節與聖誕節 6 套互動節慶主題——點擊雪人還能敲成雪球滾出再彈回原位！</p>
+      </div>
+      <figure class="screen reveal">
+        <img loading="lazy" decoding="async" src="images/seasonal-showcase.jpg" width="1280" height="720" alt="SuperCopy 6 套節慶主題與 3D 互動吉祥物展示（雪人、燈籠、彩蛋、櫻花、玉兔與南瓜）">
+      </figure>
+    </section>
+
+    <section class="soft">
+      <div class="frame story reverse">
+        <div class="reveal">
+          <p class="eyebrow" data-i18n="idx.story4_eye">外觀與日常效率</p>
+          <h2 data-i18n-html="idx.story4_h2">貼合桌面質感，<br>開機即刻待命。</h2>
+          <p data-i18n="idx.story4_p">支援開機自動啟動並常駐系統匣、單擊系統匣切換視窗、在任何軟體按 Ctrl+Alt+S 全域喚出 SuperCopy，以及一鍵匯出／匯入 JSON 設定檔備份。</p>
+        </div>
+        <figure class="screen reveal">
+          <img loading="lazy" decoding="async" src="images/appearance.png" alt="外觀設定中的背景材質選單，已選擇 Acrylic 桌面模糊">
+        </figure>
+      </div>
+    </section>
+
+    <section id="features" class="frame section">
+      <h2 class="reveal" data-i18n="idx.feat_h2">專為日常高速與穩定打造</h2>
+      <p class="section-lead reveal" data-i18n="idx.feat_lead">v1.0.39 從十萬小檔案引擎、跨裝置混合串流到開機常駐與日常快捷體驗，全以零外部相依原生打造。</p>
+      <div class="feature-grid">
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">▤</span>
+          <h3 data-i18n="idx.f1_h3">十萬級小檔案引擎</h3>
+          <p data-i18n="idx.f1_p">雙通道批次排程、緩衝日誌與 ReFS / Dev Drive 區塊複製，處理大量零碎小檔案依然流暢不卡頓。</p>
+          <details>
+            <summary data-i18n="idx.f1_sum">使用說明</summary>
+            <p data-i18n="idx.f1_det">在差異模式可依大小與日期略過未變更檔案，傳輸進行中可直接排入下一批工作，並可選擇完成後自動清除佇列或自動開啟目的資料夾。</p>
+          </details>
+        </article>
+
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">⇄</span>
+          <h3 data-i18n="idx.f2_h3">TCP + UDP 混合 128 連線 P2P</h3>
+          <p data-i18n="idx.f2_p">區網與 WAN 分享碼均支援最高 128 連線動態竊取分工，雙方可同時傳送檔案與同步剪貼簿。</p>
+          <details>
+            <summary data-i18n="idx.f2_sum">使用說明</summary>
+            <p data-i18n="idx.f2_det">兼具 TCP 穩定度與 UDP 高吞吐，UDP 受防火牆阻擋時自動退回 TCP。支援傳送前 ZIP 打包、接收後自動解壓縮與端對端 SHA-256 驗證。</p>
+          </details>
+        </article>
+
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">⚡</span>
+          <h3 data-i18n="idx.f3_h3">開機啟動與日常效率工具</h3>
+          <p data-i18n="idx.f3_p">開機自動啟動、常駐系統匣、單擊切換、全域喚出快捷鍵、剪貼簿一鍵貼上與 JSON 設定備份還原。</p>
+          <details>
+            <summary data-i18n="idx.f3_sum">使用說明</summary>
+            <p data-i18n="idx.f3_det">於「行為」設定或安裝程式開啟免管理員 HKCU 開機啟動；於任何視窗按 Ctrl+Alt+S 喚出／隱藏主視窗，按 Ctrl+V 直接貼上已複製檔案，並自動記憶上次工作區分頁。</p>
+          </details>
+        </article>
+
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">↓</span>
+          <h3 data-i18n="idx.f4_h3">手機快傳與網頁遠端下載</h3>
+          <p data-i18n="idx.f4_p">支援 Android Quick Share、LocalSend v2 與手機瀏覽器免裝 App 下載，跨平台傳檔零門檻。</p>
+          <details>
+            <summary data-i18n="idx.f4_sum">使用說明</summary>
+            <p data-i18n="idx.f4_det">開啟「手機分享待命」即可隨時接收手機送來的相片與檔案；一般網頁分享支援多檔自動打包為 ZIP 或 7-Zip 下載。</p>
+          </details>
+        </article>
+
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">❄</span>
+          <h3 data-i18n="idx.f5_h3">6 套互動節慶主題與彩蛋</h3>
+          <p data-i18n="idx.f5_p">內建春節、復活節、櫻花季、中秋、萬聖節與聖誕節 3D 主題，點擊空白頁吉祥物會變身滾動再彈回。</p>
+          <details>
+            <summary data-i18n="idx.f5_sum">使用說明</summary>
+            <p data-i18n="idx.f5_det">點擊雪人會觸發敲擊特效、化作雪球滾出並留下雪花軌跡再彈回原位（所有 6 個節日皆有專屬滾動球體）；連點左上角標題 5 下即可解鎖隱藏彩蛋預覽全部主題。</p>
+          </details>
+        </article>
+
+        <article class="reveal">
+          <span class="feature-icon" aria-hidden="true">⌘</span>
+          <h3 data-i18n="idx.f6_h3">遠端站點、總管整合與診斷</h3>
+          <p data-i18n="idx.f6_p">雙窗格支援 SMB、FTP/FTPS、SFTP、WebDAV 與 NFS，含路徑自動修正、右鍵拖曳與崩潰診斷工具。</p>
+          <details>
+            <summary data-i18n="idx.f6_sum">使用說明</summary>
+            <p data-i18n="idx.f6_det">在檔案總管按住滑鼠右鍵拖曳即可選擇「Copy here with SuperCopy」；內建 Crash Guard 與 Windows 診斷排解工具，快速排查防火牆與遠端登入問題。</p>
+          </details>
+        </article>
+      </div>
+    </section>
+
+    <section class="section download-section" id="download" aria-labelledby="download-title">
+      <div class="frame">
+        <h2 id="download-title" class="reveal" data-i18n="idx.dl_h2">下載 SuperCopy v1.0.39</h2>
+        <p class="download-note reveal" data-i18n="idx.dl_note">官方多平台建置與 SHA-256 校驗檔統一發布於 GitHub Releases，支援 Windows、macOS 與 Linux。</p>
+
+        <div class="dl-grid">
+          <div class="dl-card featured reveal">
+            <h3 data-i18n="idx.dl_win_h3">Windows（主力推薦）</h3>
+            <p class="dl-meta" data-i18n="idx.dl_win_meta">Windows 7 SP1 → Windows 11 · 支援 x64、x86 與 ARM64 · 內含檔案總管右鍵拖曳擴充與開機啟動選項。</p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-x64.exe" data-i18n="idx.dl_win_btn">下載 Windows x64 安裝程式 ↓</a>
+            </div>
+            <div class="dl-sublinks">
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-InnoSetup-win-x64.exe" data-i18n="idx.dl_win_inno">Inno Setup (x64)</a>
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-win-x64.exe" data-i18n="idx.dl_win_port">免安裝攜帶版 (x64)</a>
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-x86.exe" data-i18n="idx.dl_win_x86">x86 安裝版</a>
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-Setup-win-arm64.exe" data-i18n="idx.dl_win_arm">ARM64 安裝版</a>
+            </div>
+          </div>
+
+          <div class="dl-card reveal">
+            <h3 data-i18n="idx.dl_mac_h3">macOS 跨平台版</h3>
+            <p class="dl-meta" data-i18n="idx.dl_mac_meta">原生 macOS 跨裝置 P2P 與高速檔案複製伴侶程式，提供 Apple Silicon 與 Intel .dmg 映像檔。</p>
+            <div class="actions">
+              <a class="button secondary" href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-macos-arm64.dmg" data-i18n="idx.dl_mac_arm">macOS Apple Silicon (.dmg) ↓</a>
+            </div>
+            <div class="dl-sublinks">
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-macos-x64.dmg" data-i18n="idx.dl_mac_x64">macOS Intel x64 (.dmg)</a>
+            </div>
+          </div>
+
+          <div class="dl-card reveal">
+            <h3 data-i18n="idx.dl_lin_h3">Linux 跨平台版</h3>
+            <p class="dl-meta" data-i18n="idx.dl_lin_meta">原生 x64 桌面執行檔（附 .desktop 啟動器），支援本機與區網跨裝置高速互傳。</p>
+            <div class="actions">
+              <a class="button secondary" href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SuperCopy-linux-x64.tar.gz" data-i18n="idx.dl_lin_btn">Linux x64 (.tar.gz) ↓</a>
+            </div>
+            <div class="dl-sublinks">
+              <a href="https://github.com/Mangotimmy/supercopy/releases/latest/download/SHA256SUMS.txt" data-i18n="idx.dl_sha">下載 SHA256SUMS.txt</a>
+            </div>
+          </div>
+        </div>
+
+        <details class="reveal">
+          <summary data-i18n="idx.dl_verify_sum">如何核對下載的安裝程式校驗碼？</summary>
+          <p data-i18n="idx.dl_verify_p">將 SHA256SUMS.txt 下載至同一資料夾，並執行對應指令比對 64 位十六進位雜湊值：</p>
+          <p>Windows (PowerShell): <code>Get-FileHash .\SuperCopy-Setup-win-x64.exe -Algorithm SHA256</code></p>
+          <p>macOS / Linux: <code>shasum -a 256 SuperCopy-macos-arm64.dmg</code> · <code>sha256sum SuperCopy-linux-x64.tar.gz</code></p>
+        </details>
+
+        <div class="release-links">
+          <a href="https://github.com/Mangotimmy/supercopy/releases/tag/v1.0.39" data-i18n="idx.rel_notes">GitHub v1.0.39 版本說明 ↗</a>
+          <a href="https://github.com/Mangotimmy/supercopy/releases" data-i18n="idx.rel_all">所有歷史版本與更新紀錄 ↗</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="frame">
+    <a class="brand" href="./">SuperCopy</a>
+    <span data-i18n="footer.tagline">原生 Windows 與跨裝置高速檔案傳輸工具</span>
+    <a href="./#download" data-i18n="footer.downloads">下載與 SHA-256 校驗檔 ↗</a>
+  </footer>
+</body>
+</html>

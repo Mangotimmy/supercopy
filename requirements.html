@@ -1,2 +1,53 @@
 <!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>系統需求｜SuperCopy</title><meta name="description" content="SuperCopy Windows 檔案傳輸工具的功能介紹、下載與使用指南。"><link rel="stylesheet" href="styles.css"><script defer src="motion.js"></script></head><body><a class="skip" href="#main">跳至主要內容</a><header><nav class="frame" aria-label="主要導覽"><a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a><div class="links"><a href="./#features">功能</a><a href="requirements.html">系統需求</a><a href="troubleshooting.html">故障排解</a><a href="donate.html">贊助</a><a class="nav-dl" href="./#download">下載 ↓</a></div></nav></header><main id="main"><div class="frame guide"><a class="back" href="./">← SuperCopy 首頁</a><h1>系統需求</h1><p class="lead">目前官網提供 v1.0.33 的 Windows x64 安裝程式。</p><dl><dt>處理器與作業系統</dt><dd>此安裝程式適用於 64 位元 Intel 或 AMD Windows 電腦。請在 Windows「系統資訊」確認系統類型為 x64。</dd><dt>Windows 7 SP1</dt><dd>此版本使用 Win7 建置目標，已檢查啟動匯入的 API。乾淨 Windows 7 SP1 實機上的安裝及傳輸仍待驗證。</dd><dt>網路與磁碟空間</dt><dd>本機複製可離線使用。電腦互傳需要雙方能建立連線；從遠端站點暫存或解壓縮時，請為來源副本與輸出檔預留空間。</dd><dt>檔案總管與桌面材質</dt><dd>x64 版內含檔案總管右鍵拖曳擴充。桌面模糊依 Windows 版本、透明效果設定及實際渲染模式而定。</dd></dl><a class="button primary" href="./#download">前往下載 ↓</a></div></main><footer class="frame"><a class="brand" href="./">SuperCopy</a><span>Windows 檔案傳輸工具</span><a href="./#download">下載與校驗檔 ↗</a></footer></body></html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>系統需求｜SuperCopy</title>
+  <meta name="description" content="SuperCopy v1.0.39 Windows、macOS 與 Linux 系統需求與相容性說明。">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="motion.js"></script>
+  <script defer src="i18n.js"></script>
+</head>
+<body data-page="req">
+  <a class="skip" href="#main" data-i18n="nav.skip">跳至主要內容</a>
+  <header>
+    <nav class="frame" aria-label="主要導覽">
+      <a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a>
+      <div class="links">
+        <a href="./#features" data-i18n="nav.features">功能</a>
+        <a href="requirements.html" aria-current="page" data-i18n="nav.requirements">系統需求</a>
+        <a href="troubleshooting.html" data-i18n="nav.troubleshooting">故障排解</a>
+        <a href="donate.html" data-i18n="nav.donate">贊助</a>
+        <a class="nav-dl" href="./#download" data-i18n="nav.download">下載 ↓</a>
+        <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch to English">English</button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <div class="frame guide hero-entrance">
+      <a class="back" href="./" data-i18n="back.home">← SuperCopy 首頁</a>
+      <h1 data-i18n="req.h1">系統需求</h1>
+      <p class="lead" data-i18n="req.lead">SuperCopy v1.0.39 提供 Windows（x64 / x86 / ARM64）原生建置，以及 macOS 與 Linux 跨平台伴侶程式。</p>
+      <dl>
+        <dt data-i18n="req.dt1">Windows（主力桌面版）</dt>
+        <dd data-i18n="req.dd1">支援 Windows 7 SP1 至 Windows 11（64 位元 x64、32 位元 x86 與 ARM64）。無需安裝任何額外執行時期套件，單一原生 Win32 + Direct2D 執行檔離線即用。</dd>
+        <dt data-i18n="req.dt2">Windows 7 SP1 相容性</dt>
+        <dd data-i18n="req.dd2">Windows x64 發行版以 Win7 SP1 為建置目標，所有 Win8+/Win11 新 API（d3d11、dcomp、DwmSetWindowAttribute）均採動態載入；切換「純 CPU 模式」時完全隔離硬體 GPU。</dd>
+        <dt data-i18n="req.dt3">macOS 與 Linux 跨平台版</dt>
+        <dd data-i18n="req.dd3">支援 macOS 13+（Apple Silicon arm64 與 Intel x64 .dmg）及 64 位元 Linux（GTK3 / XCB .tar.gz），可與 Windows 主機直接進行 LAN / WAN 高速 P2P 檔案互傳。</dd>
+        <dt data-i18n="req.dt4">網路、檔案總管整合與桌面材質</dt>
+        <dd data-i18n="req.dd4">本機複製完全離線運作。區網／跨網互傳需要網路互通（內建一鍵防火牆放行診斷）。Windows x64 安裝程式內含檔案總管右鍵拖曳 Shell DLL；Mica / Acrylic 透明效果依 Windows 11 系統透明設定與渲染模式而定。</dd>
+      </dl>
+      <a class="button primary" href="./#download" data-i18n="req.cta">前往下載 ↓</a>
+    </div>
+  </main>
+
+  <footer class="frame">
+    <a class="brand" href="./">SuperCopy</a>
+    <span data-i18n="footer.tagline">原生 Windows 與跨裝置高速檔案傳輸工具</span>
+    <a href="./#download" data-i18n="footer.downloads">下載與 SHA-256 校驗檔 ↗</a>
+  </footer>
+</body>
+</html>
