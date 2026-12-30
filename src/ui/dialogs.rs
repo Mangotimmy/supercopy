@@ -431,6 +431,85 @@ pub fn browse_for_folder(owner: HWND) -> Option<String> {
     show_open_dialog(owner, true, false).into_iter().next()
 }
 
+/// Native `IFileSaveDialog` JSON picker for exporting SuperCopy settings backups.
+pub fn save_json_file(owner: HWND, default_name: &str) -> Option<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+        SIGDN_FILESYSPATH,
+    };
+
+    let dialog: IFileSaveDialog =
+        unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let specs = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("JSON Settings (*.json)"),
+            pszSpec: w!("*.json"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    let def_w = crate::core::path_utils::to_wide(default_name);
+    let ext_w = crate::core::path_utils::to_wide("json");
+    unsafe {
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetDefaultExtension(PCWSTR::from_raw(ext_w.as_ptr()));
+        let _ = dialog.SetFileName(PCWSTR::from_raw(def_w.as_ptr()));
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+        }
+        if dialog.Show(owner).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        text.filter(|s| !s.trim().is_empty())
+    }
+}
+
+/// Native `IFileOpenDialog` JSON picker for importing SuperCopy settings backups.
+pub fn open_json_file(owner: HWND) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    };
+
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let specs = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("JSON Settings (*.json)"),
+            pszSpec: w!("*.json"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    unsafe {
+        let _ = dialog.SetFileTypes(&specs);
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        }
+        if dialog.Show(owner).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        text.filter(|s| !s.trim().is_empty())
+    }
+}
+
 /// Extracts every path from an `HDROP` and releases it (port of the `DragQueryFileW` loop).
 ///
 /// The caller owns `drop`; this function always calls `DragFinish`.

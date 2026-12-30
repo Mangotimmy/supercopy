@@ -71,6 +71,11 @@ pub enum SettingId {
     ShortcutToggleGraph,
     ShortcutEditPath,
     ShortcutReset,
+    GlobalHotkeyEnabled,
+    GlobalHotkey,
+    SettingsExport,
+    SettingsImport,
+    SettingsResetAll,
     // Page 1: Transfer (29)
     PresetBalanced,
     PresetNvme,
@@ -141,7 +146,15 @@ pub enum SettingId {
     SharedOpenDest,
     WipeAndDelete,
     NsaWipe,
-    // Page 4: Behavior (16)
+    // Page 4: Behavior (24)
+    StartWithWindows,
+    StartMinimizedToTray,
+    SingleClickTrayToggle,
+    ConfirmExitDuringTransfer,
+    OpenDestOnComplete,
+    AutoClearCompleted,
+    RememberLastTab,
+    ClipboardQuickPastePrompt,
     MinimizeToTray,
     CloseToTray,
     ShowNotifications,
@@ -503,6 +516,7 @@ impl SettingId {
                 | SettingId::ShortcutToggleConsole
                 | SettingId::ShortcutToggleGraph
                 | SettingId::ShortcutEditPath
+                | SettingId::GlobalHotkey
         )
     }
 
@@ -656,6 +670,8 @@ pub enum SettingsAction {
     SetGlassStrength(f32),
     OpenLogDir,
     TestWebhook,
+    ExportSettings,
+    ImportSettings,
     ConfirmRestoreDefaults,
 }
 
@@ -1592,6 +1608,50 @@ impl SettingsViewState {
                     accent: false,
                     disabled_reason: None,
                 });
+                rows.push(SettingRowKind::Section(
+                    t("settings.shortcuts.global_heading").to_owned(),
+                ));
+                rows.push(toggle_row(
+                    SettingId::GlobalHotkeyEnabled,
+                    t("settings.shortcuts.global_enable"),
+                    "",
+                    s.global_hotkey_enabled,
+                    None,
+                ));
+                rows.push(text_row(
+                    SettingId::GlobalHotkey,
+                    t("settings.shortcuts.global_chord"),
+                    "",
+                    s.global_hotkey.clone(),
+                    None,
+                ));
+                rows.push(SettingRowKind::Section(
+                    t("settings.backup.heading").to_owned(),
+                ));
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::SettingsExport,
+                    label: t("settings.backup.export").to_owned(),
+                    desc: String::new(),
+                    button_text: t("settings.backup.export").to_owned(),
+                    accent: false,
+                    disabled_reason: None,
+                });
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::SettingsImport,
+                    label: t("settings.backup.import").to_owned(),
+                    desc: String::new(),
+                    button_text: t("settings.backup.import").to_owned(),
+                    accent: false,
+                    disabled_reason: None,
+                });
+                rows.push(SettingRowKind::ActionButton {
+                    id: SettingId::SettingsResetAll,
+                    label: t("settings.backup.reset").to_owned(),
+                    desc: String::new(),
+                    button_text: t("settings.backup.reset").to_owned(),
+                    accent: false,
+                    disabled_reason: None,
+                });
             }
             1 => {
                 // Page 1: Transfer (all 29 controls + descriptions)
@@ -2063,7 +2123,66 @@ impl SettingsViewState {
                 ));
             }
             4 => {
-                // Page 4: Behavior (all 16 controls)
+                // Page 4: Behavior (Startup & Everyday Ergonomics + Automation)
+                rows.push(SettingRowKind::Section(
+                    t("settings.behavior.startup_heading").to_owned(),
+                ));
+                rows.push(toggle_row(
+                    SettingId::StartWithWindows,
+                    t("settings.behavior.start_with_windows"),
+                    "",
+                    s.start_with_windows,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::StartMinimizedToTray,
+                    t("settings.behavior.start_minimized_to_tray"),
+                    "",
+                    s.start_minimized_to_tray,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::SingleClickTrayToggle,
+                    t("settings.behavior.single_click_tray"),
+                    "",
+                    s.single_click_tray_toggle,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::ConfirmExitDuringTransfer,
+                    t("settings.behavior.confirm_exit_transfer"),
+                    "",
+                    s.confirm_exit_during_transfer,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::OpenDestOnComplete,
+                    t("settings.behavior.open_dest_on_complete"),
+                    "",
+                    s.open_dest_on_complete,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::AutoClearCompleted,
+                    t("settings.behavior.auto_clear_completed"),
+                    "",
+                    s.auto_clear_completed,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::RememberLastTab,
+                    t("settings.behavior.remember_last_tab"),
+                    "",
+                    s.remember_last_tab,
+                    None,
+                ));
+                rows.push(toggle_row(
+                    SettingId::ClipboardQuickPastePrompt,
+                    t("settings.behavior.clipboard_quick_paste"),
+                    "",
+                    s.clipboard_quick_paste_prompt,
+                    None,
+                ));
                 rows.push(toggle_row(
                     SettingId::MinimizeToTray,
                     t("settings.behavior.minimize"),
@@ -5733,6 +5852,16 @@ impl SettingsViewState {
             SettingId::ShortcutToggleConsole => settings.shortcut_toggle_console = trimmed.to_owned(),
             SettingId::ShortcutToggleGraph => settings.shortcut_toggle_graph = trimmed.to_owned(),
             SettingId::ShortcutEditPath => settings.shortcut_edit_path = trimmed.to_owned(),
+            SettingId::GlobalHotkey => {
+                match crate::platform::hotkey::parse_hotkey_chord(trimmed) {
+                    Ok(chord) => {
+                        settings.global_hotkey = crate::platform::hotkey::format_hotkey_chord(chord);
+                    }
+                    Err(err) => {
+                        self.validation_toast = Some(err);
+                    }
+                }
+            }
             SettingId::IncludeFilter => settings.filter_include_files = trimmed.to_owned(),
             SettingId::ExcludeFiles => settings.filter_exclude_files = trimmed.to_owned(),
             SettingId::ExcludeFolders => settings.filter_exclude_folders = trimmed.to_owned(),
@@ -6827,6 +6956,9 @@ impl SettingsViewState {
             SettingId::BackgroundImageBrowse => return SettingsAction::BrowseBackgroundImage,
             SettingId::OpenLogDir => return SettingsAction::OpenLogDir,
             SettingId::WebhookTest => return SettingsAction::TestWebhook,
+            SettingId::SettingsExport => return SettingsAction::ExportSettings,
+            SettingId::SettingsImport => return SettingsAction::ImportSettings,
+            SettingId::SettingsResetAll => return SettingsAction::ConfirmRestoreDefaults,
             SettingId::ShellInstall => return SettingsAction::ShellInstall,
             SettingId::ShellUninstall => return SettingsAction::ShellUninstall,
             SettingId::ShellElevate => return SettingsAction::ShellElevate,
@@ -6859,6 +6991,7 @@ impl SettingsViewState {
                 settings.shortcut_toggle_console = def.shortcut_toggle_console;
                 settings.shortcut_toggle_graph = def.shortcut_toggle_graph;
                 settings.shortcut_edit_path = def.shortcut_edit_path;
+                settings.global_hotkey = def.global_hotkey;
             }
             SettingId::FontReset => {
                 settings.custom_font_name.clear();
@@ -6948,6 +7081,33 @@ impl SettingsViewState {
             SettingId::SharedOpenDest => settings.shared_open_dest = !settings.shared_open_dest,
             SettingId::WipeAndDelete => settings.wipe_and_delete = !settings.wipe_and_delete,
             SettingId::NsaWipe => settings.nsa_wipe = !settings.nsa_wipe,
+            SettingId::GlobalHotkeyEnabled => {
+                settings.global_hotkey_enabled = !settings.global_hotkey_enabled
+            }
+            SettingId::StartWithWindows => {
+                settings.start_with_windows = !settings.start_with_windows
+            }
+            SettingId::StartMinimizedToTray => {
+                settings.start_minimized_to_tray = !settings.start_minimized_to_tray
+            }
+            SettingId::SingleClickTrayToggle => {
+                settings.single_click_tray_toggle = !settings.single_click_tray_toggle
+            }
+            SettingId::ConfirmExitDuringTransfer => {
+                settings.confirm_exit_during_transfer = !settings.confirm_exit_during_transfer
+            }
+            SettingId::OpenDestOnComplete => {
+                settings.open_dest_on_complete = !settings.open_dest_on_complete
+            }
+            SettingId::AutoClearCompleted => {
+                settings.auto_clear_completed = !settings.auto_clear_completed
+            }
+            SettingId::RememberLastTab => {
+                settings.remember_last_tab = !settings.remember_last_tab
+            }
+            SettingId::ClipboardQuickPastePrompt => {
+                settings.clipboard_quick_paste_prompt = !settings.clipboard_quick_paste_prompt
+            }
             SettingId::MinimizeToTray => settings.minimize_to_tray = !settings.minimize_to_tray,
             SettingId::CloseToTray => settings.close_to_tray = !settings.close_to_tray,
             SettingId::ShowNotifications => settings.show_notifications = !settings.show_notifications,

@@ -1,6 +1,6 @@
 [package]
 name = "supercopy-app"
-version = "1.0.38"
+version = "1.0.39"
 edition = "2021"
 description = "Full cross-platform SuperCopy Main App (macOS & Linux) with parallel small-file copy engine, 7 workspaces, Nearby PC discovery, 6-digit PIN pairing, and Remember PC"
 license = "MIT"

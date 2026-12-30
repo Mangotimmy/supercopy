@@ -3,7 +3,7 @@
 
 #define MyAppName "SuperCopy"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.38"
+  #define MyAppVersion "1.0.39"
 #endif
 #define MyAppPublisher "SuperCopy Authors"
 #define MyAppURL "https://mangotimmy.github.io/supercopy/"
@@ -37,6 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "contextmenu"; Description: "Add 'Copy with SuperCopy' to Windows Explorer context menu"; GroupDescription: "Shell Integration:"
 Name: "rightdrag"; Description: "Install the Explorer right-drag menu (Shell DLL)"; GroupDescription: "Shell Integration:"; Flags: unchecked
+Name: "autostart"; Description: "Launch SuperCopy automatically when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
 Source: "..\dist\SuperCopy.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -67,6 +68,7 @@ Root: HKA; Subkey: "Software\Classes\CLSID\{{A61E7318-4EA2-4FA2-8117-5CD9D4A934F
 Root: HKA; Subkey: "Software\Classes\CLSID\{{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}\InprocServer32"; ValueType: string; ValueData: "{app}\SuperCopyShell.dll"; Tasks: rightdrag
 Root: HKA; Subkey: "Software\Classes\CLSID\{{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Tasks: rightdrag
 Root: HKA; Subkey: "Software\Classes\Directory\shellex\DragDropHandlers\SuperCopy"; ValueType: string; ValueData: "{{A61E7318-4EA2-4FA2-8117-5CD9D4A934F8}"; Flags: uninsdeletekey; Tasks: rightdrag
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SuperCopy"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--show-tour"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

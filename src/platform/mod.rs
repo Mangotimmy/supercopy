@@ -6,6 +6,7 @@
 
 pub mod activation;
 pub mod agent_cli;
+pub mod autostart;
 pub mod block_clone;
 pub mod console;
 pub mod cpu_info;
@@ -18,6 +19,7 @@ pub mod drives;
 pub mod file_history;
 pub mod folder_watch;
 pub mod gpu_compute;
+pub mod hotkey;
 pub mod instance;
 pub mod ioring_rio;
 pub mod jobs;

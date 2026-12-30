@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Packs Nano Banana seasonal decoration sheets & ambient backdrops into offline `assets\seasonal_decor.scpak` (`SCDEC001`).
   Uses built-in .NET `System.Drawing` (zero external dependencies) with chroma-key alpha matting,
@@ -7,6 +7,7 @@
 #>
 param(
     [string]$SourceDir = "C:\Users\mangoau\.gemini\antigravity\brain\b28dae78-603e-4014-a010-5e14c49c70a9",
+    [string]$ActionOrbsSheet = "C:\Users\mangoau\.gemini\antigravity\brain\e748e5ff-dfbd-4574-b2e2-0b018b1f05f5\seasonal_rolling_orbs_sheet_1798620278457.jpg",
     [string]$OutPath = "c:\Users\mangoau\DeskBox\my_desktop\supercopy\assets\seasonal_decor.scpak"
 )
 
@@ -168,6 +169,77 @@ public static class DecorPacker {
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.DrawImage(cell, new RectangleF(dx, dy, dw, dh), new RectangleF(minX, minY, bw, bh), GraphicsUnit.Pixel);
                 return EncodePng(finalBmp);
+            }
+        }
+    }
+
+    // Extracts existing (theme, slot) blobs from a previously packed SCDEC001 file so adding new
+    // slots (e.g. slot 7 ActionOrb) preserves existing Nano Banana art byte-for-byte.
+    public static byte[][][] LoadExistingPack(string path) {
+        if (!File.Exists(path)) return null;
+        byte[] data = File.ReadAllBytes(path);
+        if (data.Length < 16) return null;
+        string magic = System.Text.Encoding.ASCII.GetString(data, 0, 8);
+        if (magic != "SCDEC001") return null;
+        int themes = BitConverter.ToInt32(data, 8);
+        int slots = BitConverter.ToInt32(data, 12);
+        if (themes <= 0 || slots <= 0) return null;
+        int tableEnd = 16 + themes * slots * 8;
+        if (tableEnd > data.Length) return null;
+        var res = new byte[themes][][];
+        for (int t = 0; t < themes; t++) {
+            res[t] = new byte[slots][];
+            for (int s = 0; s < slots; s++) {
+                int recOff = 16 + (t * slots + s) * 8;
+                int off = BitConverter.ToInt32(data, recOff);
+                int len = BitConverter.ToInt32(data, recOff + 4);
+                if (len > 0 && off >= tableEnd && off + len <= data.Length) {
+                    byte[] blob = new byte[len];
+                    Buffer.BlockCopy(data, off, blob, 0, len);
+                    res[t][s] = blob;
+                }
+            }
+        }
+        return res;
+    }
+
+    public static byte[] RenderProceduralActionOrb(string theme, int outSize) {
+        int s = outSize * 2;
+        using (var hi = new Bitmap(s, s, PixelFormat.Format32bppArgb))
+        using (var g = Graphics.FromImage(hi)) {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            Color c1 = Color.FromArgb(255, 252, 254, 255);
+            Color c2 = Color.FromArgb(255, 198, 224, 248);
+            if (theme == "cny") {
+                c1 = Color.FromArgb(255, 255, 96, 68);
+                c2 = Color.FromArgb(255, 192, 26, 26);
+            } else if (theme == "easter") {
+                c1 = Color.FromArgb(255, 255, 206, 232);
+                c2 = Color.FromArgb(255, 166, 210, 255);
+            } else if (theme == "sakura") {
+                c1 = Color.FromArgb(255, 255, 194, 220);
+                c2 = Color.FromArgb(255, 238, 120, 174);
+            } else if (theme == "mid_autumn") {
+                c1 = Color.FromArgb(255, 255, 236, 132);
+                c2 = Color.FromArgb(255, 226, 148, 28);
+            } else if (theme == "halloween") {
+                c1 = Color.FromArgb(255, 255, 168, 48);
+                c2 = Color.FromArgb(255, 214, 76, 14);
+            }
+            using (var br = new LinearGradientBrush(new RectangleF(s*0.08f, s*0.08f, s*0.84f, s*0.84f), c1, c2, 45f)) {
+                g.FillEllipse(br, s*0.08f, s*0.08f, s*0.84f, s*0.84f);
+            }
+            using (var hiBr = new SolidBrush(Color.FromArgb(140, 255, 255, 255))) {
+                g.FillEllipse(hiBr, s*0.22f, s*0.18f, s*0.32f, s*0.20f);
+            }
+            using (var outBmp = new Bitmap(outSize, outSize, PixelFormat.Format32bppArgb))
+            using (var og = Graphics.FromImage(outBmp)) {
+                og.Clear(Color.Transparent);
+                og.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                og.DrawImage(hi, 0, 0, outSize, outSize);
+                return EncodePng(outBmp);
             }
         }
     }
@@ -429,16 +501,25 @@ $themes = @(
     @{ Id = "christmas";  Sheet = "christmas_sheet_*.jpg";   Chroma = "magenta"; Backdrop = "christmas_backdrop_*.jpg" }
 )
 
-# Slot sizes: [0]=hat 128, [1]=charm 96, [2]=sprite_a 96, [3]=sprite_b 96, [4]=corner 384, [5]=centerpiece 320, [6]=backdrop 1440x810
+# Slot sizes: [0]=hat 128, [1]=charm 96, [2]=sprite_a 96, [3]=sprite_b 96, [4]=corner 384, [5]=centerpiece 320, [6]=backdrop 1440x810, [7]=action_orb 256
 $slotSizes = @(128, 96, 96, 96, 384, 320)
 $cellCoords = @( @(0,0), @(0,1), @(0,2), @(1,0), @(1,1), @(1,2) )
 
+$existingPack = [DecorPacker]::LoadExistingPack($OutPath)
+$orbsBmp = $null
+if ($ActionOrbsSheet -and (Test-Path -LiteralPath $ActionOrbsSheet)) {
+    $orbsBmp = [System.Drawing.Bitmap]::FromFile($ActionOrbsSheet)
+}
+
 $allBlobs = New-Object System.Collections.Generic.List[byte[]]
 
-foreach ($t in $themes) {
+try {
+for ($tIdx = 0; $tIdx -lt $themes.Count; $tIdx++) {
+    $t = $themes[$tIdx]
     $sheetPath = Find-LatestFile $t.Sheet
     $bgPath = Find-LatestFile $t.Backdrop
-    Write-Host "Packing theme [$($t.Id)] sheet=$([bool]$sheetPath) backdrop=$([bool]$bgPath)"
+    $hasExisting = ($null -ne $existingPack) -and ($tIdx -lt $existingPack.Length)
+    Write-Host "Packing theme [$($t.Id)] sheet=$([bool]$sheetPath) backdrop=$([bool]$bgPath) existing=$hasExisting orbs=$([bool]$orbsBmp)"
 
     if ($sheetPath) {
         $sheetBmp = [System.Drawing.Bitmap]::FromFile($sheetPath)
@@ -450,6 +531,15 @@ foreach ($t in $themes) {
             }
         } finally {
             $sheetBmp.Dispose()
+        }
+    } elseif ($hasExisting) {
+        for ($slot = 0; $slot -lt 6; $slot++) {
+            $prev = $existingPack[$tIdx][$slot]
+            if ($null -ne $prev -and $prev.Length -gt 0) {
+                $allBlobs.Add($prev)
+            } else {
+                $allBlobs.Add([DecorPacker]::RenderProceduralSlot($t.Id, $slot, $slotSizes[$slot]))
+            }
         }
     } else {
         for ($slot = 0; $slot -lt 6; $slot++) {
@@ -466,19 +556,33 @@ foreach ($t in $themes) {
         } finally {
             $bgBmp.Dispose()
         }
+    } elseif ($hasExisting -and $existingPack[$tIdx].Length -gt 6 -and $null -ne $existingPack[$tIdx][6] -and $existingPack[$tIdx][6].Length -gt 0) {
+        $allBlobs.Add($existingPack[$tIdx][6])
     } else {
         $allBlobs.Add([byte[]]@())
     }
+
+    # Slot 7: ActionOrb (256x256 RGBA PNG) — 2x3 cell matches canonical theme order 0..=5.
+    if ($null -ne $orbsBmp) {
+        $orbRc = $cellCoords[$tIdx]
+        $orbBlob = [DecorPacker]::ExtractCellFromSheet($orbsBmp, $orbRc[0], $orbRc[1], "green", 256)
+        $allBlobs.Add($orbBlob)
+    } else {
+        $allBlobs.Add([DecorPacker]::RenderProceduralActionOrb($t.Id, 256))
+    }
+}
+} finally {
+    if ($null -ne $orbsBmp) { $orbsBmp.Dispose() }
 }
 
 # Binary format SCDEC001:
 #   [0..8]   magic "SCDEC001"
 #   [8..12]  u32 theme_count (6)
-#   [12..16] u32 slots_per_theme (7)
+#   [12..16] u32 slots_per_theme (8)
 #   [16..]   table of (theme_count * slots_per_theme) entries: (u32 offset, u32 length)
 #   [payload] concatenated PNG / JPEG bytes
 $themeCount = $themes.Count
-$slotsPerTheme = 7
+$slotsPerTheme = 8
 $headerSize = 16 + ($themeCount * $slotsPerTheme * 8)
 
 $outDir = Split-Path -Parent $OutPath

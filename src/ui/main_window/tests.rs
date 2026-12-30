@@ -349,3 +349,38 @@ fn peer_disconnected_event_renders_a_translated_status() {
         "the disconnect status must be translated, not a raw i18n key"
     );
 }
+
+#[test]
+fn mini_mode_restore_button_is_never_shadowed_by_caption_buttons() {
+    let mut window = MainWindow::new();
+    window.startup_preparing = false;
+    window.mini_mode = true;
+    let layout = crate::ui::layout::Layout::compute(404.0, 96.0, 96);
+    let btn = layout.mini_restore_btn;
+    assert!(
+        !theme::is_empty(btn),
+        "mini_restore_btn must be computed in mini-mode dimensions"
+    );
+    assert!(btn.left >= layout.client.left + 12.0);
+    assert!(btn.right <= layout.client.right);
+    assert!(btn.bottom <= layout.client.bottom);
+
+    let cy = (btn.top + btn.bottom) * 0.5;
+    for (label, x) in [
+        ("left", btn.left + 4.0),
+        ("center", (btn.left + btn.right) * 0.5),
+        ("right", btn.right - 4.0),
+    ] {
+        let hit = hit_test_layout(&window, &layout, x, cy);
+        assert_eq!(
+            hit.hit,
+            UiHit::MiniModeToggle,
+            "clicking {label} of mini_restore_btn ({x}, {cy}) must hit MiniModeToggle, not {:?}",
+            hit.hit
+        );
+    }
+
+    // Clicking the pill body outside the Expand button returns UiHit::None so on_nc_hit_test drags it.
+    let body_hit = hit_test_layout(&window, &layout, 32.0, 48.0);
+    assert_eq!(body_hit.hit, UiHit::None);
+}

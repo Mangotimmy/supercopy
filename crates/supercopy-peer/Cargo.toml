@@ -1,6 +1,6 @@
 [package]
 name = "supercopy-peer"
-version = "1.0.38"
+version = "1.0.39"
 edition = "2021"
 description = "Cross-platform pure-Rust P2P discovery, 6-digit PIN auth, Remember-PC trust store, and SCFB transfer protocol for SuperCopy (Windows / Linux / macOS)"
 license = "MIT"

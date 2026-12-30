@@ -545,6 +545,8 @@ pub struct UiModel {
     pub seasonal_anim_phase: f32,
     pub seasonal_ambient: Vec<crate::ui::seasonal_decor::AmbientParticle>,
     pub seasonal_bursts: Vec<crate::ui::seasonal_decor::BurstParticle>,
+    pub centerpiece_pose: crate::ui::seasonal_decor::CenterpieceRenderPose,
+    pub empty_clipboard_count: usize,
     pub nav_pill_y: f32,
     pub page_anim_t: f32,
     pub cursor_x: f32,
@@ -1222,6 +1224,8 @@ impl Default for UiModel {
             seasonal_anim_phase: 0.0,
             seasonal_ambient: Vec::new(),
             seasonal_bursts: Vec::new(),
+            centerpiece_pose: crate::ui::seasonal_decor::CenterpieceRenderPose::default(),
+            empty_clipboard_count: 0,
             nav_pill_y: -1.0,
             page_anim_t: 1.0,
             cursor_x: -1000.0,
@@ -10526,32 +10530,137 @@ impl Renderer {
         }
         let center_y = (zone.top + zone.bottom) * 0.5;
         // Optional Nano Banana seasonal centerpiece illustration above empty-state title
+        // Interactive: click -> strike squish + shockwave -> morph into rolling ActionOrb -> rebound & pop back!
         let art_theme = model.seasonal_theme.or(model.title_accessory_theme);
         if model.seasonal_decorations_enabled {
             if let (Some(target), Some(th)) = (self.target.as_ref(), art_theme) {
-                let avail_top = (center_y - 54.0) - (zone.top + 18.0);
-                if avail_top >= 64.0 {
-                    let mut cache = self.seasonal_cache.borrow_mut();
-                    if let Some(bmp) = cache.get_or_decode(
-                        target,
-                        th,
-                        crate::ui::seasonal_decor::SeasonalDecorSlot::Centerpiece,
-                    ) {
+                let base_rc = if !theme::is_empty(layout.fluent_empty_centerpiece) {
+                    layout.fluent_empty_centerpiece
+                } else {
+                    let avail_top = (center_y - 54.0) - (zone.top + 18.0);
+                    if avail_top >= 64.0 {
                         let sz = avail_top.min(118.0);
-                        let bob = if model.reduced_motion {
-                            0.0
-                        } else {
-                            (model.seasonal_anim_phase * 1.4).sin() * 3.0
-                        };
                         let cx = (zone.left + zone.right) * 0.5;
-                        let top = center_y - 52.0 - sz + bob;
-                        let dst = theme::rect(cx - sz * 0.5, top, cx + sz * 0.5, top + sz);
+                        let top = center_y - 52.0 - sz;
+                        theme::rect(cx - sz * 0.5, top, cx + sz * 0.5, top + sz)
+                    } else {
+                        theme::EMPTY_RECT
+                    }
+                };
+                if !theme::is_empty(base_rc) {
+                    let pose = model.centerpiece_pose;
+                    let sz = theme::width(base_rc);
+                    let bob = if model.reduced_motion || pose.active {
+                        0.0
+                    } else {
+                        (model.seasonal_anim_phase * 1.4).sin() * 3.0
+                    };
+                    let hover_boost = if !pose.active
+                        && model.hovered == UiHit::EmptySeasonalCenterpiece
+                        && !model.reduced_motion
+                    {
+                        1.05
+                    } else {
+                        1.0
+                    };
+                    let piv_x = (base_rc.left + base_rc.right) * 0.5 + pose.offset_x;
+                    let piv_y = (base_rc.top + base_rc.bottom) * 0.5 + bob + pose.offset_y;
+
+                    // Soft elliptical ground shadow tracking horizontal roll position
+                    let shadow_w = sz * 0.34 * (1.0 - (pose.offset_y.abs() / 60.0).min(0.28));
+                    let shadow_y = base_rc.bottom + 2.0;
+                    if let Some(sh_br) = self.overlay_brush(0x000000, if pose.active { 0.24 } else { 0.16 }) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: piv_x, y: shadow_y },
+                            radiusX: shadow_w,
+                            radiusY: 5.5,
+                        };
                         unsafe {
+                            target.FillEllipse(&ell, &sh_br);
+                        }
+                    }
+
+                    // Strike shockwave spark ring on click impact
+                    if let Some(rp) = pose.impact_ring_progress {
+                        let ring_r = sz * (0.34 + rp * 0.58);
+                        let ring_alpha = (1.0 - rp).powi(2) * 0.72;
+                        let accent_rgb = self.palette_colors[self.active_palette].colors
+                            [theme::token_index(ColorToken::Accent)]
+                        .rgb;
+                        if let Some(rbr) = self.overlay_brush(accent_rgb, ring_alpha) {
+                            let ell = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: piv_x, y: piv_y },
+                                radiusX: ring_r,
+                                radiusY: ring_r,
+                            };
+                            unsafe {
+                                target.DrawEllipse(&ell, &rbr, 2.2 * (1.0 - rp * 0.6), None);
+                            }
+                        }
+                    }
+
+                    let mut cache = self.seasonal_cache.borrow_mut();
+                    let mascot_bmp = if pose.mascot_alpha > 0.01 {
+                        cache
+                            .get_or_decode(
+                                target,
+                                th,
+                                crate::ui::seasonal_decor::SeasonalDecorSlot::Centerpiece,
+                            )
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    let orb_bmp = if pose.orb_alpha > 0.01 {
+                        cache
+                            .get_or_decode(
+                                target,
+                                th,
+                                crate::ui::seasonal_decor::SeasonalDecorSlot::ActionOrb,
+                            )
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    drop(cache);
+
+                    let base_opacity = if drop_hot { 1.0 } else { 0.94 };
+                    let sx = pose.scale_x * hover_boost;
+                    let sy = pose.scale_y * hover_boost;
+                    let rad = pose.rotation_deg.to_radians();
+                    let (sin_r, cos_r) = rad.sin_cos();
+                    let m11 = sx * cos_r;
+                    let m12 = sx * sin_r;
+                    let m21 = -sy * sin_r;
+                    let m22 = sy * cos_r;
+                    let half = sz * 0.5;
+                    let local_dst = theme::rect(-half, -half, half, half);
+
+                    let xform = Matrix3x2 {
+                        M11: m11,
+                        M12: m12,
+                        M21: m21,
+                        M22: m22,
+                        M31: piv_x,
+                        M32: piv_y,
+                    };
+                    let _xf = TransformScope::new(target, xform);
+                    unsafe {
+                        if let Some(bmp) = mascot_bmp.as_ref() {
                             target.DrawBitmap(
                                 bmp,
-                                Some(&dst),
-                                if drop_hot { 1.0 } else { 0.92 },
-                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                Some(&local_dst),
+                                base_opacity * pose.mascot_alpha,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                        if let Some(bmp) = orb_bmp.as_ref() {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&local_dst),
+                                base_opacity * pose.orb_alpha,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                 None,
                             );
                         }
@@ -10637,6 +10746,31 @@ impl Renderer {
                 TextAlign::Center,
                 theme::inset(chip_rc, 4.0),
                 if hovered { ColorToken::Accent } else { ColorToken::TextSecondary },
+                true,
+                false,
+            );
+        }
+        // One-click Clipboard Quick-Paste pill when Windows clipboard holds copied files
+        if model.empty_clipboard_count > 0 && !theme::is_empty(layout.fluent_empty_paste_clipboard) {
+            let pill = layout.fluent_empty_paste_clipboard;
+            let hovered = model.hovered == UiHit::EmptyPasteClipboard;
+            self.fill_round_rect(
+                pill,
+                15.0,
+                if hovered { ColorToken::Accent } else { ColorToken::AccentSubtle },
+            );
+            self.stroke_round_rect(pill, 15.0, ColorToken::Accent, 1.1);
+            let count_s = model.empty_clipboard_count.to_string();
+            let text = crate::ui::i18n::fill_template(
+                crate::ui::i18n::t("empty.paste_clipboard"),
+                &[&count_s],
+            );
+            self.draw_string(
+                &text,
+                FontRole::Caption,
+                TextAlign::Center,
+                theme::inset(pill, 6.0),
+                if hovered { ColorToken::TextOnAccent } else { ColorToken::Accent },
                 true,
                 false,
             );
@@ -22352,6 +22486,12 @@ impl Renderer {
         let rc = layout.client;
         self.fill_round_rect(theme::inset(rc, 4.0), theme::RADIUS_LG, ColorToken::Surface);
         self.stroke_round_rect(theme::inset(rc, 4.0), theme::RADIUS_LG, ColorToken::Accent, 1.2);
+        let restore_rc = if !theme::is_empty(layout.mini_restore_btn) {
+            layout.mini_restore_btn
+        } else {
+            theme::rect((rc.right - 116.0).max(rc.left + 12.0), rc.top + 12.0, rc.right - 12.0, rc.top + 42.0)
+        };
+        let text_right = (restore_rc.left - 10.0).max(rc.left + 48.0);
         let pct = (model.progress01.clamp(0.0, 1.0) * 100.0).round() as u32;
         let title = if model.running {
             format!("{} · {}%", if model.active_file_text.is_empty() { "SuperCopy" } else { &model.active_file_text }, pct)
@@ -22362,7 +22502,7 @@ impl Renderer {
             &title,
             FontRole::BodyStrong,
             TextAlign::Leading,
-            theme::rect(rc.left + 14.0, rc.top + 10.0, rc.right - 92.0, rc.top + 32.0),
+            theme::rect(rc.left + 14.0, rc.top + 10.0, text_right, rc.top + 32.0),
             ColorToken::TextPrimary,
             true,
             false,
@@ -22376,7 +22516,7 @@ impl Renderer {
             speed,
             FontRole::Caption,
             TextAlign::Leading,
-            theme::rect(rc.left + 14.0, rc.top + 32.0, rc.right - 92.0, rc.top + 50.0),
+            theme::rect(rc.left + 14.0, rc.top + 34.0, text_right, rc.top + 52.0),
             ColorToken::TextSecondary,
             true,
             false,
@@ -22388,8 +22528,7 @@ impl Renderer {
             model.progress01,
             if model.paused { ColorToken::ProgressPaused } else { ColorToken::Accent },
         );
-        // Compact Restore button on top-right
-        let restore_rc = theme::rect(rc.right - 82.0, rc.top + 12.0, rc.right - 12.0, rc.top + 40.0);
+        // Compact Restore button on top-right (single source of truth with layout & hit_test_layout)
         self.draw_button(
             restore_rc,
             crate::ui::i18n::t("mini.restore"),

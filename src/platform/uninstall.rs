@@ -292,6 +292,14 @@ pub fn perform_registered_from_setup() -> UninstallReport {
     }
     let cleaned = cleanup_duplicate_shortcuts();
     let _ = writeln!(report.log, "duplicate_shortcuts_cleaned={cleaned}");
+    match crate::platform::autostart::remove() {
+        Ok(()) => {
+            let _ = writeln!(report.log, "autostart_run_entry=removed");
+        }
+        Err(error) => {
+            let _ = writeln!(report.log, "autostart_run_entry=failed error={error}");
+        }
+    }
     let subkey = to_wide(UNINSTALL_REG_SUBKEY);
     let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR::from_raw(subkey.as_ptr())) };
     let _ = writeln!(report.log, "uninstall_key={status:?}");
@@ -361,6 +369,14 @@ pub fn perform() -> UninstallReport {
             )
         };
         let _ = writeln!(report.log, "uninstall_key={status:?}");
+        match crate::platform::autostart::remove() {
+            Ok(()) => {
+                let _ = writeln!(report.log, "autostart_run_entry=removed");
+            }
+            Err(error) => {
+                let _ = writeln!(report.log, "autostart_run_entry=failed error={error}");
+            }
+        }
 
         // Best effort: needs elevation, and the caller may be a standard user.
         match firewall::remove_all_supercopy_firewall_rules_elevated() {

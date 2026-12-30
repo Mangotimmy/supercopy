@@ -1,2 +1,67 @@
 <!doctype html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>故障排解｜SuperCopy</title><meta name="description" content="SuperCopy Windows 檔案傳輸工具的功能介紹、下載與使用指南。"><link rel="stylesheet" href="styles.css"><script defer src="motion.js"></script></head><body><a class="skip" href="#main">跳至主要內容</a><header><nav class="frame" aria-label="主要導覽"><a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a><div class="links"><a href="./#features">功能</a><a href="requirements.html">系統需求</a><a href="troubleshooting.html">故障排解</a><a href="donate.html">贊助</a><a class="nav-dl" href="./#download">下載 ↓</a></div></nav></header><main id="main"><div class="frame guide"><a class="back" href="./">← SuperCopy 首頁</a><h1>故障排解</h1><p class="lead">從你看到的現象開始，依序檢查。</p><details open><summary>安裝後，右鍵拖曳沒有 SuperCopy 選項</summary><p>在 v1.0.33 x64 安裝程式中選取檔案總管整合。按住滑鼠右鍵，把檔案拖到另一個資料夾，放開後查看選單中的「Copy here with SuperCopy」。若選單仍未更新，儲存工作後重新登入 Windows，再試一次。</p></details><details><summary>在區網互傳頁找不到另一部電腦</summary><p>先在兩部電腦開啟 SuperCopy，確認連到同一個可互通的網路，再按探索清單旁的重新整理。查看頁面顯示的網卡位址與防火牆狀態；若其中一台使用訪客 Wi-Fi，請確認網路允許裝置彼此連線。</p></details><details><summary>開啟 Acrylic 後，看不到桌面模糊</summary><p>在「外觀與字體」選取 Acrylic，將視窗移到有圖案的背景上觀察。檢查 Windows 的透明效果、高對比設定及 SuperCopy 渲染模式。Liquid Glass 的效果則顯示在程式內的卡片邊緣。</p></details><details><summary>如何確認下載的安裝程式完整？</summary><p>從<a href="./#download">下載區</a>取得同版 SHA-256 檔。開啟 PowerShell，在下載資料夾執行 <code>Get-FileHash .\SuperCopy-Setup-win-x64.exe</code>。核對完整雜湊值後再安裝。</p></details></div></main><footer class="frame"><a class="brand" href="./">SuperCopy</a><span>Windows 檔案傳輸工具</span><a href="./#download">下載與校驗檔 ↗</a></footer></body></html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>故障排解｜SuperCopy</title>
+  <meta name="description" content="SuperCopy v1.0.39 常見問題排查：檔案總管整合、區網防火牆、全域快捷鍵、桌面透明與設定備份。">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="motion.js"></script>
+  <script defer src="i18n.js"></script>
+</head>
+<body data-page="trb">
+  <a class="skip" href="#main" data-i18n="nav.skip">跳至主要內容</a>
+  <header>
+    <nav class="frame" aria-label="主要導覽">
+      <a class="brand" href="./"><b aria-hidden="true">⇄</b> SuperCopy</a>
+      <div class="links">
+        <a href="./#features" data-i18n="nav.features">功能</a>
+        <a href="requirements.html" data-i18n="nav.requirements">系統需求</a>
+        <a href="troubleshooting.html" aria-current="page" data-i18n="nav.troubleshooting">故障排解</a>
+        <a href="donate.html" data-i18n="nav.donate">贊助</a>
+        <a class="nav-dl" href="./#download" data-i18n="nav.download">下載 ↓</a>
+        <button type="button" class="lang-toggle" id="lang-toggle" aria-label="Switch to English">English</button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <div class="frame guide hero-entrance">
+      <a class="back" href="./" data-i18n="back.home">← SuperCopy 首頁</a>
+      <h1 data-i18n="trb.h1">故障排解</h1>
+      <p class="lead" data-i18n="trb.lead">從你看到的現象開始，依序檢查對應步驟。</p>
+
+      <details open>
+        <summary data-i18n="trb.q1">安裝後，檔案總管右鍵拖曳沒有 SuperCopy 選項</summary>
+        <p data-i18n="trb.a1">請確認在 v1.0.39 x64 安裝程式中勾選了檔案總管整合。按住滑鼠右鍵將檔案拖到另一個資料夾放開，查看選單中的「Copy here with SuperCopy」。若檔案總管快取尚未更新，請重新登入 Windows 後再試。</p>
+      </details>
+
+      <details>
+        <summary data-i18n="trb.q2">在區網互傳頁找不到另一部電腦</summary>
+        <p data-i18n="trb.a2">請確認兩部電腦位於同一個私人區網並按下探索清單旁的重新整理。可使用內建的 Windows 診斷排解工具（或執行 --fix-firewall）一鍵放行連接埠 53318–53350，並確認路由器未開啟訪客 Wi-Fi 裝置隔離。</p>
+      </details>
+
+      <details>
+        <summary data-i18n="trb.q3">啟用全域喚出快速鍵（Ctrl+Alt+S）時顯示已被佔用</summary>
+        <p data-i18n="trb.a3">代表目前有其他背景程式已註冊了相同的全域快速鍵。請開啟「設定 → 一般 → 全域喚出快速鍵」，點擊快速鍵欄位並直接按下其他修飾鍵組合（例如 Ctrl+Alt+F9 或 Ctrl+Shift+Space）。</p>
+      </details>
+
+      <details>
+        <summary data-i18n="trb.q4">開啟 Acrylic 或 Mica 後，看不到桌面透明模糊</summary>
+        <p data-i18n="trb.a4">請到「設定 → 外觀與字體」選擇 Acrylic 或 Mica 並將視窗移至有圖案的桌布上方觀察。確認 Windows 個人化已啟用「透明效果」、未開啟高對比模式，且渲染模式為 Hybrid 或 GPU（純 CPU 模式會改採軟體繪製）。</p>
+      </details>
+
+      <details>
+        <summary data-i18n="trb.q5">如何將設定備份或遷移到另一台電腦？</summary>
+        <p data-i18n="trb.a5">開啟「設定 → 一般 → 設定備份與重設」，點擊「匯出設定檔 (.json)...」保存設定；在新電腦點擊「匯入設定檔 (.json)...」即可一鍵還原全部偏好設定並保留本機授權狀態。</p>
+      </details>
+    </div>
+  </main>
+
+  <footer class="frame">
+    <a class="brand" href="./">SuperCopy</a>
+    <span data-i18n="footer.tagline">原生 Windows 與跨裝置高速檔案傳輸工具</span>
+    <a href="./#download" data-i18n="footer.downloads">下載與 SHA-256 校驗檔 ↗</a>
+  </footer>
+</body>
+</html>

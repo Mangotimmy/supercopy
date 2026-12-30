@@ -2,6 +2,17 @@
 
 All notable changes to SuperCopy are documented in this file.
 
+## [v1.0.39] - 2026-12-30
+
+### Added
+- **Windows Startup & System Tray Launch**: Added per-user `HKCU\...\Run` startup toggle (`Launch SuperCopy automatically when Windows starts`) and `Start minimized in notification area` (`--tray`) across both the Fluent Direct2D Settings view, the Win32 Settings dialog, `SuperCopySetup.exe`, and Inno Setup, with automatic Run-entry cleanup on uninstall.
+- **Everyday Daily-Use Essentials**: Added `Open destination folder on finish`, `Auto-clear completed items`, `Confirm before exiting during active transfer`, `Single-click tray icon toggle`, `Remember last active workspace tab`, a system-wide `RegisterHotKey` Global Summon Hotkey (`Ctrl+Alt+S`), one-click Transfers empty-state Clipboard Quick-Paste pill + global `Ctrl+V`, and 1-click JSON Settings Export / Import / Reset.
+- **Interactive Special Day Centerpiece Animations (All 6 Holidays)**: Clicking the empty-state holiday mascot (Christmas Snowman, CNY, Easter, Sakura, Mid-Autumn, Halloween) triggers a 4-phase interruptible physics animation: directional strike squish + shockwave ring → morph into a bespoke Nano Banana 3D rolling orb (Snowball, Lantern Orb, Painted Easter Egg, Sakura Sphere, Mooncake Wheel, Rolling Pumpkin) with particle trail → soft edge rebound & return roll → spring pop-back into the mascot (with gentle in-place pulse under `reduced_motion`).
+- **Website v1.0.39 Refresh**: Updated `website/` with Nano Banana 3D hero, P2P, and seasonal showcase artwork, zh-Hant / English language switcher, multi-platform Windows/macOS/Linux GitHub Releases downloads, native CSS Scroll-Driven Animations with IntersectionObserver fallback, smooth `<details>` height interpolation, and Cross-Document View Transitions.
+
+### Fixed
+- **Compact Mini-Mode "Expand Main Window" Button**: Fixed invisible full-window caption buttons (`caption_close` / `caption_maximize`) shadowing the top-right Mini-Mode expand button (`展開主視窗`), blocked Settings-tab click interception and ghost child `EDIT` controls while in Mini-Mode, widened the expand button dynamically across all 6 languages, made the full Mini-Mode pill draggable with double-click-to-expand, and preserved maximized window state on restore.
+
 ## [v1.0.38] - 2026-12-27
 
 ### Added

@@ -1776,6 +1776,11 @@ pub struct MainWindow {
     transfer_anim_phase: f32,
     seasonal_anim_phase: f32,
     seasonal_particles: crate::ui::seasonal_decor::SeasonalParticleEngine,
+    centerpiece_anim: crate::ui::seasonal_decor::CenterpieceAnimState,
+    registered_global_hotkey: Option<String>,
+    clipboard_file_count: usize,
+    initial_tab_applied: bool,
+    last_tab_dirty: bool,
     display_refresh_hz: u32,
     motion_interval_ms: u32,
     clear_anim_active: bool,
@@ -1859,6 +1864,7 @@ pub struct MainWindow {
     app_touch_pan: AppTouchPanState,
     mini_mode: bool,
     mini_saved_rect: Option<RECT>,
+    mini_saved_maximized: bool,
     taskbar_progress: crate::platform::taskbar_power::TaskbarProgress,
     sleep_inhibitor: crate::platform::taskbar_power::SleepInhibitor,
     history_filter: u8,
@@ -2123,6 +2129,11 @@ impl MainWindow {
             transfer_anim_phase: 0.0,
             seasonal_anim_phase: 0.0,
             seasonal_particles: crate::ui::seasonal_decor::SeasonalParticleEngine::new(),
+            centerpiece_anim: crate::ui::seasonal_decor::CenterpieceAnimState::new(),
+            registered_global_hotkey: None,
+            clipboard_file_count: 0,
+            initial_tab_applied: false,
+            last_tab_dirty: false,
             display_refresh_hz: 60,
             motion_interval_ms: 16,
             clear_anim_active: false,
@@ -2199,6 +2210,7 @@ impl MainWindow {
             app_touch_pan: AppTouchPanState::default(),
             mini_mode: false,
             mini_saved_rect: None,
+            mini_saved_maximized: false,
             taskbar_progress: crate::platform::taskbar_power::TaskbarProgress::new(),
             sleep_inhibitor: crate::platform::taskbar_power::SleepInhibitor::new(),
             history_filter: 0,
@@ -3725,6 +3737,15 @@ impl MainWindow {
         match message {
             WM_NCCALCSIZE => self.on_nc_calc_size(wparam, lparam),
             WM_NCHITTEST => self.on_nc_hit_test(lparam),
+            0x00A3 /* WM_NCLBUTTONDBLCLK */ => {
+                if self.mini_mode {
+                    // Double-clicking the Mini-Mode floating bar expands back to the main window
+                    // instead of letting Windows maximize the compact mini-pill.
+                    self.toggle_mini_mode();
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
             // Prevent Win32/DWM from painting classic caption buttons (`_`, `□`, `×`) into the
             // extended glass non-client layer where they would bleed through Acrylic/Mica.
             0x0085 /* WM_NCPAINT */ => LRESULT(0),
@@ -3758,6 +3779,7 @@ impl MainWindow {
                 LRESULT(0)
             }
             0x031D /* WM_CLIPBOARDUPDATE */ => {
+                self.refresh_clipboard_file_count();
                 if self.modal_share_clipboard_sync {
                     self.push_local_clipboard_to_wan_peer(false);
                 }
@@ -3771,6 +3793,12 @@ impl MainWindow {
                     && self.wan_share_sender.is_none()
                 {
                     self.try_sniff_clipboard_share_code(true);
+                }
+                LRESULT(0)
+            }
+            0x0312 /* WM_HOTKEY */ => {
+                if wparam.0 as i32 == crate::platform::hotkey::HOTKEY_SUMMON_ID {
+                    self.toggle_window_visibility_from_hotkey();
                 }
                 LRESULT(0)
             }
@@ -3940,7 +3968,8 @@ impl MainWindow {
                     }
                     return LRESULT(0);
                 }
-                if self.fluent_sidebar_tab == TAB_SETTINGS
+                if !self.mini_mode
+                    && self.fluent_sidebar_tab == TAB_SETTINGS
                     && (self.d2d_settings.active_scrub.is_some()
                         || self.d2d_settings.active_slider.is_some()
                         || self.d2d_settings.scrollbar_dragging
@@ -4083,6 +4112,7 @@ impl MainWindow {
                 if wparam.0 == 0 {
                     self.hide_tooltip();
                 } else {
+                    self.refresh_clipboard_file_count();
                     self.try_sniff_clipboard_share_code(true);
                 }
                 self.sync_motion_timer();
@@ -5085,6 +5115,8 @@ impl MainWindow {
     }
 
     fn on_destroy(&mut self) {
+        crate::platform::hotkey::unregister_summon_hotkey(self.hwnd);
+        self.registered_global_hotkey = None;
         self.hang_watchdog = None;
         crate::platform::crash_guard::clear_abnormal_exit();
         self.lan_ws.direct = None;
@@ -5357,6 +5389,15 @@ impl MainWindow {
             let _ = ScreenToClient(self.hwnd, &mut point);
         }
         let dip = self.renderer.pixel_to_dip(point);
+        if self.mini_mode {
+            // In Compact Mini-Mode, the Expand button is a clickable client control and the rest
+            // of the pill acts as a smooth drag caption (never shadowed by resize borders).
+            let hit = hit_test_layout(self, &self.layout.clone(), dip.x, dip.y);
+            if hit.hit != UiHit::None {
+                return LRESULT(HTCLIENT as isize);
+            }
+            return LRESULT(HTCAPTION as isize);
+        }
         let width = theme::width(self.layout.client);
         let height = theme::height(self.layout.client);
         let border = K_RESIZE_BORDER_DIP;
@@ -5645,6 +5686,7 @@ impl MainWindow {
         if !self.search_edit.is_invalid() {
             let visible = unsafe { GetFocus() == self.search_edit }
                 && !self.startup_preparing
+                && !self.mini_mode
                 && self.fluent_sidebar_tab != TAB_SETTINGS
                 && self.modal_kind == crate::ui::renderer::FluentModalKind::None
                 && !self.onboarding_open
@@ -5689,6 +5731,7 @@ impl MainWindow {
             return;
         }
         let in_browser = !self.startup_preparing
+            && !self.mini_mode
             && !self.composer_open
             && self.modal_kind == crate::ui::renderer::FluentModalKind::None
             && !self.onboarding_open
@@ -8108,18 +8151,114 @@ impl MainWindow {
             self.settings.custom_font_size,
         );
         self.apply_background_image_setting();
+        self.sync_global_hotkey_from_settings();
         self.restore_session_if_any();
-        // Default landing page: the new Home choices when there is nothing queued (an explicit
-        // `--tab` or a restored session keeps its page).
+        // Default landing page: restore persisted tab when `remember_last_tab` is enabled, or
+        // land on Home when idle on first run.
         if self.fluent_sidebar_tab == TAB_JOBS {
             self.jobs = crate::platform::jobs::load_jobs();
         }
-        if self.fluent_sidebar_tab == TAB_TRANSFERS
-            && self.entries.is_empty()
-            && !self.self_test_mode
-            && !self.unattended
+        if !self.initial_tab_applied && !self.self_test_mode && !self.unattended {
+            self.initial_tab_applied = true;
+            if self.settings.remember_last_tab
+                && self.entries.is_empty()
+                && self.settings.last_active_tab <= TAB_LAN_TRANSFER
+            {
+                self.fluent_sidebar_tab = self.settings.last_active_tab;
+            } else if self.fluent_sidebar_tab == TAB_TRANSFERS && self.entries.is_empty() {
+                self.fluent_sidebar_tab = TAB_HOME;
+            }
+            self.refresh_clipboard_file_count();
+        }
+    }
+
+    fn sync_autostart_from_settings(&mut self) {
+        if self.self_test_mode || self.unattended {
+            return;
+        }
+        if let Err(err) = crate::platform::autostart::sync_for_current_exe(
+            self.settings.start_with_windows,
+            self.settings.start_minimized_to_tray,
+        ) {
+            self.show_snackbar(err, "", SnackbarActionKind::None, true);
+        }
+    }
+
+    fn sync_global_hotkey_from_settings(&mut self) {
+        if self.self_test_mode || self.unattended || self.hwnd.is_invalid() {
+            return;
+        }
+        let desired = if self.settings.global_hotkey_enabled {
+            Some(self.settings.global_hotkey.trim().to_owned())
+        } else {
+            None
+        };
+        if self.registered_global_hotkey == desired {
+            return;
+        }
+        match desired {
+            None => {
+                crate::platform::hotkey::unregister_summon_hotkey(self.hwnd);
+                self.registered_global_hotkey = None;
+            }
+            Some(chord) => {
+                match crate::platform::hotkey::register_summon_hotkey(self.hwnd, &chord) {
+                    Ok(parsed) => {
+                        let norm = crate::platform::hotkey::format_hotkey_chord(parsed);
+                        self.registered_global_hotkey = Some(norm);
+                    }
+                    Err(err) => {
+                        self.registered_global_hotkey = None;
+                        self.show_snackbar(err, "", SnackbarActionKind::None, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_window_visibility_from_hotkey(&mut self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if self.tray_hidden || !visible || self.is_minimized() || !self.is_window_focused() {
+            self.show_from_tray();
+            self.refresh_clipboard_file_count();
+        } else if self.tray_available
+            && (self.settings.minimize_to_tray || self.settings.close_to_tray)
         {
-            self.fluent_sidebar_tab = TAB_HOME;
+            self.hide_to_tray();
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
+    /// Cheap, zero-polling check for how many `CF_HDROP` files are currently on the Windows clipboard.
+    fn refresh_clipboard_file_count(&mut self) {
+        if self.self_test_mode || self.unattended || self.hwnd.is_invalid() {
+            self.clipboard_file_count = 0;
+            return;
+        }
+        let new_count = if !self.settings.clipboard_quick_paste_prompt {
+            0
+        } else {
+            let has_drop = unsafe {
+                windows::Win32::System::DataExchange::IsClipboardFormatAvailable(CF_HDROP_FORMAT)
+                    .is_ok()
+            };
+            if has_drop {
+                clipboard_file_list(self.hwnd).map(|v| v.len()).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        if new_count != self.clipboard_file_count {
+            self.clipboard_file_count = new_count;
+            if self.fluent_sidebar_tab == TAB_TRANSFERS && self.entries.is_empty() {
+                self.invalidate();
+            }
         }
     }
 
@@ -8362,6 +8501,8 @@ impl MainWindow {
                 theme_changed,
             } => {
                 let _ = self.settings.save();
+                // Sync per-user Windows Startup (`HKCU\...\Run\SuperCopy`) when toggled in Settings.
+                self.sync_autostart_from_settings();
                 // Sync all live runtime settings (engine speed limit, transfer options, always-on-top,
                 // sound preference, Fluent dialog dark mode, edit brushes, custom fonts, etc.).
                 self.apply_settings_to_ui();
@@ -8783,10 +8924,58 @@ impl MainWindow {
                 }
                 self.invalidate();
             }
+            SettingsAction::ExportSettings => {
+                if let Some(path) =
+                    dialogs::save_json_file(self.hwnd, "supercopy-settings-backup.json")
+                {
+                    match self.settings.export_to_file(&path) {
+                        Ok(()) => {
+                            self.d2d_settings.saved_flash_t = 1.0;
+                            self.show_snackbar(
+                                crate::ui::i18n::t("settings.backup.export_ok").to_owned(),
+                                "",
+                                SnackbarActionKind::None,
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.show_snackbar(err, "", SnackbarActionKind::None, true);
+                        }
+                    }
+                }
+            }
+            SettingsAction::ImportSettings => {
+                if let Some(path) = dialogs::open_json_file(self.hwnd) {
+                    match Settings::import_from_file(&path, &self.settings.license_key) {
+                        Ok(imported) => {
+                            self.settings = imported;
+                            let _ = self.settings.save();
+                            let lang = crate::ui::i18n::Language::from_code(&self.settings.language);
+                            crate::ui::i18n::set_current_language(lang);
+                            self.apply_settings_to_ui();
+                            self.apply_lan_settings();
+                            self.sync_autostart_from_settings();
+                            self.d2d_settings.saved_flash_t = 1.0;
+                            self.d2d_settings
+                                .build_snapshot(self.layout.client, &self.settings);
+                            self.show_snackbar(
+                                crate::ui::i18n::t("settings.backup.import_ok").to_owned(),
+                                "",
+                                SnackbarActionKind::None,
+                                false,
+                            );
+                            self.invalidate();
+                        }
+                        Err(err) => {
+                            self.show_snackbar(err, "", SnackbarActionKind::None, true);
+                        }
+                    }
+                }
+            }
             SettingsAction::ConfirmRestoreDefaults => {
                 let spec = crate::ui::fluent_dialog::FluentDialogSpec::new(
-                    crate::ui::i18n::t("settings.restore_confirm.title"),
-                    crate::ui::i18n::t("settings.restore_confirm.body"),
+                    crate::ui::i18n::t("settings.backup.reset_confirm_title"),
+                    crate::ui::i18n::t("settings.backup.reset_confirm_body"),
                 )
                 .button(crate::ui::i18n::t("settings.btn.cancel"), false)
                 .button(crate::ui::i18n::t("settings.btn.restore"), true);
@@ -8797,15 +8986,32 @@ impl MainWindow {
                     self.dpi,
                 ) == Some(1);
                 if confirmed {
+                    let preserved_key = self.settings.license_key.clone();
+                    let preserved_welcome = self.settings.has_completed_welcome;
+                    let preserved_onboard = self.settings.onboarding_completed;
+                    let preserved_seen = self.settings.last_seen_version.clone();
                     self.settings = Settings::defaults();
+                    self.settings.license_key = preserved_key;
+                    self.settings.has_completed_welcome = preserved_welcome;
+                    self.settings.onboarding_completed = preserved_onboard;
+                    self.settings.last_seen_version = preserved_seen;
                     let _ = self.settings.save();
                     let lang = crate::ui::i18n::Language::from_code(&self.settings.language);
                     crate::ui::i18n::set_current_language(lang);
                     self.theme_mode = ThemeMode::System;
                     self.renderer.set_custom_font("", 0);
+                    self.apply_settings_to_ui();
+                    self.apply_lan_settings();
+                    self.sync_autostart_from_settings();
                     self.d2d_settings.saved_flash_t = 1.0;
                     self.d2d_settings
                         .build_snapshot(self.layout.client, &self.settings);
+                    self.show_snackbar(
+                        crate::ui::i18n::t("settings.backup.reset_done").to_owned(),
+                        "",
+                        SnackbarActionKind::None,
+                        false,
+                    );
                     self.invalidate();
                 }
             }
@@ -8973,6 +9179,18 @@ impl MainWindow {
             self.show_embedded_settings(false);
         }
         self.fluent_sidebar_tab = tab;
+        if tab <= TAB_LAN_TRANSFER
+            && self.settings.remember_last_tab
+            && self.settings.last_active_tab != tab
+            && !self.self_test_mode
+            && !self.unattended
+        {
+            self.settings.last_active_tab = tab;
+            self.last_tab_dirty = true;
+        }
+        if tab == TAB_TRANSFERS {
+            self.refresh_clipboard_file_count();
+        }
         if tab == TAB_JOBS {
             self.jobs = crate::platform::jobs::load_jobs();
             self.jobs_selected = self.jobs_selected.min(self.jobs.len().saturating_sub(1));
@@ -10616,8 +10834,21 @@ impl MainWindow {
 
     fn on_tray_message(&mut self, lparam: LPARAM) {
         let event = lparam.0 as u32 & 0xFFFF;
-        if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+        if event == WM_LBUTTONUP {
+            if self.settings.single_click_tray_toggle {
+                let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+                if !self.tray_hidden && visible && !self.is_minimized() {
+                    self.hide_to_tray();
+                } else {
+                    self.show_from_tray();
+                    self.refresh_clipboard_file_count();
+                }
+            }
+            return;
+        }
+        if event == WM_LBUTTONDBLCLK {
             self.show_from_tray();
+            self.refresh_clipboard_file_count();
             return;
         }
         if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
@@ -11118,6 +11349,10 @@ impl MainWindow {
             return;
         }
         // Persist the queue/page before any close prompt so a later start can offer the last task.
+        if self.last_tab_dirty && self.settings.remember_last_tab && !self.self_test_mode && !self.unattended {
+            self.last_tab_dirty = false;
+            let _ = self.settings.save();
+        }
         self.save_session_snapshot();
 
         let exit_requested = self.exit_requested;
@@ -11129,8 +11364,11 @@ impl MainWindow {
                 self.show_from_tray();
             }
             self.closing = true;
-            let action = if self.self_test_mode || self.unattended {
-                // Headless runs never show the close-while-running dialog.
+            let action = if self.self_test_mode
+                || self.unattended
+                || !self.settings.confirm_exit_during_transfer
+            {
+                // Headless runs (or users who disabled exit confirmation) cancel & exit directly.
                 CloseWhileRunning::CancelAndExit
             } else {
                 self.show_close_while_running()
@@ -11277,7 +11515,10 @@ impl MainWindow {
             self.pressed = UiHit::None;
             return;
         }
-        if self.fluent_sidebar_tab == TAB_SETTINGS && self.modal_kind == crate::ui::renderer::FluentModalKind::None {
+        if !self.mini_mode
+            && self.fluent_sidebar_tab == TAB_SETTINGS
+            && self.modal_kind == crate::ui::renderer::FluentModalKind::None
+        {
             if dip.y > theme::K_FLUENT_TITLE_BAR_HEIGHT {
                 // Commit any open inline edit before processing the new click if clicking elsewhere
                 let was_editing = self.d2d_settings.editing_id.is_some();
@@ -11308,11 +11549,11 @@ impl MainWindow {
                 return;
             }
         }
-        if self.modal_kind != crate::ui::renderer::FluentModalKind::None {
+        if !self.mini_mode && self.modal_kind != crate::ui::renderer::FluentModalKind::None {
             self.on_modal_click(dip.x, dip.y);
             return;
         }
-        if self.onboarding_open {
+        if !self.mini_mode && self.onboarding_open {
             let spot = if theme::is_empty(self.onboarding_spotlight) {
                 self.onboarding_target_rect(self.onboarding_step)
             } else {
@@ -13562,6 +13803,20 @@ impl MainWindow {
                 }
                 return;
             }
+            // Global Ctrl+V anywhere in main window (when no child EDIT has focus) pastes copied
+            // Explorer files/folders directly into Transfers!
+            if !shift
+                && raw_key == 'V' as u32
+                && self.fluent_sidebar_tab != TAB_SETTINGS
+                && self.fluent_sidebar_tab != TAB_REMOTE_SITES
+            {
+                if self.fluent_sidebar_tab != TAB_TRANSFERS && !self.composer_open {
+                    self.navigate_to(TAB_TRANSFERS);
+                }
+                self.paste_from_clipboard();
+                self.refresh_clipboard_file_count();
+                return;
+            }
             // Global Ctrl+R opens Daily / Frequent & Recent Quick Folders ContentDialog
             if !shift && raw_key == 'R' as u32 {
                 self.open_quick_folders_modal();
@@ -15379,6 +15634,7 @@ impl MainWindow {
     fn update_workspace_edits_position(&mut self) {
         let modal_open = self.modal_kind != crate::ui::renderer::FluentModalKind::None;
         let in_sites = !self.startup_preparing
+            && !self.mini_mode
             && !self.composer_open
             && !modal_open
             && !self.onboarding_open
@@ -15862,30 +16118,50 @@ impl MainWindow {
         if self.hwnd.is_invalid() {
             return;
         }
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, SW_MAXIMIZE, WINDOWPLACEMENT,
+        };
         self.mini_mode = !self.mini_mode;
+        self.hovered = UiHit::None;
+        self.pressed = UiHit::None;
         let dpi = if self.dpi == 0 {
             query_window_dpi(self.hwnd)
         } else {
             self.dpi
         };
+        let work = get_window_work_area(self.hwnd).unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
         if self.mini_mode {
             self.set_theme_popover_open(false);
-            let mut rc = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(self.hwnd, &mut rc);
-            }
-            self.mini_saved_rect = Some(rc);
-            let w = theme::px(360.0, dpi);
-            let h = theme::px(96.0, dpi);
-            let work = get_window_work_area(self.hwnd).unwrap_or(RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            });
+            self.hide_settings_inline_edit(false);
+            self.mini_saved_maximized = self.is_maximized();
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let normal_rc = if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok()
+                && (wp.rcNormalPosition.right - wp.rcNormalPosition.left) >= 200
+                && (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top) >= 160
+            {
+                wp.rcNormalPosition
+            } else {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut rc);
+                }
+                rc
+            };
+            self.mini_saved_rect = Some(normal_rc);
+            let w = theme::px(404.0, dpi).min((work.right - work.left - 24).max(300));
+            let h = theme::px(96.0, dpi).min((work.bottom - work.top - 24).max(82));
             let x = (work.right - w - theme::px(18.0, dpi)).max(work.left);
             let y = (work.bottom - h - theme::px(18.0, dpi)).max(work.top);
             unsafe {
+                let _ = SetFocus(self.hwnd);
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -15894,7 +16170,7 @@ impl MainWindow {
                     y,
                     w,
                     h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_SHOWWINDOW,
                 );
             }
         } else {
@@ -15903,20 +16179,37 @@ impl MainWindow {
             } else {
                 HWND_NOTOPMOST
             };
-            if let Some(rc) = self.mini_saved_rect.take() {
-                let w = (rc.right - rc.left).max(theme::px(800.0, dpi));
-                let h = (rc.bottom - rc.top).max(theme::px(540.0, dpi));
-                unsafe {
-                    let _ = SetWindowPos(self.hwnd, z, rc.left, rc.top, w, h, SWP_SHOWWINDOW);
-                }
+            let work_w = (work.right - work.left).max(640);
+            let work_h = (work.bottom - work.top).max(480);
+            let restore_maximized = self.mini_saved_maximized;
+            self.mini_saved_maximized = false;
+            let (x, y, w, h) = if let Some(rc) = self.mini_saved_rect.take() {
+                let w = (rc.right - rc.left)
+                    .max(theme::px(800.0, dpi))
+                    .min(work_w);
+                let h = (rc.bottom - rc.top)
+                    .max(theme::px(540.0, dpi))
+                    .min(work_h);
+                let x = rc.left.clamp(work.left, (work.right - w).max(work.left));
+                let y = rc.top.clamp(work.top, (work.bottom - h).max(work.top));
+                (x, y, w, h)
             } else {
-                let w = theme::px(1080.0, dpi);
-                let h = theme::px(700.0, dpi);
-                unsafe {
-                    let _ = SetWindowPos(self.hwnd, z, 0, 0, w, h, SWP_NOMOVE | SWP_SHOWWINDOW);
+                let w = theme::px(1080.0, dpi).min(work_w);
+                let h = theme::px(700.0, dpi).min(work_h);
+                let x = work.left + (work_w - w) / 2;
+                let y = work.top + (work_h - h) / 2;
+                (x, y, w, h)
+            };
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                let _ = SetWindowPos(self.hwnd, z, x, y, w, h, SWP_SHOWWINDOW);
+                if restore_maximized {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
                 }
+                let _ = SetForegroundWindow(self.hwnd);
             }
         }
+        self.compute_layout_internal();
         self.update_edit_position();
         self.update_search_edit_position();
         self.update_workspace_edits_position();
@@ -22195,6 +22488,28 @@ impl MainWindow {
                         .args(["/c", &post_cmd])
                         .spawn();
                 }
+                if self.progress.failed_files == 0 && !self.unattended {
+                    if self.settings.open_dest_on_complete {
+                        let dest = self.destination.trim();
+                        if !dest.is_empty() && !path_utils::is_remote_url(dest) {
+                            let verb = to_wide("explore");
+                            let target = to_wide(dest);
+                            unsafe {
+                                let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                                    self.hwnd,
+                                    PCWSTR::from_raw(verb.as_ptr()),
+                                    PCWSTR::from_raw(target.as_ptr()),
+                                    PCWSTR::null(),
+                                    PCWSTR::null(),
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                        }
+                    }
+                    if self.settings.auto_clear_completed && !self.entries.is_empty() {
+                        self.clear_entries();
+                    }
+                }
                 let webhook = self.settings.webhook_url.trim().to_string();
                 if !webhook.is_empty() {
                     let success = self.progress.failed_files == 0;
@@ -23145,6 +23460,7 @@ impl MainWindow {
         // must stay hidden or it would float over the dashboard.
         let visible = self.composer_open
             && !self.startup_preparing
+            && !self.mini_mode
             && self.modal_kind == crate::ui::renderer::FluentModalKind::None
             && !self.onboarding_open
             && !theme::is_empty(self.composer_layout.destination_field);
@@ -26299,6 +26615,31 @@ impl MainWindow {
                 self.invalidate();
                 return;
             }
+            UiHit::EmptySeasonalCenterpiece => {
+                let base = self.layout.fluent_empty_centerpiece;
+                if !theme::is_empty(base) {
+                    let base_cx = (base.left + base.right) * 0.5;
+                    let base_cy = (base.top + base.bottom) * 0.5;
+                    let cur_cx = base_cx + self.centerpiece_anim.current_offset_x();
+                    let click_dx = self.cursor_x - cur_cx;
+                    let zone_half = theme::width(self.layout.fluent_empty_zone) * 0.5;
+                    let max_travel = (zone_half - theme::width(base) * 0.5 - 24.0).clamp(72.0, 260.0);
+                    self.centerpiece_anim.trigger_strike(
+                        click_dx,
+                        max_travel,
+                        self.reduced_motion,
+                    );
+                    self.seasonal_particles.spawn_burst(cur_cx, base_cy, 14);
+                    self.start_motion(2400);
+                    self.invalidate();
+                }
+                return;
+            }
+            UiHit::EmptyPasteClipboard => {
+                self.paste_from_clipboard();
+                self.refresh_clipboard_file_count();
+                return;
+            }
             UiHit::HomeCustomizeTheme => {
                 self.set_theme_popover_open(true);
                 return;
@@ -28320,6 +28661,7 @@ impl MainWindow {
             || browser_loading
             || self.onboarding_open
             || self.seasonal_particles.has_active_bursts()
+            || !self.centerpiece_anim.is_idle()
             || self.title_hat_bounce_t > 0.005
             || self.d2d_settings.has_touch_inertia()
             || self.app_touch_pan.vel_y.abs() > 14.0
@@ -28335,6 +28677,7 @@ impl MainWindow {
             || !self.history_removing_rows.is_empty()
             || self.settings_anim_active
             || self.seasonal_particles.has_active_bursts()
+            || !self.centerpiece_anim.is_idle()
             || self.title_hat_bounce_t > 0.005;
         if !focused && !high_priority_live && !self.settings.seasonal_animate_unfocused {
             // Gentle 12 Hz ambient pace when unfocused so background GPU/CPU usage stays near zero.
@@ -28569,6 +28912,24 @@ impl MainWindow {
                 if self.seasonal_particles.has_active_bursts() {
                     keep_alive = true;
                 }
+            }
+        }
+        if !self.centerpiece_anim.is_idle() && !self.is_minimized() {
+            let (trail_opt, pop_burst) = self.centerpiece_anim.step(dt, speed_mul);
+            let base = self.layout.fluent_empty_centerpiece;
+            if !theme::is_empty(base) {
+                let base_cx = (base.left + base.right) * 0.5;
+                let base_cy = (base.top + base.bottom) * 0.5;
+                if let Some((dx, travel_dir)) = trail_opt {
+                    self.seasonal_particles
+                        .spawn_trail_puff(base_cx + dx, base_cy + theme::height(base) * 0.25, travel_dir, 3);
+                }
+                if pop_burst {
+                    self.seasonal_particles.spawn_burst(base_cx, base_cy, 12);
+                }
+            }
+            if !self.centerpiece_anim.is_idle() || self.seasonal_particles.has_active_bursts() {
+                keep_alive = true;
             }
         }
         if self.fluent_sidebar_tab == TAB_BROWSER
@@ -29287,6 +29648,21 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
     }
     let contains = |rect: D2D_RECT_F| theme::contains(rect, dip_x, dip_y);
 
+    // Compact Mini-Mode replaces the entire chrome: test its Expand button BEFORE the invisible
+    // full-window caption buttons (`caption_close`/`caption_maximize`) that otherwise shadow it.
+    if window.mini_mode {
+        let rc = layout.client;
+        let restore_rc = if !theme::is_empty(layout.mini_restore_btn) {
+            layout.mini_restore_btn
+        } else {
+            theme::rect((rc.right - 116.0).max(rc.left + 12.0), rc.top + 12.0, rc.right - 12.0, rc.top + 42.0)
+        };
+        if contains(restore_rc) {
+            result.hit = UiHit::MiniModeToggle;
+        }
+        return result;
+    }
+
     // Self-drawn caption buttons come first: they sit above every page.
     for (rect, hit) in [
         (layout.caption_close, UiHit::CaptionClose),
@@ -29321,16 +29697,6 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 return result;
             }
         }
-    }
-
-    if window.mini_mode {
-        let rc = layout.client;
-        let restore_rc = theme::rect(rc.right - 82.0, rc.top + 12.0, rc.right - 12.0, rc.top + 40.0);
-        if contains(restore_rc) {
-            result.hit = UiHit::MiniModeToggle;
-            return result;
-        }
-        return result;
     }
 
     if window.theme_popover_open
@@ -29581,16 +29947,6 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
                 return result;
             }
         }
-    }
-
-    if window.mini_mode {
-        let rc = layout.client;
-        let restore_rc = theme::rect(rc.right - 82.0, rc.top + 12.0, rc.right - 12.0, rc.top + 40.0);
-        if contains(restore_rc) {
-            result.hit = UiHit::MiniModeToggle;
-            return result;
-        }
-        return result;
     }
 
     if window.theme_popover_open
@@ -30269,6 +30625,29 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
         return result;
     }
     if window.entries.is_empty() && !window.running && window.fluent_sidebar_tab == TAB_TRANSFERS {
+        if window.settings.seasonal_decorations_enabled
+            && !theme::is_empty(layout.fluent_empty_centerpiece)
+            && theme::active_seasonal_theme(&window.settings.color_theme_preset)
+                .or_else(|| {
+                    theme::resolve_title_accessory_theme(
+                        &window.settings.title_accessory_mode,
+                        &window.settings.color_theme_preset,
+                    )
+                })
+                .is_some()
+        {
+            let dx = window.centerpiece_anim.current_offset_x();
+            let hit_rc = theme::rect(
+                layout.fluent_empty_centerpiece.left + dx,
+                layout.fluent_empty_centerpiece.top,
+                layout.fluent_empty_centerpiece.right + dx,
+                layout.fluent_empty_centerpiece.bottom,
+            );
+            if contains(hit_rc) {
+                result.hit = UiHit::EmptySeasonalCenterpiece;
+                return result;
+            }
+        }
         if contains(layout.fluent_empty_add_files) {
             result.hit = UiHit::EmptyAddFiles;
             return result;
@@ -30283,6 +30662,14 @@ fn hit_test_layout(window: &MainWindow, layout: &Layout, dip_x: f32, dip_y: f32)
         }
         if contains(layout.fluent_empty_share_code) {
             result.hit = UiHit::EmptyShareCode;
+            return result;
+        }
+        if window.settings.clipboard_quick_paste_prompt
+            && window.clipboard_file_count > 0
+            && !theme::is_empty(layout.fluent_empty_paste_clipboard)
+            && contains(layout.fluent_empty_paste_clipboard)
+        {
+            result.hit = UiHit::EmptyPasteClipboard;
             return result;
         }
         for (i, chip) in layout.empty_recent_chips.iter().enumerate() {
@@ -31772,9 +32159,17 @@ pub fn run(options: CommandLineOptions) -> i32 {
             Box::new(crate::ui::host_key::WindowHostKeyPrompter::new())
         });
     }
-    // `--tray` starts minimized to the notification area: create the window hidden and add the
-    // tray icon in `on_create`, then hide (or fall back to showing) it below.
-    let show_command = if options.run_in_tray || unattended {
+    // `--tray` (or the persisted "Start minimized to tray" preference when launched cleanly with
+    // no explicit CLI sources/settings) creates the window hidden and docks it in the tray.
+    let start_in_tray = options.run_in_tray
+        || (!unattended
+            && !options.self_test
+            && !options.open_settings
+            && options.initial_tab.is_none()
+            && options.sources.is_empty()
+            && !options.paste_requested
+            && window.settings.start_minimized_to_tray);
+    let show_command = if start_in_tray || unattended {
         SW_HIDE.0 as i32
     } else {
         SW_SHOWNORMAL.0 as i32
@@ -31788,7 +32183,7 @@ pub fn run(options: CommandLineOptions) -> i32 {
     if let Err(error) = window.apply_command_line_options(&options) {
         window.report_launch_error(&error);
     }
-    if options.run_in_tray && !unattended {
+    if start_in_tray && !unattended {
         window.start_in_tray();
     }
 

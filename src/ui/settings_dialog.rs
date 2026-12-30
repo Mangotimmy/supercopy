@@ -278,6 +278,20 @@ const ID_LAN_MOBILE_SHARE_QUICK_SAVE: i32 = 1313;
 const ID_LAN_LOCALSEND_PORT: i32 = 1314;
 const ID_LAN_GOOGLE_FOLDER: i32 = 1315;
 const ID_LAN_GOOGLE_SYNC_NAME: i32 = 1316;
+// v1.0.39 Startup, Daily-Use Ergonomics, Global Hotkey & Settings Backup (1320..=1332)
+const ID_START_WITH_WINDOWS: i32 = 1320;
+const ID_START_MINIMIZED_TO_TRAY: i32 = 1321;
+const ID_SINGLE_CLICK_TRAY: i32 = 1322;
+const ID_CONFIRM_EXIT_TRANSFER: i32 = 1323;
+const ID_OPEN_DEST_ON_COMPLETE: i32 = 1324;
+const ID_AUTO_CLEAR_COMPLETED: i32 = 1325;
+const ID_REMEMBER_LAST_TAB: i32 = 1326;
+const ID_CLIPBOARD_QUICK_PASTE: i32 = 1327;
+const ID_GLOBAL_HOTKEY_ENABLED: i32 = 1328;
+const ID_GLOBAL_HOTKEY: i32 = 1329;
+const ID_BTN_SETTINGS_EXPORT: i32 = 1330;
+const ID_BTN_SETTINGS_IMPORT: i32 = 1331;
+const ID_BTN_SETTINGS_RESET: i32 = 1332;
 
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const CB_SHOWDROPDOWN_MSG: u32 = 0x014F;
@@ -702,6 +716,16 @@ struct DialogContext {
     owner_check: HWND,
     minimize: HWND,
     close_to_tray: HWND,
+    start_with_windows: HWND,
+    start_minimized_to_tray: HWND,
+    single_click_tray_toggle: HWND,
+    confirm_exit_during_transfer: HWND,
+    open_dest_on_complete: HWND,
+    auto_clear_completed: HWND,
+    remember_last_tab: HWND,
+    clipboard_quick_paste_prompt: HWND,
+    global_hotkey_enabled: HWND,
+    global_hotkey: HWND,
     notifications: HWND,
     completion_sound: HWND,
     log_path: HWND,
@@ -1001,6 +1025,16 @@ impl DialogContext {
             owner_check: HWND(std::ptr::null_mut()),
             minimize: HWND(std::ptr::null_mut()),
             close_to_tray: HWND(std::ptr::null_mut()),
+            start_with_windows: HWND(std::ptr::null_mut()),
+            start_minimized_to_tray: HWND(std::ptr::null_mut()),
+            single_click_tray_toggle: HWND(std::ptr::null_mut()),
+            confirm_exit_during_transfer: HWND(std::ptr::null_mut()),
+            open_dest_on_complete: HWND(std::ptr::null_mut()),
+            auto_clear_completed: HWND(std::ptr::null_mut()),
+            remember_last_tab: HWND(std::ptr::null_mut()),
+            clipboard_quick_paste_prompt: HWND(std::ptr::null_mut()),
+            global_hotkey_enabled: HWND(std::ptr::null_mut()),
+            global_hotkey: HWND(std::ptr::null_mut()),
             notifications: HWND(std::ptr::null_mut()),
             completion_sound: HWND(std::ptr::null_mut()),
             log_path: HWND(std::ptr::null_mut()),
@@ -2403,6 +2437,16 @@ fn apply_to_controls(context: &mut DialogContext, settings: &Settings) {
     set_checked(context.owner_check, settings.preserve_owner);
     set_checked(context.minimize, settings.minimize_to_tray);
     set_checked(context.close_to_tray, settings.close_to_tray);
+    set_checked(context.start_with_windows, settings.start_with_windows);
+    set_checked(context.start_minimized_to_tray, settings.start_minimized_to_tray);
+    set_checked(context.single_click_tray_toggle, settings.single_click_tray_toggle);
+    set_checked(context.confirm_exit_during_transfer, settings.confirm_exit_during_transfer);
+    set_checked(context.open_dest_on_complete, settings.open_dest_on_complete);
+    set_checked(context.auto_clear_completed, settings.auto_clear_completed);
+    set_checked(context.remember_last_tab, settings.remember_last_tab);
+    set_checked(context.clipboard_quick_paste_prompt, settings.clipboard_quick_paste_prompt);
+    set_checked(context.global_hotkey_enabled, settings.global_hotkey_enabled);
+    set_window_text(context.global_hotkey, &settings.global_hotkey);
     set_checked(context.notifications, settings.show_notifications);
     set_checked(context.completion_sound, settings.play_sounds);
     set_checked(context.check_updates, settings.check_for_updates);
@@ -3208,6 +3252,26 @@ fn read_controls(context: &mut DialogContext) -> Result<Settings, String> {
     result.preserve_owner = read_check(context.owner_check, result.preserve_owner);
     result.minimize_to_tray = read_check(context.minimize, result.minimize_to_tray);
     result.close_to_tray = read_check(context.close_to_tray, result.close_to_tray);
+    result.start_with_windows = read_check(context.start_with_windows, result.start_with_windows);
+    result.start_minimized_to_tray =
+        read_check(context.start_minimized_to_tray, result.start_minimized_to_tray);
+    result.single_click_tray_toggle =
+        read_check(context.single_click_tray_toggle, result.single_click_tray_toggle);
+    result.confirm_exit_during_transfer =
+        read_check(context.confirm_exit_during_transfer, result.confirm_exit_during_transfer);
+    result.open_dest_on_complete =
+        read_check(context.open_dest_on_complete, result.open_dest_on_complete);
+    result.auto_clear_completed =
+        read_check(context.auto_clear_completed, result.auto_clear_completed);
+    result.remember_last_tab = read_check(context.remember_last_tab, result.remember_last_tab);
+    result.clipboard_quick_paste_prompt =
+        read_check(context.clipboard_quick_paste_prompt, result.clipboard_quick_paste_prompt);
+    result.global_hotkey_enabled =
+        read_check(context.global_hotkey_enabled, result.global_hotkey_enabled);
+    let hk_raw = read_text(context.global_hotkey, result.global_hotkey.clone());
+    if let Ok(chord) = crate::platform::hotkey::parse_hotkey_chord(&hk_raw) {
+        result.global_hotkey = crate::platform::hotkey::format_hotkey_chord(chord);
+    }
     result.show_notifications = read_check(context.notifications, result.show_notifications);
     if is_live_hwnd(context.completion_sound) {
         result.play_sounds = is_checked(context.completion_sound);
@@ -4840,6 +4904,63 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
         ID_SHORTCUT_RESET,
         30,
     );
+    add_section(context, page, t("settings.shortcuts.global_heading"), &mut y);
+    context.global_hotkey_enabled = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.shortcuts.global_enable"),
+        ID_GLOBAL_HOTKEY_ENABLED,
+    );
+    context.global_hotkey = add_field_row(
+        context,
+        page,
+        &mut y,
+        t("settings.shortcuts.global_chord"),
+        "EDIT",
+        crate::platform::hotkey::DEFAULT_GLOBAL_HOTKEY,
+        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        160,
+        ID_GLOBAL_HOTKEY,
+        28,
+    );
+    add_section(context, page, t("settings.backup.heading"), &mut y);
+    let _export_btn = add_field_row(
+        context,
+        page,
+        &mut y,
+        "",
+        "BUTTON",
+        t("settings.backup.export"),
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        200,
+        ID_BTN_SETTINGS_EXPORT,
+        30,
+    );
+    let _import_btn = add_field_row(
+        context,
+        page,
+        &mut y,
+        "",
+        "BUTTON",
+        t("settings.backup.import"),
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        200,
+        ID_BTN_SETTINGS_IMPORT,
+        30,
+    );
+    let _reset_all_btn = add_field_row(
+        context,
+        page,
+        &mut y,
+        "",
+        "BUTTON",
+        t("settings.backup.reset"),
+        WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+        200,
+        ID_BTN_SETTINGS_RESET,
+        30,
+    );
     context.page_content_bottom[PAGE_GENERAL as usize] = y + K_PAGE_PADDING_DIP;
     }
 
@@ -5571,6 +5692,64 @@ fn build_single_page(context: &mut DialogContext, target_page: i32) {
     if target_page == PAGE_BEHAVIOR {
     let page = PAGE_BEHAVIOR;
     let mut y = K_PAGE_PADDING_DIP + K_PAGE_TITLE_BLOCK_DIP;
+
+    add_section(context, page, t("settings.behavior.startup_heading"), &mut y);
+    context.start_with_windows = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.start_with_windows"),
+        ID_START_WITH_WINDOWS,
+    );
+    context.start_minimized_to_tray = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.start_minimized_to_tray"),
+        ID_START_MINIMIZED_TO_TRAY,
+    );
+    context.single_click_tray_toggle = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.single_click_tray"),
+        ID_SINGLE_CLICK_TRAY,
+    );
+    context.confirm_exit_during_transfer = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.confirm_exit_transfer"),
+        ID_CONFIRM_EXIT_TRANSFER,
+    );
+    context.open_dest_on_complete = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.open_dest_on_complete"),
+        ID_OPEN_DEST_ON_COMPLETE,
+    );
+    context.auto_clear_completed = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.auto_clear_completed"),
+        ID_AUTO_CLEAR_COMPLETED,
+    );
+    context.remember_last_tab = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.remember_last_tab"),
+        ID_REMEMBER_LAST_TAB,
+    );
+    context.clipboard_quick_paste_prompt = add_check_row(
+        context,
+        page,
+        &mut y,
+        t("settings.behavior.clipboard_quick_paste"),
+        ID_CLIPBOARD_QUICK_PASTE,
+    );
 
     context.minimize = add_check_row(context, page, &mut y, t("settings.behavior.minimize"), ID_MINIMIZE);
     context.close_to_tray = add_check_row(context, page, &mut y, t("settings.behavior.close_to_tray"), ID_CLOSE_TO_TRAY);
@@ -7470,6 +7649,8 @@ pub enum CommandTarget {
     BrowseExcludeFolders,
     DownloadCloudflared,
     ResetShortcuts,
+    ExportSettings,
+    ImportSettings,
     RestoreDefaults,
     Save,
     Cancel,
@@ -7482,7 +7663,7 @@ pub enum CommandTarget {
 /// The order matters only for overlapping ranges: the reserved `3000..3200` label band comes first.
 pub fn command_target(id: i32) -> CommandTarget {
     match id {
-        3000..=3199 => CommandTarget::CheckboxLabel {
+        3000..=3399 => CommandTarget::CheckboxLabel {
             checkbox_id: id - 2000,
         },
         ID_BROWSE_LOG_PATH => CommandTarget::BrowseLogPath,
@@ -7514,6 +7695,9 @@ pub fn command_target(id: i32) -> CommandTarget {
         ID_FILTER_EXCLUDE_FOLDERS_BROWSE => CommandTarget::BrowseExcludeFolders,
         ID_LAN_CF_DOWNLOAD => CommandTarget::DownloadCloudflared,
         ID_SHORTCUT_RESET => CommandTarget::ResetShortcuts,
+        ID_BTN_SETTINGS_EXPORT => CommandTarget::ExportSettings,
+        ID_BTN_SETTINGS_IMPORT => CommandTarget::ImportSettings,
+        ID_BTN_SETTINGS_RESET => CommandTarget::RestoreDefaults,
         ID_FILTER_FMT_ALL => CommandTarget::FilterFormatPreset(0),
         ID_FILTER_FMT_IMAGES => CommandTarget::FilterFormatPreset(1),
         ID_FILTER_FMT_VIDEO => CommandTarget::FilterFormatPreset(2),
@@ -7839,6 +8023,37 @@ fn handle_command(context: &mut DialogContext, id: i32) {
             set_window_text(context.shortcut_toggle_console, &def.shortcut_toggle_console);
             set_window_text(context.shortcut_toggle_graph, &def.shortcut_toggle_graph);
             set_window_text(context.shortcut_edit_path, &def.shortcut_edit_path);
+            set_window_text(context.global_hotkey, &def.global_hotkey);
+        }
+        CommandTarget::ExportSettings => {
+            let current = read_controls(context).unwrap_or_else(|_| context.working.clone());
+            if let Some(path) =
+                crate::ui::dialogs::save_json_file(context.hwnd, "supercopy-settings-backup.json")
+            {
+                match current.export_to_file(&path) {
+                    Ok(()) => crate::ui::dialogs::show_info(
+                        context.hwnd,
+                        t("settings.backup.export_ok"),
+                    ),
+                    Err(err) => crate::ui::dialogs::show_error(context.hwnd, &err),
+                }
+            }
+        }
+        CommandTarget::ImportSettings => {
+            if let Some(path) = crate::ui::dialogs::open_json_file(context.hwnd) {
+                match Settings::import_from_file(&path, &context.working.license_key) {
+                    Ok(imported) => {
+                        context.working = imported.clone();
+                        apply_to_controls(context, &imported);
+                        let _ = commit_autosave_now(context);
+                        crate::ui::dialogs::show_info(
+                            context.hwnd,
+                            t("settings.backup.import_ok"),
+                        );
+                    }
+                    Err(err) => crate::ui::dialogs::show_error(context.hwnd, &err),
+                }
+            }
         }
         CommandTarget::DownloadCloudflared => {
             let hwnd_raw = context.hwnd.0 as isize;

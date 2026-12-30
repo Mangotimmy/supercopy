@@ -530,6 +530,30 @@ pub struct Settings {
     pub remote_cache_directory: bool,
     /// Maximum concurrent remote transfer connections (1..=16, default 4).
     pub remote_max_concurrent: u32,
+
+    // ---- v1.0.39: Startup & Daily-Use Essentials ----
+    /// Launch SuperCopy automatically on Windows user sign-in (`HKCU\...\Run\SuperCopy`).
+    pub start_with_windows: bool,
+    /// Start SuperCopy minimized in the Windows notification area (`--tray`).
+    pub start_minimized_to_tray: bool,
+    /// Automatically open the destination folder in Explorer after a successful local transfer.
+    pub open_dest_on_complete: bool,
+    /// Automatically clear completed items from the transfer queue after a successful run.
+    pub auto_clear_completed: bool,
+    /// Prompt before closing SuperCopy while a transfer is actively running (default true).
+    pub confirm_exit_during_transfer: bool,
+    /// Left-clicking the tray icon once toggles show/hide (false = double-click to show).
+    pub single_click_tray_toggle: bool,
+    /// Remember and reopen the last active workspace tab on launch (default true).
+    pub remember_last_tab: bool,
+    /// Persisted last active primary tab index (`0..=5`, excluding transient Settings tab).
+    pub last_active_tab: u8,
+    /// Register a system-wide Windows hotkey (`RegisterHotKey`) to summon/hide SuperCopy.
+    pub global_hotkey_enabled: bool,
+    /// Global summon hotkey chord (default `"Ctrl+Alt+S"`).
+    pub global_hotkey: String,
+    /// Show a one-click "Paste N copied files" pill on the Transfers empty state when clipboard has files.
+    pub clipboard_quick_paste_prompt: bool,
 }
 
 /// Segmented performance preset profiles for `Settings > Transfer`.
@@ -883,6 +907,17 @@ impl Default for Settings {
             remote_buffer_size_kb: 256,
             remote_cache_directory: true,
             remote_max_concurrent: 4,
+            start_with_windows: false,
+            start_minimized_to_tray: false,
+            open_dest_on_complete: false,
+            auto_clear_completed: false,
+            confirm_exit_during_transfer: true,
+            single_click_tray_toggle: true,
+            remember_last_tab: true,
+            last_active_tab: 0,
+            global_hotkey_enabled: false,
+            global_hotkey: crate::platform::hotkey::DEFAULT_GLOBAL_HOTKEY.to_owned(),
+            clipboard_quick_paste_prompt: true,
         }
     }
 }
@@ -1071,6 +1106,14 @@ impl Settings {
         self.remote_transfer_mode = self.remote_transfer_mode.min(1);
         self.remote_buffer_size_kb = self.remote_buffer_size_kb.clamp(64, 4096);
         self.remote_max_concurrent = self.remote_max_concurrent.clamp(1, 16);
+        if self.last_active_tab > 5 {
+            self.last_active_tab = 0;
+        }
+        if self.global_hotkey.trim().is_empty() {
+            self.global_hotkey = crate::platform::hotkey::DEFAULT_GLOBAL_HOTKEY.to_owned();
+        } else {
+            self.global_hotkey = self.global_hotkey.trim().to_owned();
+        }
         if !["solid", "gradient", "rainbow"].contains(&self.progress_bar_style.as_str()) {
             self.progress_bar_style = "gradient".to_owned();
         }
@@ -1640,6 +1683,17 @@ impl Settings {
         fields.push(("remoteBufferSizeKb", copy.remote_buffer_size_kb.to_string()));
         fields.push(("remoteCacheDirectory", if copy.remote_cache_directory { "true" } else { "false" }.to_owned()));
         fields.push(("remoteMaxConcurrent", copy.remote_max_concurrent.to_string()));
+        fields.push(("startWithWindows", if copy.start_with_windows { "true" } else { "false" }.to_owned()));
+        fields.push(("startMinimizedToTray", if copy.start_minimized_to_tray { "true" } else { "false" }.to_owned()));
+        fields.push(("openDestOnComplete", if copy.open_dest_on_complete { "true" } else { "false" }.to_owned()));
+        fields.push(("autoClearCompleted", if copy.auto_clear_completed { "true" } else { "false" }.to_owned()));
+        fields.push(("confirmExitDuringTransfer", if copy.confirm_exit_during_transfer { "true" } else { "false" }.to_owned()));
+        fields.push(("singleClickTrayToggle", if copy.single_click_tray_toggle { "true" } else { "false" }.to_owned()));
+        fields.push(("rememberLastTab", if copy.remember_last_tab { "true" } else { "false" }.to_owned()));
+        fields.push(("lastActiveTab", copy.last_active_tab.to_string()));
+        fields.push(("globalHotkeyEnabled", if copy.global_hotkey_enabled { "true" } else { "false" }.to_owned()));
+        fields.push(("globalHotkey", escape_json_string(&copy.global_hotkey)));
+        fields.push(("clipboardQuickPastePrompt", if copy.clipboard_quick_paste_prompt { "true" } else { "false" }.to_owned()));
 
         let mut json = String::with_capacity(2048);
         json.push_str("{\n");
@@ -2442,6 +2496,39 @@ impl Settings {
                 "remoteMaxConcurrent" => {
                     parsed.remote_max_concurrent = r.read_u64(key, 1, 16)? as u32;
                 }
+                "startWithWindows" => {
+                    parsed.start_with_windows = r.read_bool(key)?;
+                }
+                "startMinimizedToTray" => {
+                    parsed.start_minimized_to_tray = r.read_bool(key)?;
+                }
+                "openDestOnComplete" => {
+                    parsed.open_dest_on_complete = r.read_bool(key)?;
+                }
+                "autoClearCompleted" => {
+                    parsed.auto_clear_completed = r.read_bool(key)?;
+                }
+                "confirmExitDuringTransfer" => {
+                    parsed.confirm_exit_during_transfer = r.read_bool(key)?;
+                }
+                "singleClickTrayToggle" => {
+                    parsed.single_click_tray_toggle = r.read_bool(key)?;
+                }
+                "rememberLastTab" => {
+                    parsed.remember_last_tab = r.read_bool(key)?;
+                }
+                "lastActiveTab" => {
+                    parsed.last_active_tab = r.read_u64(key, 0, 5)? as u8;
+                }
+                "globalHotkeyEnabled" => {
+                    parsed.global_hotkey_enabled = r.read_bool(key)?;
+                }
+                "globalHotkey" => {
+                    parsed.global_hotkey = r.read_string_no_nul(key)?;
+                }
+                "clipboardQuickPastePrompt" => {
+                    parsed.clipboard_quick_paste_prompt = r.read_bool(key)?;
+                }
                 _ => {
                     // Unknown keys are ignored (forward compatibility).
                     r.skip_value(0)?;
@@ -2582,6 +2669,33 @@ impl Settings {
             .map_err(|_| format!("settings: invalid UTF-8 text in '{path}'"))?;
 
         Self::from_json(text)
+    }
+
+    /// Exports these settings to an arbitrary user-chosen `.json` backup file atomically.
+    pub fn export_to_file(&self, path: &str) -> SettingsResult<()> {
+        if path.trim().is_empty() {
+            return Err("settings: empty export path".to_owned());
+        }
+        self.save_to_file(path)
+    }
+
+    /// Imports settings from an existing `.json` backup file, strictly rejecting missing,
+    /// oversized, or malformed files. If `preserve_license_key` is non-empty and the imported
+    /// backup has an empty license key, the active license key is kept intact.
+    pub fn import_from_file(path: &str, preserve_license_key: &str) -> SettingsResult<Self> {
+        if path.trim().is_empty() {
+            return Err("settings: empty import path".to_owned());
+        }
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("settings: import file not found: '{path}'"));
+        }
+        let mut imported = Self::load_from_file(path)?;
+        if imported.license_key.trim().is_empty() && !preserve_license_key.trim().is_empty() {
+            imported.license_key = preserve_license_key.to_owned();
+        }
+        imported.clamp();
+        Ok(imported)
     }
 
     /// Per-user fallback location (`%LOCALAPPDATA%\SuperCopy\settings.json`) used when the

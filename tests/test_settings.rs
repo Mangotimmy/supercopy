@@ -367,6 +367,17 @@ fn settings_json_roundtrip_preserves_every_field() {
         remote_buffer_size_kb: 1024,
         remote_cache_directory: false,
         remote_max_concurrent: 8,
+        start_with_windows: true,
+        start_minimized_to_tray: true,
+        open_dest_on_complete: true,
+        auto_clear_completed: true,
+        confirm_exit_during_transfer: false,
+        single_click_tray_toggle: false,
+        remember_last_tab: false,
+        last_active_tab: 3,
+        global_hotkey_enabled: true,
+        global_hotkey: "Ctrl+Alt+K".to_string(),
+        clipboard_quick_paste_prompt: false,
     };
 
     let json = custom.to_json();
@@ -548,4 +559,54 @@ fn settings_save_works_in_the_real_appdata_directory() {
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn startup_and_daily_use_settings_roundtrip_and_export_import() {
+    let dir = TestTempDir::new("settings_v1039_daily");
+    let backup = dir.path().join("backup.json");
+    let backup_str = backup.to_string_lossy().into_owned();
+
+    let mut s = Settings::defaults();
+    assert!(!s.start_with_windows);
+    assert!(!s.start_minimized_to_tray);
+    assert!(!s.open_dest_on_complete);
+    assert!(!s.auto_clear_completed);
+    assert!(s.confirm_exit_during_transfer);
+    assert!(s.single_click_tray_toggle);
+    assert!(s.remember_last_tab);
+    assert_eq!(s.last_active_tab, 0);
+    assert!(!s.global_hotkey_enabled);
+    assert_eq!(s.global_hotkey, "Ctrl+Alt+S");
+    assert!(s.clipboard_quick_paste_prompt);
+
+    s.start_with_windows = true;
+    s.start_minimized_to_tray = true;
+    s.open_dest_on_complete = true;
+    s.auto_clear_completed = true;
+    s.confirm_exit_during_transfer = false;
+    s.single_click_tray_toggle = false;
+    s.remember_last_tab = false;
+    s.last_active_tab = 4;
+    s.global_hotkey_enabled = true;
+    s.global_hotkey = "Ctrl+Shift+F9".to_owned();
+    s.clipboard_quick_paste_prompt = false;
+    s.license_key.clear();
+
+    s.export_to_file(&backup_str).expect("export backup");
+    let imported =
+        Settings::import_from_file(&backup_str, "SC-PRESERVED-KEY").expect("import backup");
+
+    assert!(imported.start_with_windows);
+    assert!(imported.start_minimized_to_tray);
+    assert!(imported.open_dest_on_complete);
+    assert!(imported.auto_clear_completed);
+    assert!(!imported.confirm_exit_during_transfer);
+    assert!(!imported.single_click_tray_toggle);
+    assert!(!imported.remember_last_tab);
+    assert_eq!(imported.last_active_tab, 4);
+    assert!(imported.global_hotkey_enabled);
+    assert_eq!(imported.global_hotkey, "Ctrl+Shift+F9");
+    assert!(!imported.clipboard_quick_paste_prompt);
+    assert_eq!(imported.license_key, "SC-PRESERVED-KEY");
 }

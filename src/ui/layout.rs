@@ -86,6 +86,10 @@ pub enum UiHit {
     EmptyAddFiles,
     /// Empty-state "Add Folder".
     EmptyAddFolder,
+    /// Empty-state interactive seasonal mascot centerpiece (click -> strike -> roll out -> return).
+    EmptySeasonalCenterpiece,
+    /// Empty-state one-click "Paste N copied items from clipboard (Ctrl+V)" pill.
+    EmptyPasteClipboard,
     /// Swap source and target paths.
     SwapPaths,
     // Fluent Redesign Hit Targets
@@ -677,6 +681,8 @@ pub struct Layout {
     pub fluent_empty_add_folder: D2D_RECT_F,
     pub fluent_empty_add_remote: D2D_RECT_F,
     pub fluent_empty_share_code: D2D_RECT_F,
+    pub fluent_empty_centerpiece: D2D_RECT_F,
+    pub fluent_empty_paste_clipboard: D2D_RECT_F,
     /// Home page ("what do you want to do") card grid + receive-code button.
     pub home_cards: [D2D_RECT_F; 4],
     pub home_receive_btn: D2D_RECT_F,
@@ -748,6 +754,7 @@ pub struct Layout {
     pub site_suggest_rows: [D2D_RECT_F; 8],
     pub quick_theme_btn: D2D_RECT_F,
     pub mini_mode_btn: D2D_RECT_F,
+    pub mini_restore_btn: D2D_RECT_F,
     pub title_brand_rect: D2D_RECT_F,
     pub p2p_hint_card: D2D_RECT_F,
     pub p2p_hint_close: D2D_RECT_F,
@@ -1008,6 +1015,8 @@ impl Default for Layout {
             fluent_empty_add_folder: theme::EMPTY_RECT,
             fluent_empty_add_remote: theme::EMPTY_RECT,
             fluent_empty_share_code: theme::EMPTY_RECT,
+            fluent_empty_centerpiece: theme::EMPTY_RECT,
+            fluent_empty_paste_clipboard: theme::EMPTY_RECT,
             home_cards: [theme::EMPTY_RECT; 4],
             home_receive_btn: theme::EMPTY_RECT,
             jobs_list: theme::EMPTY_RECT,
@@ -1077,6 +1086,7 @@ impl Default for Layout {
             site_suggest_rows: [theme::EMPTY_RECT; 8],
             quick_theme_btn: theme::EMPTY_RECT,
             mini_mode_btn: theme::EMPTY_RECT,
+            mini_restore_btn: theme::EMPTY_RECT,
             title_brand_rect: theme::EMPTY_RECT,
             p2p_hint_card: theme::EMPTY_RECT,
             p2p_hint_close: theme::EMPTY_RECT,
@@ -2129,6 +2139,12 @@ impl Layout {
             layout.quick_theme_btn.left - 4.0,
             theme::K_FLUENT_TITLE_BAR_HEIGHT - 6.0,
         );
+        // Single-source-of-truth Compact Mini-Mode "Expand Window" button rect shared by renderer & hit-testing.
+        let restore_lbl = crate::ui::i18n::t("mini.restore");
+        let restore_w = measure_ui_text_width(restore_lbl, 13.0, 96.0).clamp(96.0, 160.0);
+        let restore_r = (width - 12.0).max(110.0);
+        let restore_l = (restore_r - restore_w).max(12.0);
+        layout.mini_restore_btn = theme::rect(restore_l, 12.0, restore_r, 42.0);
         let nav_edge = if sidebar_visible_eff { sidebar_w } else { 0.0 };
         let search_min_right = layout.mini_mode_btn.left - 8.0;
         let search_w = 320.0f32.min((search_min_right - nav_edge - 48.0).max(160.0));
@@ -2726,6 +2742,14 @@ impl Layout {
         }
         let ez_cx = (ez.left + ez.right) * 0.5;
         let ez_cy = (ez.top + ez.bottom) * 0.5;
+        // Interactive seasonal centerpiece illustration rect (shared identically by renderer & hit-testing).
+        let avail_top = (ez_cy - 54.0) - (ez.top + 18.0);
+        if avail_top >= 64.0 {
+            let sz = avail_top.min(118.0);
+            let top = ez_cy - 52.0 - sz;
+            layout.fluent_empty_centerpiece =
+                theme::rect(ez_cx - sz * 0.5, top, ez_cx + sz * 0.5, top + sz);
+        }
         let max_btn_band = ((ez.right - ez.left) - 32.0).max(180.0);
         let btn_gap = 10.0f32;
         let tf = crate::ui::i18n::tf;
@@ -2779,6 +2803,23 @@ impl Layout {
                         theme::rect(cx, chip_top, cx + chip_w, chip_top + chip_h);
                     cx += chip_w + 8.0;
                 }
+            }
+            // Optional Clipboard Quick-Paste pill anchored cleanly beneath the recent chips (or action row)
+            let paste_w = 340.0f32.min(max_btn_band);
+            let paste_top = if !theme::is_empty(layout.empty_recent_chips[0])
+                && layout.empty_recent_chips[0].bottom + 10.0 + 30.0 <= ez.bottom - 6.0
+            {
+                layout.empty_recent_chips[0].bottom + 10.0
+            } else {
+                chip_top
+            };
+            if paste_top + 30.0 <= ez.bottom - 6.0 {
+                layout.fluent_empty_paste_clipboard = theme::rect(
+                    ez_cx - paste_w * 0.5,
+                    paste_top,
+                    ez_cx + paste_w * 0.5,
+                    paste_top + 30.0,
+                );
             }
         }
 

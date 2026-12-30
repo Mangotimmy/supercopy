@@ -116,6 +116,13 @@ fn tr(lang: Language, key: &str) -> &'static str {
         (Language::German, "opt_launch") => "SuperCopy nach Abschluss starten",
         (_, "opt_launch") => "Launch SuperCopy now",
 
+        (Language::TraditionalChineseTw, "opt_autostart") => "開機時自動啟動 SuperCopy（常駐系統匣）",
+        (Language::TraditionalChineseHk, "opt_autostart") => "開機時自動啟動 SuperCopy（常駐系統匣）",
+        (Language::SimplifiedChinese, "opt_autostart") => "开机时自动启动 SuperCopy（常驻托盘）",
+        (Language::Japanese, "opt_autostart") => "Windows 起動時に SuperCopy を自動起動（トレイ常駐）",
+        (Language::German, "opt_autostart") => "SuperCopy beim Windows-Start automatisch starten",
+        (_, "opt_autostart") => "Launch SuperCopy automatically when Windows starts",
+
         (Language::TraditionalChineseTw, "btn_install") => "立即安裝",
         (Language::TraditionalChineseHk, "btn_install") => "立即安裝",
         (Language::SimplifiedChinese, "btn_install") => "立即安装",
@@ -240,13 +247,14 @@ const ID_CHK_DESKTOP: i32 = 3003;
 const ID_CHK_STARTMENU: i32 = 3004;
 const ID_CHK_EXPLORER: i32 = 3005;
 const ID_CHK_SHELL: i32 = 3007;
+const ID_CHK_AUTOSTART: i32 = 3008;
 const ID_CHK_LAUNCH: i32 = 3006;
 const ID_BTN_INSTALL: i32 = 3010;
 const ID_BTN_CANCEL: i32 = 3011;
 const ID_STATUS_LBL: i32 = 3012;
 
 const CLIENT_W_DIP: i32 = 580;
-const CLIENT_H_DIP: i32 = 410;
+const CLIENT_H_DIP: i32 = 438;
 
 struct SetupState {
     hwnd: HWND,
@@ -266,6 +274,7 @@ struct SetupState {
     chk_startmenu: HWND,
     chk_explorer: HWND,
     chk_shell: HWND,
+    chk_autostart: HWND,
     chk_launch: HWND,
     status_lbl: HWND,
     btn_install: HWND,
@@ -274,6 +283,7 @@ struct SetupState {
     opt_startmenu: bool,
     opt_explorer: bool,
     opt_shell: bool,
+    opt_autostart: bool,
     opt_launch: bool,
     installed_ok: bool,
     installed_exe: Option<PathBuf>,
@@ -1126,11 +1136,13 @@ unsafe fn relayout_controls(st: &SetupState) {
     place(st.chk_startmenu, 36, 200, 508, 26, st.font);
     place(st.chk_explorer, 36, 230, 508, 26, st.font);
     place(st.chk_shell, 36, 258, 508, 26, st.font);
-    place(st.chk_launch, 36, if has_shell_payload() { 286 } else { 260 }, 508, 26, st.font);
+    let autostart_y = if has_shell_payload() { 286 } else { 260 };
+    place(st.chk_autostart, 36, autostart_y, 508, 26, st.font);
+    place(st.chk_launch, 36, autostart_y + 28, 508, 26, st.font);
 
-    place(st.status_lbl, 24, 326, 316, 56, st.font);
-    place(st.btn_install, 352, 336, 112, 38, st.bold_font);
-    place(st.btn_cancel, 472, 336, 84, 38, st.font);
+    place(st.status_lbl, 24, 354, 316, 56, st.font);
+    place(st.btn_install, 352, 364, 112, 38, st.bold_font);
+    place(st.btn_cancel, 472, 364, 84, 38, st.font);
 
     let _ = InvalidateRect(st.hwnd, None, BOOL(1));
 }
@@ -1218,7 +1230,7 @@ unsafe fn setup_wnd_proc_inner(
                     px(20),
                     px(84),
                     rc.right - px(20),
-                    px(if has_shell_payload() { 318 } else { 306 }),
+                    px(if has_shell_payload() { 346 } else { 324 }),
                     px(10),
                     px(10),
                 );
@@ -1278,6 +1290,7 @@ unsafe fn setup_wnd_proc_inner(
                     || id == ID_CHK_STARTMENU
                     || id == ID_CHK_SHELL
                     || id == ID_CHK_EXPLORER
+                    || id == ID_CHK_AUTOSTART
                     || id == ID_CHK_LAUNCH
                 {
                     SetBkColor(dc, COLORREF(0x002B_2B2B));
@@ -1341,6 +1354,18 @@ unsafe fn setup_wnd_proc_inner(
                             &dis.rcItem,
                             tr(st.lang, "opt_explorer"),
                             st.opt_explorer,
+                            st.dpi,
+                            st.font,
+                            st.card_brush,
+                        );
+                        return LRESULT(1);
+                    }
+                    ID_CHK_AUTOSTART => {
+                        draw_fluent_checkbox(
+                            dis.hDC,
+                            &dis.rcItem,
+                            tr(st.lang, "opt_autostart"),
+                            st.opt_autostart,
                             st.dpi,
                             st.font,
                             st.card_brush,
@@ -1432,6 +1457,10 @@ unsafe fn setup_wnd_proc_inner(
                     st.opt_explorer = !st.opt_explorer;
                     let _ = InvalidateRect(st.chk_explorer, None, BOOL(1));
                 }
+                ID_CHK_AUTOSTART => {
+                    st.opt_autostart = !st.opt_autostart;
+                    let _ = InvalidateRect(st.chk_autostart, None, BOOL(1));
+                }
                 ID_CHK_LAUNCH => {
                     st.opt_launch = !st.opt_launch;
                     let _ = InvalidateRect(st.chk_launch, None, BOOL(1));
@@ -1483,6 +1512,14 @@ unsafe fn setup_wnd_proc_inner(
                         hwnd,
                     ) {
                         Ok(exe) => {
+                            if st.opt_autostart {
+                                let _ = supercopy::platform::autostart::sync_for_exe(&exe, true, true);
+                                if let Ok(mut s) = supercopy::platform::Settings::load() {
+                                    s.start_with_windows = true;
+                                    s.start_minimized_to_tray = true;
+                                    let _ = s.save();
+                                }
+                            }
                             st.installed_ok = true;
                             st.installed_exe = Some(exe.clone());
                             // Transition to dedicated Fluent Install Finished screen.
@@ -1499,6 +1536,7 @@ unsafe fn setup_wnd_proc_inner(
                                 st.chk_startmenu,
                                 st.chk_explorer,
                                 st.chk_shell,
+                                st.chk_autostart,
                                 st.btn_cancel,
                             ] {
                                 let _ = ShowWindow(h, SW_HIDE);
@@ -1855,6 +1893,7 @@ fn main() {
             chk_startmenu: HWND::default(),
             chk_explorer: HWND::default(),
             chk_shell: HWND::default(),
+            chk_autostart: HWND::default(),
             chk_launch: HWND::default(),
             status_lbl: HWND::default(),
             btn_install: HWND::default(),
@@ -1863,6 +1902,7 @@ fn main() {
             opt_startmenu: true,
             opt_explorer: true,
             opt_shell: has_shell_payload(),
+            opt_autostart: false,
             opt_launch: true,
             installed_ok: false,
             installed_exe: None,
@@ -1978,6 +2018,7 @@ fn main() {
         if has_shell_payload() {
             state.chk_shell = mk("BUTTON", supercopy::ui::i18n::t("settings.shell.install_dll"), chk_style, ID_CHK_SHELL);
         }
+        state.chk_autostart = mk("BUTTON", "", chk_style, ID_CHK_AUTOSTART);
         state.chk_launch = mk("BUTTON", "", chk_style, ID_CHK_LAUNCH);
 
         let initial_status = match &install_status {

@@ -10,7 +10,7 @@
 //! Canonical theme order matches `theme::SeasonalTheme::pack_index()`:
 //! `0 = cny, 1 = easter, 2 = sakura, 3 = mid_autumn, 4 = halloween, 5 = christmas`.
 //! Slot order per theme:
-//! `0 = hat, 1 = charm, 2 = sprite_a, 3 = sprite_b, 4 = corner, 5 = centerpiece, 6 = backdrop`.
+//! `0 = hat, 1 = charm, 2 = sprite_a, 3 = sprite_b, 4 = corner, 5 = centerpiece, 6 = backdrop, 7 = action_orb`.
 
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::{
@@ -29,7 +29,7 @@ const PACK_MAGIC: &[u8; 8] = b"SCDEC001";
 /// Number of themes stored in the pack.
 pub const PACK_THEME_COUNT: usize = 6;
 /// Number of asset slots per theme.
-pub const PACK_SLOTS_PER_THEME: usize = 7;
+pub const PACK_SLOTS_PER_THEME: usize = 8;
 /// Total blobs expected in the pack.
 pub const PACK_ENTRY_COUNT: usize = PACK_THEME_COUNT * PACK_SLOTS_PER_THEME;
 
@@ -51,6 +51,8 @@ pub enum SeasonalDecorSlot {
     Centerpiece = 5,
     /// Subtle full-window seasonal ambient backdrop (JPEG).
     Backdrop = 6,
+    /// Transformed rolling orb (Snowball, Lantern Orb, Easter Egg, Sakura Sphere, Mooncake, Pumpkin).
+    ActionOrb = 7,
 }
 
 /// Extracts the raw encoded PNG/JPEG bytes for `(theme, slot)` from `pack_bytes`.
@@ -371,6 +373,30 @@ impl SeasonalParticleEngine {
         }
     }
 
+    /// Spawns a smaller directional trail puff behind a rolling seasonal ActionOrb.
+    pub fn spawn_trail_puff(&mut self, x: f32, y: f32, travel_dir: f32, count: usize) {
+        let count = count.min(6);
+        for i in 0..count {
+            if self.bursts.len() >= MAX_BURST_PARTICLES {
+                self.bursts.remove(0);
+            }
+            let back_x = -travel_dir * self.rng.range(24.0, 72.0);
+            let up_y = -self.rng.range(25.0, 80.0);
+            self.bursts.push(BurstParticle {
+                x: x + self.rng.range(-8.0, 8.0),
+                y: y + self.rng.range(-4.0, 10.0),
+                vx: back_x + self.rng.range(-18.0, 18.0),
+                vy: up_y,
+                rot_deg: self.rng.range(0.0, 360.0),
+                vrot_deg: self.rng.range(-200.0, 200.0),
+                size: self.rng.range(12.0, 20.0),
+                life: 0.0,
+                max_life: self.rng.range(0.32, 0.58),
+                sprite_kind: (i % 2) as u8,
+            });
+        }
+    }
+
     /// Advances ambient and burst particles by `dt` seconds (clamped to smooth ranges).
     #[allow(clippy::too_many_arguments)]
     pub fn step(
@@ -451,12 +477,391 @@ impl SeasonalParticleEngine {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Interactive Empty-State Centerpiece Choreography (Strike -> Morph Orb -> Roll Out -> Return)
+// ---------------------------------------------------------------------------------------------
+
+const STRIKE_DUR: f32 = 0.14;
+const ROLL_OUT_DUR: f32 = 0.78;
+const RETURN_DUR: f32 = 0.76;
+const POP_BACK_DUR: f32 = 0.40;
+const REDUCED_PULSE_DUR: f32 = 0.24;
+
+/// Lifecycle phase of the interactive special-day empty-state centerpiece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CenterpiecePhase {
+    #[default]
+    Idle,
+    /// 0.00..0.14s: directional strike squash + shockwave ring + morph preparation.
+    Strike,
+    /// 0.14..0.92s: morph into `ActionOrb` and roll out away from click side with particle trail.
+    RollOut,
+    /// 0.92..1.68s: elastic edge rebound + reverse spin roll smoothly back to center.
+    ReboundAndReturn,
+    /// 1.68..2.08s: spring pop-back into the original `Centerpiece` mascot.
+    PopBack,
+    /// Gentle in-place scale/sparkle under `reduced_motion` (zero horizontal travel).
+    ReducedPulse,
+}
+
+/// Snapshot passed to `Renderer` each frame to draw the centerpiece + morphing orb cleanly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CenterpieceRenderPose {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub rotation_deg: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub mascot_alpha: f32,
+    pub orb_alpha: f32,
+    /// `Some(0.0..=1.0)` expanding shockwave ring progress on click strike.
+    pub impact_ring_progress: Option<f32>,
+    /// `true` when the animation is actively running.
+    pub active: bool,
+}
+
+impl Default for CenterpieceRenderPose {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            rotation_deg: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            mascot_alpha: 1.0,
+            orb_alpha: 0.0,
+            impact_ring_progress: None,
+            active: false,
+        }
+    }
+}
+
+/// Interruptible 4-phase physics & spring state machine for clicking any of the 6 holiday mascots.
+#[derive(Debug, Clone)]
+pub struct CenterpieceAnimState {
+    pub phase: CenterpiecePhase,
+    phase_t: f32,
+    /// Roll direction (`+1.0` = right, `-1.0` = left).
+    dir: f32,
+    /// Current horizontal offset in DIPs relative to center.
+    x: f32,
+    /// Starting `x` when an interrupted re-strike or return begins (guarantees zero teleport).
+    start_x: f32,
+    /// Target roll-out distance in DIPs (computed from empty-zone width).
+    max_travel: f32,
+    /// Current cumulative roll angle in degrees (`dx / radius`).
+    rot_deg: f32,
+    /// Alternating fallback direction when clicked dead-center.
+    next_default_dir: f32,
+    /// Accumulator for periodic trail puffs during rolling.
+    trail_accum: f32,
+    /// Brief shockwave ring timer (`0.0..=0.28s`).
+    ring_t: Option<f32>,
+}
+
+impl Default for CenterpieceAnimState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CenterpieceAnimState {
+    pub fn new() -> Self {
+        Self {
+            phase: CenterpiecePhase::Idle,
+            phase_t: 0.0,
+            dir: 1.0,
+            x: 0.0,
+            start_x: 0.0,
+            max_travel: 180.0,
+            rot_deg: 0.0,
+            next_default_dir: 1.0,
+            trail_accum: 0.0,
+            ring_t: None,
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.phase == CenterpiecePhase::Idle && self.ring_t.is_none()
+    }
+
+    pub fn current_offset_x(&self) -> f32 {
+        self.x
+    }
+
+    /// Triggers a click strike on the centerpiece (or a playful mid-roll re-strike if already rolling).
+    ///
+    /// `click_dx_from_center` is `cursor_x - (center_x + current_x)`: clicking on the left pushes
+    /// the snowball to roll right (`+1.0`), clicking on the right pushes left (`-1.0`).
+    pub fn trigger_strike(
+        &mut self,
+        click_dx_from_center: f32,
+        max_travel_dip: f32,
+        reduced_motion: bool,
+    ) {
+        self.max_travel = max_travel_dip.clamp(72.0, 260.0);
+        self.ring_t = Some(0.0);
+
+        if reduced_motion {
+            self.phase = CenterpiecePhase::ReducedPulse;
+            self.phase_t = 0.0;
+            self.x = 0.0;
+            self.rot_deg = 0.0;
+            return;
+        }
+
+        let new_dir = if click_dx_from_center.abs() < 6.0 {
+            let d = self.next_default_dir;
+            self.next_default_dir = -d;
+            d
+        } else if click_dx_from_center < 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+
+        match self.phase {
+            CenterpiecePhase::RollOut | CenterpiecePhase::ReboundAndReturn => {
+                // Interruptible re-strike: keep exact `self.x` so there is zero teleport,
+                // flip direction cleanly, and roll out toward the opposite side!
+                self.dir = new_dir;
+                self.start_x = self.x;
+                self.phase = CenterpiecePhase::RollOut;
+                self.phase_t = 0.0;
+                self.trail_accum = 0.0;
+            }
+            CenterpiecePhase::Idle
+            | CenterpiecePhase::Strike
+            | CenterpiecePhase::PopBack
+            | CenterpiecePhase::ReducedPulse => {
+                self.dir = new_dir;
+                self.start_x = self.x;
+                self.phase = CenterpiecePhase::Strike;
+                self.phase_t = 0.0;
+                self.trail_accum = 0.0;
+            }
+        }
+    }
+
+    /// Advances the centerpiece animation by `dt` seconds.
+    /// Returns `Some((spawn_dx, travel_dir))` whenever a trail puff should be emitted along the path,
+    /// and `bool` indicating whether a celebratory pop-back burst should be spawned.
+    pub fn step(&mut self, dt: f32, speed_multiplier: f32) -> (Option<(f32, f32)>, bool) {
+        let dt = dt.clamp(0.001, 0.04) * speed_multiplier.clamp(0.4, 2.5);
+        let mut trail_emit = None;
+        let mut pop_burst = false;
+
+        if let Some(rt) = self.ring_t.as_mut() {
+            *rt += dt;
+            if *rt >= 0.28 {
+                self.ring_t = None;
+            }
+        }
+
+        let prev_x = self.x;
+        match self.phase {
+            CenterpiecePhase::Idle => {
+                self.x = 0.0;
+                self.rot_deg = 0.0;
+            }
+            CenterpiecePhase::ReducedPulse => {
+                self.phase_t += dt;
+                self.x = 0.0;
+                self.rot_deg = 0.0;
+                if self.phase_t >= REDUCED_PULSE_DUR {
+                    self.phase = CenterpiecePhase::Idle;
+                    self.phase_t = 0.0;
+                }
+            }
+            CenterpiecePhase::Strike => {
+                self.phase_t += dt;
+                if self.phase_t >= STRIKE_DUR {
+                    self.phase = CenterpiecePhase::RollOut;
+                    self.phase_t = 0.0;
+                    self.start_x = self.x;
+                }
+            }
+            CenterpiecePhase::RollOut => {
+                self.phase_t += dt;
+                let u = (self.phase_t / ROLL_OUT_DUR).clamp(0.0, 1.0);
+                // Strong ease-out cubic: starts fast from the strike impact, glides smoothly to edge.
+                let eased = 1.0 - (1.0 - u).powi(3);
+                let target_x = self.dir * self.max_travel;
+                self.x = self.start_x + (target_x - self.start_x) * eased;
+                let dx = self.x - prev_x;
+                // Natural rolling circumference: 1 full turn ≈ 2π * 44 DIP ≈ 276 DIP
+                self.rot_deg = (self.rot_deg + (dx / 44.0) * (180.0 / std::f32::consts::PI)) % 360.0;
+
+                self.trail_accum += dt;
+                if self.trail_accum >= 0.055 && u < 0.88 {
+                    self.trail_accum = 0.0;
+                    trail_emit = Some((self.x, self.dir));
+                }
+                if self.phase_t >= ROLL_OUT_DUR {
+                    self.phase = CenterpiecePhase::ReboundAndReturn;
+                    self.phase_t = 0.0;
+                    self.start_x = self.x;
+                    self.trail_accum = 0.0;
+                    trail_emit = Some((self.x, -self.dir));
+                }
+            }
+            CenterpiecePhase::ReboundAndReturn => {
+                self.phase_t += dt;
+                let u = (self.phase_t / RETURN_DUR).clamp(0.0, 1.0);
+                // Smooth ease-in-out curve for the rebound & roll back to home center.
+                let eased = if u < 0.5 {
+                    4.0 * u * u * u
+                } else {
+                    1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+                };
+                self.x = self.start_x * (1.0 - eased);
+                let dx = self.x - prev_x;
+                self.rot_deg = (self.rot_deg + (dx / 44.0) * (180.0 / std::f32::consts::PI)) % 360.0;
+
+                self.trail_accum += dt;
+                if self.trail_accum >= 0.075 && u > 0.12 && u < 0.85 {
+                    self.trail_accum = 0.0;
+                    trail_emit = Some((self.x, -self.dir));
+                }
+                if self.phase_t >= RETURN_DUR {
+                    self.x = 0.0;
+                    self.rot_deg = 0.0;
+                    self.phase = CenterpiecePhase::PopBack;
+                    self.phase_t = 0.0;
+                    pop_burst = true;
+                }
+            }
+            CenterpiecePhase::PopBack => {
+                self.phase_t += dt;
+                self.x = 0.0;
+                self.rot_deg = 0.0;
+                if self.phase_t >= POP_BACK_DUR {
+                    self.phase = CenterpiecePhase::Idle;
+                    self.phase_t = 0.0;
+                }
+            }
+        }
+        (trail_emit, pop_burst)
+    }
+
+    /// Computes the current frame's transform & cross-morph pose.
+    pub fn pose(&self) -> CenterpieceRenderPose {
+        let impact_ring_progress = self.ring_t.map(|rt| (rt / 0.28).clamp(0.0, 1.0));
+        match self.phase {
+            CenterpiecePhase::Idle => CenterpieceRenderPose {
+                impact_ring_progress,
+                active: impact_ring_progress.is_some(),
+                ..CenterpieceRenderPose::default()
+            },
+            CenterpiecePhase::ReducedPulse => {
+                let u = (self.phase_t / REDUCED_PULSE_DUR).clamp(0.0, 1.0);
+                let dip = (u * std::f32::consts::PI).sin();
+                let sc = 1.0 - 0.06 * dip;
+                CenterpieceRenderPose {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    rotation_deg: 0.0,
+                    scale_x: sc,
+                    scale_y: sc,
+                    mascot_alpha: 1.0,
+                    orb_alpha: 0.0,
+                    impact_ring_progress,
+                    active: true,
+                }
+            }
+            CenterpiecePhase::Strike => {
+                let u = (self.phase_t / STRIKE_DUR).clamp(0.0, 1.0);
+                let sq = (u * std::f32::consts::PI).sin();
+                // Directional squash impact + crisp cross-morph into the orb during the second half
+                let morph = ((u - 0.45) / 0.55).clamp(0.0, 1.0);
+                CenterpieceRenderPose {
+                    offset_x: self.x + self.dir * sq * 6.0,
+                    offset_y: sq * 7.0,
+                    rotation_deg: self.dir * sq * 10.0,
+                    scale_x: 1.0 + 0.18 * sq,
+                    scale_y: 1.0 - 0.20 * sq,
+                    mascot_alpha: 1.0 - morph,
+                    orb_alpha: morph,
+                    impact_ring_progress,
+                    active: true,
+                }
+            }
+            CenterpiecePhase::RollOut => {
+                let u = (self.phase_t / ROLL_OUT_DUR).clamp(0.0, 1.0);
+                // Slight launch hop + gentle settle + elastic squash as it reaches the far edge
+                let hop = if u < 0.28 {
+                    -((u / 0.28) * std::f32::consts::PI).sin() * 10.0
+                } else {
+                    0.0
+                };
+                let edge_sq = if u > 0.84 {
+                    ((u - 0.84) / 0.16 * std::f32::consts::PI).sin()
+                } else {
+                    0.0
+                };
+                CenterpieceRenderPose {
+                    offset_x: self.x,
+                    offset_y: hop + 4.0,
+                    rotation_deg: self.rot_deg,
+                    scale_x: 0.86 - 0.12 * edge_sq,
+                    scale_y: 0.86 + 0.10 * edge_sq,
+                    mascot_alpha: 0.0,
+                    orb_alpha: 1.0,
+                    impact_ring_progress,
+                    active: true,
+                }
+            }
+            CenterpiecePhase::ReboundAndReturn => {
+                let u = (self.phase_t / RETURN_DUR).clamp(0.0, 1.0);
+                let rebound_pop = if u < 0.22 {
+                    -((u / 0.22) * std::f32::consts::PI).sin() * 7.0
+                } else {
+                    0.0
+                };
+                // Smoothly begin morphing back into mascot during the final 16% of the return glide
+                let morph_back = ((u - 0.84) / 0.16).clamp(0.0, 1.0);
+                CenterpieceRenderPose {
+                    offset_x: self.x,
+                    offset_y: rebound_pop + 4.0 * (1.0 - morph_back),
+                    rotation_deg: self.rot_deg * (1.0 - morph_back),
+                    scale_x: 0.86 + 0.10 * morph_back,
+                    scale_y: 0.86 + 0.10 * morph_back,
+                    mascot_alpha: morph_back,
+                    orb_alpha: 1.0 - morph_back,
+                    impact_ring_progress,
+                    active: true,
+                }
+            }
+            CenterpiecePhase::PopBack => {
+                let u = (self.phase_t / POP_BACK_DUR).clamp(0.0, 1.0);
+                // Damped spring overshoot (subtle bounce ~0.2, Emil Kowalski physicality)
+                let decay = (-5.5 * u).exp();
+                let osc = (u * std::f32::consts::PI * 2.2).sin();
+                let sx = 1.0 + 0.12 * decay * osc;
+                let sy = 1.0 - 0.10 * decay * osc;
+                let lift = -decay * (u * std::f32::consts::PI).sin() * 9.0;
+                CenterpieceRenderPose {
+                    offset_x: 0.0,
+                    offset_y: lift,
+                    rotation_deg: 0.0,
+                    scale_x: sx,
+                    scale_y: sy,
+                    mascot_alpha: 1.0,
+                    orb_alpha: 0.0,
+                    impact_ring_progress,
+                    active: true,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn embedded_scpak_contains_all_42_valid_images() {
+    fn embedded_scpak_contains_all_48_valid_images() {
         assert_eq!(&SEASONAL_DECOR_PAK[0..8], PACK_MAGIC);
         let themes = u32::from_le_bytes(SEASONAL_DECOR_PAK[8..12].try_into().unwrap()) as usize;
         let slots = u32::from_le_bytes(SEASONAL_DECOR_PAK[12..16].try_into().unwrap()) as usize;
@@ -471,6 +876,7 @@ mod tests {
             SeasonalDecorSlot::Corner,
             SeasonalDecorSlot::Centerpiece,
             SeasonalDecorSlot::Backdrop,
+            SeasonalDecorSlot::ActionOrb,
         ];
         for theme in SeasonalTheme::ALL {
             for slot in all_slots {
@@ -488,6 +894,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn centerpiece_strike_rolls_out_rebounds_and_returns_to_idle() {
+        let mut anim = CenterpieceAnimState::new();
+        assert!(anim.is_idle());
+        // Click left of center -> should roll right (+x).
+        anim.trigger_strike(-14.0, 180.0, false);
+        assert_eq!(anim.phase, CenterpiecePhase::Strike);
+
+        let mut max_x = 0.0f32;
+        let mut saw_orb = false;
+        let mut saw_pop_burst = false;
+        for _ in 0..160 {
+            let (_trail, burst) = anim.step(0.016, 1.0);
+            if burst {
+                saw_pop_burst = true;
+            }
+            let p = anim.pose();
+            if p.offset_x > max_x {
+                max_x = p.offset_x;
+            }
+            if p.orb_alpha > 0.9 {
+                saw_orb = true;
+            }
+        }
+        assert!(max_x > 160.0, "expected roll-out distance >160 DIP, got {max_x}");
+        assert!(saw_orb, "must morph into ActionOrb during roll-out");
+        assert!(saw_pop_burst, "must emit celebratory pop-back burst on return");
+        assert!(anim.is_idle(), "must settle back to Idle cleanly");
+        let end = anim.pose();
+        assert_eq!(end.offset_x, 0.0);
+        assert_eq!(end.mascot_alpha, 1.0);
+        assert_eq!(end.orb_alpha, 0.0);
+    }
+
+    #[test]
+    fn centerpiece_mid_roll_restrike_is_continuous_and_reduced_motion_stays_in_place() {
+        let mut anim = CenterpieceAnimState::new();
+        anim.trigger_strike(-10.0, 180.0, false);
+        for _ in 0..30 {
+            anim.step(0.016, 1.0);
+        }
+        let x_before = anim.current_offset_x();
+        assert!(x_before > 30.0);
+        // Re-click on the right while rolling right -> reverses without jumping back to 0.
+        anim.trigger_strike(12.0, 180.0, false);
+        assert!((anim.current_offset_x() - x_before).abs() < 0.01);
+
+        let mut rm = CenterpieceAnimState::new();
+        rm.trigger_strike(-10.0, 180.0, true);
+        assert_eq!(rm.phase, CenterpiecePhase::ReducedPulse);
+        for _ in 0..30 {
+            rm.step(0.016, 1.0);
+            assert_eq!(rm.pose().offset_x, 0.0);
+            assert_eq!(rm.pose().orb_alpha, 0.0);
+        }
+        assert!(rm.is_idle());
     }
 
     #[test]

@@ -401,6 +401,12 @@ impl MainWindow {
         );
         model.seasonal_ambient = self.seasonal_particles.ambient.clone();
         model.seasonal_bursts = self.seasonal_particles.bursts.clone();
+        model.centerpiece_pose = self.centerpiece_anim.pose();
+        model.empty_clipboard_count = if self.settings.clipboard_quick_paste_prompt {
+            self.clipboard_file_count
+        } else {
+            0
+        };
         model.nav_pill_y = self.nav_pill_y;
         model.page_anim_t = self.page_anim_t;
         model.cursor_x = self.cursor_x;
